@@ -1,0 +1,25 @@
+{
+  "name": "lite-agent",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Lite Agent - Minimalist Microkernel Multi-Model AI Desktop Agent",
+  "type": "module",
+  "scripts": {
+    "build": "pnpm -r --filter \"./packages/*\" build && pnpm --filter @lite-agent/desktop build",
+    "build:packages": "pnpm -r --filter \"./packages/*\" build",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm build:packages && node --test tests/*.test.mjs",
+    "dev:host": "pnpm --filter @lite-agent/host-rpc dev",
+    "dev:ui": "pnpm --filter @lite-agent/desktop dev",
+    "dev": "node scripts/dev.mjs",
+    "start": "pnpm --filter @lite-agent/desktop start:electron",
+    "dist:win": "pnpm build:packages && pnpm --filter @lite-agent/desktop pack:win"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}

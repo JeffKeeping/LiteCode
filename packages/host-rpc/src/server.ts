@@ -1,0 +1,223 @@
+import http from 'node:http';
+import { WebSocketServer, WebSocket } from 'ws';
+import { LiteAgentRuntime, type HostPushMessage } from './runtime.js';
+
+export interface RpcRequestEnvelope {
+  id: string;
+  method: string;
+  params?: Record<string, any>;
+}
+
+export interface RpcResponseEnvelope {
+  id: string;
+  ok: boolean;
+  result?: unknown;
+  error?: string;
+}
+
+export class HostRpcServer {
+  readonly runtime: LiteAgentRuntime;
+  private readonly host: string;
+  private readonly port: number;
+  private httpServer: http.Server | null = null;
+  private wss: WebSocketServer | null = null;
+  private readonly clients = new Set<WebSocket>();
+  private unsubscribeRuntime: (() => void) | null = null;
+
+  constructor(options: { runtime?: LiteAgentRuntime; host?: string; port?: number } = {}) {
+    this.runtime = options.runtime ?? new LiteAgentRuntime();
+    this.host = options.host ?? '127.0.0.1';
+    this.port = options.port ?? this.runtime.settingsScope.getSnapshot().value.developer.rpcPort ?? 17321;
+  }
+
+  get url(): string {
+    return `ws://${this.host}:${this.port}`;
+  }
+
+  async start(): Promise<{ host: string; port: number; wsUrl: string }> {
+    if (this.httpServer) {
+      return { host: this.host, port: this.port, wsUrl: this.url };
+    }
+
+    this.httpServer = http.createServer((req, res) => {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+      if (req.method === 'OPTIONS') {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+      if (req.url === '/health') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, app: 'Lite Agent Host RPC', port: this.port }));
+        return;
+      }
+      res.writeHead(404);
+      res.end('Not Found');
+    });
+
+    this.wss = new WebSocketServer({ server: this.httpServer });
+    this.wss.on('connection', (ws) => {
+      this.clients.add(ws);
+      ws.on('close', () => {
+        this.clients.delete(ws);
+      });
+      ws.on('message', (raw) => {
+        void this.handleMessage(ws, raw.toString('utf8'));
+      });
+    });
+
+    this.unsubscribeRuntime = this.runtime.subscribe((push: HostPushMessage) => {
+      const encoded = JSON.stringify({ push });
+      for (const client of this.clients) {
+        if (client.readyState === WebSocket.OPEN) {
+          client.send(encoded);
+        }
+      }
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      this.httpServer!.once('error', reject);
+      this.httpServer!.listen(this.port, this.host, () => resolve());
+    });
+
+    return { host: this.host, port: this.port, wsUrl: this.url };
+  }
+
+  async stop(): Promise<void> {
+    this.unsubscribeRuntime?.();
+    this.unsubscribeRuntime = null;
+    for (const c of this.clients) {
+      c.close();
+    }
+    this.clients.clear();
+    await new Promise<void>((resolve) => {
+      this.wss?.close(() => resolve());
+      if (!this.wss) resolve();
+    });
+    await new Promise<void>((resolve) => {
+      this.httpServer?.close(() => resolve());
+      if (!this.httpServer) resolve();
+    });
+    this.wss = null;
+    this.httpServer = null;
+    await this.runtime.dispose();
+  }
+
+  async dispatchRpc(method: string, params: Record<string, any> = {}): Promise<unknown> {
+    const rt = this.runtime;
+    switch (method) {
+      case 'app.bootstrap':
+        return rt.getBootstrapState();
+      case 'session.create':
+        return rt.createSession(params);
+      case 'session.listGrouped':
+        return rt.store.listSessionsGrouped();
+      case 'session.get':
+        return rt.getSessionDetail(String(params.sessionId));
+      case 'session.deleteImpact':
+        return rt.getSessionDeleteImpact(String(params.sessionId));
+      case 'session.delete':
+        return rt.deleteSession(String(params.sessionId));
+      case 'session.recallMessage':
+        return rt.recallSessionMessage(String(params.sessionId), String(params.eventId));
+      case 'session.setWorkspace':
+        return rt.setSessionWorkspace(String(params.sessionId), params.workspacePath ?? null);
+      case 'session.sendMessage':
+        return rt.sendMessage(params as any);
+      case 'session.editQueued':
+        return { ok: rt.editQueuedMessage(String(params.sessionId), String(params.messageId), String(params.text)) };
+      case 'session.cancelQueued':
+        return { ok: rt.cancelQueuedMessage(String(params.sessionId), String(params.messageId)) };
+      case 'session.cancel':
+        return { cancelled: rt.cancelSession(String(params.sessionId)) };
+      case 'session.search':
+        return rt.searchSessions(String(params.query ?? ''), params.activeSessionId);
+      case 'session.uploadAttachment':
+        return rt.uploadAttachment(params as any);
+      case 'permissions.setPreset':
+        return rt.setPermissionPreset(String(params.sessionId), params.preset);
+      case 'permissions.setPlanMode':
+        return rt.setPlanMode(String(params.sessionId), Boolean(params.enabled));
+      case 'permissions.resolveApproval':
+        return { resolved: rt.resolveApproval(String(params.requestId), params.resolution) };
+      case 'tools.setMode':
+        return rt.setToolMode(String(params.sessionId), params.mode);
+      case 'providers.list':
+        return rt.catalog.listConfigurableProviders();
+      case 'providers.scan':
+        return rt.scanProvider(params.providerId);
+      case 'providers.probe':
+        return rt.probeEndpoint(params as any);
+      case 'providers.add':
+        return rt.addProvider(params as any);
+      case 'providers.update':
+        return rt.updateProvider(params as any);
+      case 'providers.remove':
+        return rt.removeProvider(String(params.providerId));
+      case 'settings.patch':
+        return rt.patchSettings(Number(params.expectedRevision), params.patch ?? {});
+      case 'credentials.set':
+        return rt.setCredential(String(params.keyRef), String(params.value ?? ''));
+      case 'memory.list':
+        return rt.memory.listAll(params.category);
+      case 'memory.save':
+        return rt.saveMemory(params as any);
+      case 'memory.delete':
+        return { deleted: rt.deleteMemory(String(params.id)) };
+      case 'memory.autoDream':
+        return rt.runAutoDream(params.workspacePath);
+      case 'skills.list':
+        return rt.skills.list();
+      case 'skills.toggle':
+        return rt.toggleSkill(String(params.id), Boolean(params.enabled));
+      case 'subagents.fork':
+        return rt.runParallelForks(String(params.sessionId), params.branches ?? []);
+      case 'mcp.connect':
+        return rt.connectMcpServer(params.config);
+      case 'mcp.list':
+        return rt.mcp.listConnected();
+      case 'sandbox.capabilities':
+        return rt.getSandboxCapabilities();
+      case 'terminals.list':
+        return {
+          terminals: rt.getDetectedTerminals(Boolean(params.refresh)),
+          active: rt.resolveActiveTerminal(),
+        };
+      case 'file.preview':
+        return rt.previewFile({
+          filePath: String(params.filePath ?? ''),
+          sessionId: params.sessionId ?? null,
+          workspacePath: params.workspacePath ?? null,
+        });
+      case 'file.revealInExplorer':
+        return rt.revealInFileExplorer({
+          filePath: String(params.filePath ?? ''),
+          sessionId: params.sessionId ?? null,
+          workspacePath: params.workspacePath ?? null,
+        });
+      default:
+        throw new Error(`Unknown RPC method: ${method}`);
+    }
+  }
+
+  private async handleMessage(ws: WebSocket, raw: string): Promise<void> {
+    let req: RpcRequestEnvelope;
+    try {
+      req = JSON.parse(raw) as RpcRequestEnvelope;
+    } catch {
+      return;
+    }
+    const resp: RpcResponseEnvelope = { id: req.id, ok: true };
+    try {
+      resp.result = await this.dispatchRpc(req.method, req.params ?? {});
+    } catch (err) {
+      resp.ok = false;
+      resp.error = err instanceof Error ? err.message : String(err);
+    }
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(resp));
+    }
+  }
+}

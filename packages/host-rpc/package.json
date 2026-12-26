@@ -1,0 +1,40 @@
+{
+  "name": "@lite-agent/host-rpc",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "lite-agent-host": "./dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "dev": "tsc -p tsconfig.json && node dist/cli.js"
+  },
+  "dependencies": {
+    "@lite-agent/kernel": "workspace:*",
+    "@lite-agent/session": "workspace:*",
+    "@lite-agent/llm": "workspace:*",
+    "@lite-agent/loop": "workspace:*",
+    "@lite-agent/tools": "workspace:*",
+    "@lite-agent/code-mode": "workspace:*",
+    "@lite-agent/sandbox": "workspace:*",
+    "@lite-agent/permissions": "workspace:*",
+    "@lite-agent/compaction": "workspace:*",
+    "@lite-agent/subagents": "workspace:*",
+    "@lite-agent/memory": "workspace:*",
+    "@lite-agent/hooks": "workspace:*",
+    "ws": "^8.18.1",
+    "yaml": "^2.7.1"
+  },
+  "devDependencies": {
+    "@types/ws": "^8.18.1"
+  }
+}

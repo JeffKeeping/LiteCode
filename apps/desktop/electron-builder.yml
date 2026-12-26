@@ -1,0 +1,40 @@
+appId: com.liteagent.desktop
+productName: Lite Agent
+copyright: Copyright © 2026 Lite Agent
+asar: true
+npmRebuild: false
+nodeGypRebuild: false
+directories:
+  buildResources: build
+  output: release
+files:
+  - dist/**/*
+  - dist-electron/main.cjs
+  - dist-electron/preload.cjs
+  - build/icon.png
+  - build/icon.ico
+  - package.json
+  - "!node_modules/**/*"
+win:
+  icon: build/icon.ico
+  executableName: Lite Agent
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Lite Agent
+  installerIcon: build/icon.ico
+  uninstallerIcon: build/icon.ico
+  installerHeaderIcon: build/icon.ico
+  artifactName: "Lite-Agent-Setup-${version}.exe"
+portable:
+  artifactName: "Lite-Agent-Portable-${version}.exe"

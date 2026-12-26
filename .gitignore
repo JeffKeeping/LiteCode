@@ -1,0 +1,13 @@
+node_modules/
+dist/
+dist-electron/
+release/
+apps/desktop/release/
+.lite-agent-data/
+.credentials.yaml
+.env
+.env.*
+*.log
+*.tsbuildinfo
+.DS_Store
+Thumbs.db

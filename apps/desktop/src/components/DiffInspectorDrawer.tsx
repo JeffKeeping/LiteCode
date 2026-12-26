@@ -1,0 +1,411 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import { ChevronsUpDown, X } from 'lucide-react';
+import { useI18n } from '../i18n';
+import { BrandFolderIcon, BrandStepDiffDrawerIcon } from './BrandIcons';
+import { ErrorBoundary } from './ErrorBoundary';
+
+export interface DiffDrawerTarget {
+  filePath: string;
+  displayName: string;
+  before: string;
+  after: string;
+  addedLines?: number;
+  removedLines?: number;
+}
+
+interface DiffLine {
+  kind: 'ctx' | 'add' | 'del';
+  oldLine: number | null;
+  newLine: number | null;
+  text: string;
+}
+
+type DiffRenderChunk =
+  | { type: 'line'; line: DiffLine; idx: number }
+  | {
+      type: 'collapsed';
+      id: string;
+      lines: DiffLine[];
+      startOld: number;
+      endOld: number;
+    };
+
+const CONTEXT_MARGIN = 3;
+const MIN_FOLD_LINES = 6;
+const MAX_LCS_CELLS = 1_200_000;
+
+function splitLines(raw: string): string[] {
+  if (!raw) return [];
+  return raw.replace(/\r\n/g, '\n').split('\n');
+}
+
+/**
+ * Computes a genuine line-by-line unified diff with O(N) common prefix/suffix trimming
+ * and exact LCS DP for the changed middle window (safe fallback for giant files).
+ */
+function computeUnifiedDiff(beforeRaw: string, afterRaw: string): DiffLine[] {
+  const a = splitLines(beforeRaw);
+  const b = splitLines(afterRaw);
+
+  if (a.length === 0 && b.length === 0) return [];
+  if (a.length === 0) {
+    return b.map((text, idx) => ({ kind: 'add', oldLine: null, newLine: idx + 1, text }));
+  }
+  if (b.length === 0) {
+    return a.map((text, idx) => ({ kind: 'del', oldLine: idx + 1, newLine: null, text }));
+  }
+
+  let prefix = 0;
+  const minLen = Math.min(a.length, b.length);
+  while (prefix < minLen && a[prefix] === b[prefix]) {
+    prefix++;
+  }
+
+  let suffix = 0;
+  while (
+    suffix < minLen - prefix &&
+    a[a.length - 1 - suffix] === b[b.length - 1 - suffix]
+  ) {
+    suffix++;
+  }
+
+  const midA = a.slice(prefix, a.length - suffix);
+  const midB = b.slice(prefix, b.length - suffix);
+  const result: DiffLine[] = [];
+
+  for (let i = 0; i < prefix; i++) {
+    result.push({ kind: 'ctx', oldLine: i + 1, newLine: i + 1, text: a[i]! });
+  }
+
+  const m = midA.length;
+  const n = midB.length;
+
+  if (m === 0) {
+    for (let j = 0; j < n; j++) {
+      result.push({ kind: 'add', oldLine: null, newLine: prefix + j + 1, text: midB[j]! });
+    }
+  } else if (n === 0) {
+    for (let i = 0; i < m; i++) {
+      result.push({ kind: 'del', oldLine: prefix + i + 1, newLine: null, text: midA[i]! });
+    }
+  } else if (m * n <= MAX_LCS_CELLS) {
+    const stride = n + 1;
+    const dp = new Int32Array((m + 1) * stride);
+    for (let i = m - 1; i >= 0; i--) {
+      const rowOff = i * stride;
+      const nextRowOff = (i + 1) * stride;
+      const ai = midA[i];
+      for (let j = n - 1; j >= 0; j--) {
+        if (ai === midB[j]) {
+          dp[rowOff + j] = dp[nextRowOff + j + 1]! + 1;
+        } else {
+          const down = dp[nextRowOff + j]!;
+          const right = dp[rowOff + j + 1]!;
+          dp[rowOff + j] = down >= right ? down : right;
+        }
+      }
+    }
+
+    let i = 0;
+    let j = 0;
+    while (i < m && j < n) {
+      if (midA[i] === midB[j]) {
+        result.push({
+          kind: 'ctx',
+          oldLine: prefix + i + 1,
+          newLine: prefix + j + 1,
+          text: midA[i]!,
+        });
+        i++;
+        j++;
+      } else if (dp[(i + 1) * stride + j]! >= dp[i * stride + (j + 1)]!) {
+        result.push({ kind: 'del', oldLine: prefix + i + 1, newLine: null, text: midA[i]! });
+        i++;
+      } else {
+        result.push({ kind: 'add', oldLine: null, newLine: prefix + j + 1, text: midB[j]! });
+        j++;
+      }
+    }
+    while (i < m) {
+      result.push({ kind: 'del', oldLine: prefix + i + 1, newLine: null, text: midA[i]! });
+      i++;
+    }
+    while (j < n) {
+      result.push({ kind: 'add', oldLine: null, newLine: prefix + j + 1, text: midB[j]! });
+      j++;
+    }
+  } else {
+    // Fallback for gigantic diff blocks: clean deletion + addition block without freezing renderer
+    for (let i = 0; i < m; i++) {
+      result.push({ kind: 'del', oldLine: prefix + i + 1, newLine: null, text: midA[i]! });
+    }
+    for (let j = 0; j < n; j++) {
+      result.push({ kind: 'add', oldLine: null, newLine: prefix + j + 1, text: midB[j]! });
+    }
+  }
+
+  for (let k = 0; k < suffix; k++) {
+    const oldIdx = a.length - suffix + k;
+    const newIdx = b.length - suffix + k;
+    result.push({
+      kind: 'ctx',
+      oldLine: oldIdx + 1,
+      newLine: newIdx + 1,
+      text: a[oldIdx]!,
+    });
+  }
+
+  return result;
+}
+
+/**
+ * Collapses long stretches of unchanged context lines outside the +/- 3 line hunk margin.
+ */
+function buildFoldedChunks(lines: DiffLine[]): DiffRenderChunk[] {
+  const n = lines.length;
+  if (n === 0) return [];
+
+  const visible = new Uint8Array(n);
+  let hasAnyChange = false;
+  for (let i = 0; i < n; i++) {
+    if (lines[i]!.kind !== 'ctx') {
+      hasAnyChange = true;
+      const start = Math.max(0, i - CONTEXT_MARGIN);
+      const end = Math.min(n - 1, i + CONTEXT_MARGIN);
+      for (let k = start; k <= end; k++) visible[k] = 1;
+    }
+  }
+
+  if (!hasAnyChange) {
+    return lines.map((line, idx) => ({ type: 'line', line, idx }));
+  }
+
+  const chunks: DiffRenderChunk[] = [];
+  let i = 0;
+  while (i < n) {
+    if (visible[i]) {
+      chunks.push({ type: 'line', line: lines[i]!, idx: i });
+      i++;
+    } else {
+      const start = i;
+      while (i < n && !visible[i]) i++;
+      const hidden = lines.slice(start, i);
+      if (hidden.length < MIN_FOLD_LINES) {
+        for (let k = start; k < i; k++) {
+          chunks.push({ type: 'line', line: lines[k]!, idx: k });
+        }
+      } else {
+        chunks.push({
+          type: 'collapsed',
+          id: `fold_${start}_${i}`,
+          lines: hidden,
+          startOld: hidden[0]?.oldLine ?? start + 1,
+          endOld: hidden[hidden.length - 1]?.oldLine ?? i,
+        });
+      }
+    }
+  }
+  return chunks;
+}
+
+const TOKEN_RE =
+  /(\/\/.*$|\/\*[\s\S]*?\*\/|<!--[\s\S]*?-->|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|<\/?[A-Za-z][A-Za-z0-9-]*\b|\b(?:import|export|from|default|const|let|var|function|return|async|await|if|else|for|while|switch|case|break|continue|try|catch|finally|throw|new|class|extends|implements|interface|type|enum|public|private|protected|readonly|static|true|false|null|undefined|void|typeof|instanceof|def|elif|pass|yield|lambda|with|as|in|not|and|or|struct|fn|pub|mut|match|impl|use|mod)\b|\b\d+(?:\.\d+)?\b)/gm;
+
+function renderHighlightedCode(line: string): React.ReactNode {
+  if (!line) return '\u00A0';
+  if (line.length > 900) return line;
+
+  const trimmed = line.trimStart();
+  if (trimmed.startsWith('#') && !trimmed.startsWith('#include') && !trimmed.startsWith('#!')) {
+    // Python/YAML/Shell comment heuristic
+    return <span className="syn-comment">{line}</span>;
+  }
+
+  const nodes: React.ReactNode[] = [];
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  let key = 0;
+  TOKEN_RE.lastIndex = 0;
+
+  while ((match = TOKEN_RE.exec(line)) !== null) {
+    if (match.index > lastIndex) {
+      nodes.push(line.slice(lastIndex, match.index));
+    }
+    const tok = match[0];
+    let cls = 'syn-kw';
+    if (tok.startsWith('//') || tok.startsWith('/*') || tok.startsWith('<!--')) {
+      cls = 'syn-comment';
+    } else if (tok.startsWith('"') || tok.startsWith("'") || tok.startsWith('`')) {
+      cls = 'syn-str';
+    } else if (tok.startsWith('<')) {
+      cls = 'syn-tag';
+    } else if (/^\d/.test(tok)) {
+      cls = 'syn-num';
+    }
+    nodes.push(
+      <span key={key++} className={cls}>
+        {tok}
+      </span>
+    );
+    lastIndex = TOKEN_RE.lastIndex;
+  }
+
+  if (lastIndex < line.length) {
+    nodes.push(line.slice(lastIndex));
+  }
+  return nodes.length > 0 ? nodes : line;
+}
+
+export const DiffInspectorDrawer: React.FC<{
+  target: DiffDrawerTarget | null;
+  onClose: () => void;
+  onRevealInExplorer: (filePath: string) => void;
+}> = React.memo(({ target, onClose, onRevealInExplorer }) => {
+  const { t } = useI18n();
+  const [expandedFolds, setExpandedFolds] = useState<Record<string, boolean>>({});
+
+  useEffect(() => {
+    setExpandedFolds({});
+  }, [target?.filePath, target?.before, target?.after]);
+
+  useEffect(() => {
+    if (!target) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [target, onClose]);
+
+  const diffLines = useMemo(
+    () => (target ? computeUnifiedDiff(target.before, target.after) : []),
+    [target]
+  );
+
+  const chunks = useMemo(() => buildFoldedChunks(diffLines), [diffLines]);
+
+  const stats = useMemo(() => {
+    let added = 0;
+    let removed = 0;
+    for (const l of diffLines) {
+      if (l.kind === 'add') added++;
+      else if (l.kind === 'del') removed++;
+    }
+    return {
+      added: target?.addedLines !== undefined && added === 0 ? target.addedLines : added,
+      removed: target?.removedLines !== undefined && removed === 0 ? target.removedLines : removed,
+    };
+  }, [diffLines, target?.addedLines, target?.removedLines]);
+
+  if (!target) return null;
+
+  return (
+    <aside className="diff-drawer-pane" aria-label={t('diffDrawerTitle')}>
+      <div className="diff-drawer-header">
+        <div className="diff-drawer-title-group">
+          <span className="diff-drawer-icon">
+            <BrandStepDiffDrawerIcon size={15} strokeWidth={1.65} />
+          </span>
+          <div className="diff-drawer-path-wrap">
+            <span className="diff-drawer-filename" title={target.filePath}>
+              {target.displayName}
+            </span>
+            <span className="diff-drawer-fullpath" title={target.filePath}>
+              {target.filePath}
+            </span>
+          </div>
+        </div>
+
+        <div className="diff-drawer-actions">
+          <span className="diff-delta-group diff-drawer-stats">
+            <span className="diff-delta-add">+{stats.added}</span>
+            <span className="diff-delta-del">-{stats.removed}</span>
+          </span>
+          {target.filePath && (
+            <button
+              type="button"
+              className="icon-btn"
+              title={t('openInFileExplorer')}
+              aria-label={t('openInFileExplorer')}
+              onClick={() => onRevealInExplorer(target.filePath)}
+            >
+              <BrandFolderIcon size={15} />
+            </button>
+          )}
+          <button
+            type="button"
+            className="icon-btn"
+            title={t('close')}
+            aria-label={t('close')}
+            onClick={onClose}
+          >
+            <X size={15} strokeWidth={1.7} />
+          </button>
+        </div>
+      </div>
+
+      <div className="diff-drawer-body">
+        <ErrorBoundary compact>
+          {chunks.length === 0 ? (
+            <div className="preview-fallback">
+              <div className="muted-note">{t('diffEmpty')}</div>
+            </div>
+          ) : (
+            <div className="unified-diff-table" role="table" aria-label={target.displayName}>
+              {chunks.map((chunk) => {
+                if (chunk.type === 'collapsed' && !expandedFolds[chunk.id]) {
+                  return (
+                    <button
+                      key={chunk.id}
+                      type="button"
+                      className="diff-fold-bar"
+                      onClick={() =>
+                        setExpandedFolds((prev) => ({ ...prev, [chunk.id]: true }))
+                      }
+                    >
+                      <span className="diff-fold-gutter">
+                        <ChevronsUpDown size={13} strokeWidth={1.7} />
+                      </span>
+                      <span className="diff-fold-label">
+                        {t('diffExpandLines').replace('{count}', String(chunk.lines.length))}
+                      </span>
+                      <span className="diff-fold-range">
+                        L{chunk.startOld}–L{chunk.endOld}
+                      </span>
+                    </button>
+                  );
+                }
+
+                const linesToRender = chunk.type === 'line' ? [chunk.line] : chunk.lines;
+                return (
+                  <React.Fragment key={chunk.type === 'line' ? `l_${chunk.idx}` : chunk.id}>
+                    {linesToRender.map((ln, subIdx) => (
+                      <div
+                        key={`${chunk.type === 'line' ? chunk.idx : chunk.id}_${subIdx}`}
+                        className={`diff-row ${ln.kind}`}
+                        role="row"
+                      >
+                        <span className="diff-ln old" role="cell">
+                          {ln.oldLine ?? ''}
+                        </span>
+                        <span className="diff-ln new" role="cell">
+                          {ln.newLine ?? ''}
+                        </span>
+                        <span className="diff-sign" role="cell">
+                          {ln.kind === 'add' ? '+' : ln.kind === 'del' ? '-' : ' '}
+                        </span>
+                        <span className="diff-code" role="cell">
+                          {renderHighlightedCode(ln.text)}
+                        </span>
+                      </div>
+                    ))}
+                  </React.Fragment>
+                );
+              })}
+            </div>
+          )}
+        </ErrorBoundary>
+      </div>
+    </aside>
+  );
+});
