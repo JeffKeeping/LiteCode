@@ -330,7 +330,7 @@ export class LiteAgentRuntime {
     const availableTerminals = this.getDetectedTerminals(true);
     return {
       appName: 'Lite Agent',
-      version: '0.2.1',
+      version: '0.2.2',
       homeDir: this.homeDir,
       sandbox: probeSandboxCapabilities(),
       availableTerminals,

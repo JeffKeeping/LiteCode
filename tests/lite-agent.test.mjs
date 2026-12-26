@@ -900,7 +900,7 @@ test('12. Round-4 Regressions: Workspace sandboxing, atomic message recall, max-
   const runtime = new LiteAgentRuntime({ homeDir });
   try {
     const boot = runtime.getBootstrapState();
-    assert.equal(boot.version, '0.2.1');
+    assert.equal(boot.version, '0.2.2');
     assert.ok(boot.settings.compaction.maxParallelToolCalls >= 12);
     assert.equal(boot.settings.developer.workspaceDefault, '');
 

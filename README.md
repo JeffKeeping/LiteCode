@@ -19,7 +19,7 @@ Minimalist microkernel, multi-model desktop AI Agent software built on 14 cohesi
 | 11 | `packages/memory` | 4-category YAML Frontmatter memories (`user`/`feedback`/`project`/`reference`), `MEMORY.md` cap (200 lines / 25KB), dual-track BM25+fast-model prefetch, file-locked 4-phase `autoDream`, Scoped Skills, lazy SQLite FTS5 (`unicode61`, `openAt: first-search`) |
 | 12 | `packages/hooks` | In-process waterfall bus + 18 declarative lifecycle hooks (`command` exit-code-2 block, `prompt`, `agent`, `http` with SSRF guard, `mcp_tool`) + MCP JSON-RPC bridge |
 | 13 | `packages/host-rpc` | Local WebSocket RPC server (`ws://127.0.0.1:17321`), `SessionProjection` push stream, bidirectional Approval channel, `SettingsScope` optimistic-lock instant persistence |
-| 14 | `apps/desktop` | Electron + React + Vite minimalist split-pane desktop app, dual-theme surface elevation (Light/Dark), Composite Status Trigger cascading popover, unified Tool & Approval Cards, Right Inspector, `SlotRegistry`, Master-Detail Zero-Footer Auto-Save Settings Modal (`Ctrl+,`) |
+| 14 | `apps/desktop` | Electron + React + Vite monochrome utility desktop app with workspace-scoped Electric Purple accents, original custom 24x24 linear iconography, nested execution timeline, slide-out IDE Unified Diff drawer, floating Todo bar, conditional top-right subagent pill, 2-hour rotating hero headlines, auto-detected OS terminal binding, and Zero-Footer Auto-Save Settings (`Ctrl+,`) |
 
 ## Quick Start
 
