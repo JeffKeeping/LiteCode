@@ -4,6 +4,7 @@ import type { LiteContext } from '@lite-agent/kernel';
 import type { JsonlSessionStore } from '@lite-agent/session';
 import {
   ContextOverflowError,
+  estimateTokens,
   type ContentBlock,
   type LlmGateway,
   type LlmMessage,
@@ -14,12 +15,14 @@ import {
   type ReasoningEffort,
 } from '@lite-agent/llm';
 import type {
+  PageCaptureRequest,
+  PageCaptureResult,
   ToolExecutionOutcome,
   ToolPipeline,
   ToolRestrictMask,
   ToolsPresentationMode,
 } from '@lite-agent/tools';
-import type { PermissionEngine } from '@lite-agent/permissions';
+import type { PermissionAxes, PermissionEngine } from '@lite-agent/permissions';
 import type { CompactionPipeline } from '@lite-agent/compaction';
 import type { HookEngine } from '@lite-agent/hooks';
 import { DualQueueInbox } from './inbox.js';
@@ -56,11 +59,18 @@ export type LoopStreamEvent =
   | { type: 'step_start'; step: number }
   | { type: 'thinking_delta'; text: string }
   | { type: 'text_delta'; text: string }
+  | { type: 'throughput'; outputTokens: number; decodeDurationMs: number; tokensPerSec: number }
   | { type: 'tool_call_started'; toolCallId: string; toolName: string; callCard: unknown; args: Record<string, unknown> }
   | { type: 'tool_call_finished'; outcome: ToolExecutionOutcome }
   | { type: 'compaction'; layer: string; utilization: number }
   | { type: 'self_heal'; reason: string }
   | { type: 'turn_complete'; stopReason: LlmStopReason; text: string; usage?: LlmUsage };
+
+export interface TurnRuntimeMetrics {
+  decodeDurationMs: number;
+  decodeOutputTokens: number;
+  consecutiveSmallEditsByFile: Map<string, number>;
+}
 
 export interface LoopState {
   sessionId: string;
@@ -83,6 +93,7 @@ export interface LoopState {
   activeGoal?: string | null;
   sourceSubagentId?: string;
   sourceSubagentRole?: string;
+  turnPermissionAxes?: PermissionAxes;
   guards: LoopGuards;
   deps: {
     kernel: LiteContext;
@@ -95,6 +106,7 @@ export interface LoopState {
     inbox: DualQueueInbox;
     runtimeContext: RuntimeContextProjection;
     getCleanEnv: () => Record<string, string>;
+    capturePage?: (req: PageCaptureRequest) => Promise<PageCaptureResult>;
   };
 }
 
@@ -113,6 +125,12 @@ export async function* runAgentLoop(
   state.guards.stopHookBlockingCount = 0;
 
   const turnStartedAt = Date.now();
+  // Round-12 Item 2: Lock immutable Turn-Scoped Permission Snapshot at turn departure.
+  // Mid-turn permission toggles only update nextTurnPermissionPolicy and NEVER disrupt this turn.
+  const turnPermissionSnapshot: PermissionAxes = Object.freeze({
+    ...(state.turnPermissionAxes ?? state.deps.permissions.getAxes(state.sessionId)),
+  });
+
   state.deps.store.append(state.sessionId, {
     type: 'turn/start',
     source: 'system',
@@ -122,17 +140,30 @@ export async function* runAgentLoop(
       modelId: state.modelId,
       reasoningEffort: state.reasoningEffort,
       startedAt: turnStartedAt,
+      sandboxMode: turnPermissionSnapshot.sandboxMode,
+      approvalPolicy: turnPermissionSnapshot.approvalPolicy,
     },
   });
 
   let finalStopReason: LlmStopReason = 'end_turn';
   let finalText = '';
   let stepNumber = 0;
+  const turnMetrics: TurnRuntimeMetrics = {
+    decodeDurationMs: 0,
+    decodeOutputTokens: 0,
+    consecutiveSmallEditsByFile: new Map<string, number>(),
+  };
 
   try {
     while (!signal.aborted && stepNumber < state.maxStepsPerTurn) {
       stepNumber += 1;
-      const outcome = yield* executeSingleStep(state, stepNumber, signal);
+      const outcome = yield* executeSingleStep(
+        state,
+        stepNumber,
+        signal,
+        turnMetrics,
+        turnPermissionSnapshot
+      );
       if (outcome.lastText) finalText = outcome.lastText;
       if (outcome.next !== NEXT_ROUND) {
         finalStopReason = outcome.stopReason;
@@ -143,6 +174,10 @@ export async function* runAgentLoop(
       finalStopReason = 'aborted';
     }
   } finally {
+    const tokensPerSec =
+      turnMetrics.decodeDurationMs >= 20 && turnMetrics.decodeOutputTokens > 0
+        ? Math.round((turnMetrics.decodeOutputTokens / (Math.max(50, turnMetrics.decodeDurationMs) / 1000)) * 10) / 10
+        : 0;
     state.deps.store.append(state.sessionId, {
       type: 'turn/end',
       source: 'system',
@@ -151,6 +186,9 @@ export async function* runAgentLoop(
         stopReason: finalStopReason,
         steps: stepNumber,
         durationMs: Math.max(0, Date.now() - turnStartedAt),
+        outputTokens: turnMetrics.decodeOutputTokens,
+        decodeDurationMs: turnMetrics.decodeDurationMs,
+        tokensPerSec,
       },
     });
     state.deps.store.flush(state.sessionId);
@@ -163,12 +201,14 @@ export async function* runAgentLoop(
 async function* executeSingleStep(
   state: LoopState,
   stepNumber: number,
-  signal: AbortSignal
+  signal: AbortSignal,
+  turnMetrics: TurnRuntimeMetrics,
+  turnPermissionSnapshot: PermissionAxes
 ): AsyncGenerator<
   LoopStreamEvent,
   { next: typeof NEXT_ROUND | 'STOP'; stopReason: LlmStopReason; lastText: string }
 > {
-  const { kernel, store, llm, tools, permissions, compaction, hooks, inbox, runtimeContext } = state.deps;
+  const { kernel, store, llm, tools, compaction, hooks, inbox, runtimeContext } = state.deps;
 
   // Drain any pending steering / injected messages at the step boundary
   const steered = inbox.drainSteer();
@@ -181,7 +221,7 @@ async function* executeSingleStep(
   }
 
   // Sync dynamic runtime context ONLY if changed (tail snapshot -> zero KV Cache prefix break)
-  const axes = permissions.getAxes(state.sessionId);
+  const axes = turnPermissionSnapshot;
   runtimeContext.syncIfChanged(state.sessionId, store, {
     sandboxMode: axes.sandboxMode,
     approvalPolicy: axes.approvalPolicy,
@@ -246,7 +286,8 @@ async function* executeSingleStep(
       toolCallId: call.id,
       workspacePath: state.workspacePath,
       sessionTempDir,
-      sandboxMode: permissions.getAxes(state.sessionId).sandboxMode,
+      sandboxMode: turnPermissionSnapshot.sandboxMode,
+      permissionAxesSnapshot: turnPermissionSnapshot,
       terminalId: state.terminalId ?? state.executionTerminal?.id ?? null,
       signal,
       kernel,
@@ -256,6 +297,7 @@ async function* executeSingleStep(
       emitSessionEvent: (type, payload) => {
         store.append(state.sessionId, { type: type as any, source: 'system', payload });
       },
+      capturePage: state.deps.capturePage,
     }),
   });
 
@@ -272,6 +314,31 @@ async function* executeSingleStep(
   let stopReason: LlmStopReason = 'end_turn';
   let finalUsage: LlmUsage | undefined;
   let malformedToolError: string | null = null;
+
+  // Round-9 Item 6: Pure LLM decode duration & token throughput tracker (excludes tool wait!)
+  let stepDecodeStartMs: number | null = null;
+  let stepEstimatedOutTokens = 0;
+  let stepToolArgsChars = 0;
+  let lastThroughputEmitMs = 0;
+  const systemPromptTokens = estimateTokens(state.systemPrompt);
+  const toolDefinitionTokens = estimateTokens(JSON.stringify(toolSchemas));
+
+  const computeAndEmitThroughput = (nowMs: number, force: boolean): LoopStreamEvent | null => {
+    if (stepDecodeStartMs === null) return null;
+    if (!force && nowMs - lastThroughputEmitMs < 350) return null;
+    const liveStepMs = Math.max(1, nowMs - stepDecodeStartMs);
+    const totalMs = turnMetrics.decodeDurationMs + liveStepMs;
+    const totalOut = turnMetrics.decodeOutputTokens + stepEstimatedOutTokens;
+    if (totalMs < 120 || totalOut <= 0) return null;
+    lastThroughputEmitMs = nowMs;
+    const tps = Math.round((totalOut / (totalMs / 1000)) * 10) / 10;
+    return {
+      type: 'throughput',
+      outputTokens: totalOut,
+      decodeDurationMs: totalMs,
+      tokensPerSec: tps,
+    };
+  };
 
   try {
     // WAL checkpoint around LLM stream
@@ -294,13 +361,30 @@ async function* executeSingleStep(
 
     for await (const chunk of stream) {
       if (signal.aborted) break;
+      const nowMs = Date.now();
       if (chunk.type === 'thinking_delta') {
+        if (stepDecodeStartMs === null) stepDecodeStartMs = nowMs;
         assistantThinking += chunk.text;
+        stepEstimatedOutTokens += Math.max(1, estimateTokens(chunk.text));
         yield { type: 'thinking_delta', text: chunk.text };
+        const tEv = computeAndEmitThroughput(nowMs, false);
+        if (tEv) yield tEv;
       } else if (chunk.type === 'text_delta') {
+        if (stepDecodeStartMs === null) stepDecodeStartMs = nowMs;
         assistantText += chunk.text;
+        stepEstimatedOutTokens += Math.max(1, estimateTokens(chunk.text));
         yield { type: 'text_delta', text: chunk.text };
+        const tEv = computeAndEmitThroughput(nowMs, false);
+        if (tEv) yield tEv;
+      } else if (chunk.type === 'tool_call_delta') {
+        if (stepDecodeStartMs === null) stepDecodeStartMs = nowMs;
+        stepToolArgsChars += chunk.argumentsDelta.length;
+        if (stepToolArgsChars >= 16) {
+          stepEstimatedOutTokens += Math.floor(stepToolArgsChars / 4);
+          stepToolArgsChars = stepToolArgsChars % 4;
+        }
       } else if (chunk.type === 'tool_call_complete') {
+        if (stepDecodeStartMs === null) stepDecodeStartMs = nowMs;
         completedToolCalls.push(chunk);
         if (chunk.malformedError) {
           malformedToolError = `Malformed JSON arguments for tool "${chunk.name}": ${chunk.malformedError}`;
@@ -336,6 +420,29 @@ async function* executeSingleStep(
       } else if (chunk.type === 'done') {
         stopReason = chunk.stopReason;
         finalUsage = chunk.usage;
+      }
+    }
+
+    // Commit pure LLM decode duration & authoritative output token count BEFORE tool waits!
+    if (stepDecodeStartMs !== null) {
+      const stepMs = Math.max(1, Date.now() - stepDecodeStartMs);
+      const authoritativeStepOut =
+        finalUsage && finalUsage.outputTokens > 0
+          ? finalUsage.outputTokens
+          : stepEstimatedOutTokens;
+      turnMetrics.decodeDurationMs += stepMs;
+      turnMetrics.decodeOutputTokens += authoritativeStepOut;
+      const totalTps =
+        turnMetrics.decodeDurationMs >= 20 && turnMetrics.decodeOutputTokens > 0
+          ? Math.round((turnMetrics.decodeOutputTokens / (Math.max(50, turnMetrics.decodeDurationMs) / 1000)) * 10) / 10
+          : 0;
+      if (totalTps > 0) {
+        yield {
+          type: 'throughput',
+          outputTokens: turnMetrics.decodeOutputTokens,
+          decodeDurationMs: turnMetrics.decodeDurationMs,
+          tokensPerSec: totalTps,
+        };
       }
     }
   } catch (err) {
@@ -386,6 +493,22 @@ async function* executeSingleStep(
     }
   }
 
+  // Round-9 Item 7: Attach exact 3-segment context breakdown (System / Tools / Messages)
+  if (finalUsage) {
+    const totalIn = Math.max(0, finalUsage.inputTokens);
+    const sysTok = Math.min(totalIn, systemPromptTokens);
+    const toolTok = Math.min(Math.max(0, totalIn - sysTok), toolDefinitionTokens);
+    const msgTok = Math.max(0, totalIn - sysTok - toolTok);
+    finalUsage = {
+      ...finalUsage,
+      breakdown: {
+        systemPromptTokens: sysTok,
+        toolDefinitionTokens: toolTok,
+        messageTokens: msgTok,
+      },
+    };
+  }
+
   if (assistantBlocks.length > 0) {
     store.append(state.sessionId, {
       type: 'assistant/message',
@@ -421,9 +544,12 @@ async function* executeSingleStep(
     const extraContexts: string[] = [];
 
     for (const outcome of outcomes) {
-      const rawModelText = outcome.modelBlocks
-        .map((b) => (b.type === 'text' ? b.text : `[image:${b.mimeType}]`))
-        .join('\n');
+      const textBlocks = outcome.modelBlocks.filter((b): b is { type: 'text'; text: string } => b.type === 'text');
+      const imageBlocks = outcome.modelBlocks.filter(
+        (b): b is Extract<(typeof outcome.modelBlocks)[number], { type: 'image' }> =>
+          b.type === 'image' && Boolean(b.base64)
+      );
+      const rawModelText = textBlocks.map((b) => b.text).join('\n');
 
       // L1 Deterministic Spill Freeze (>50KB non-read tool output)
       const spillCheck = compaction.maybeSpillToolOutput({
@@ -432,6 +558,11 @@ async function* executeSingleStep(
         toolName: outcome.toolName,
         content: rawModelText,
       });
+
+      const persistedContent =
+        imageBlocks.length > 0
+          ? [{ type: 'text', text: spillCheck.content }, ...imageBlocks]
+          : spillCheck.content;
 
       store.append(state.sessionId, {
         type: 'tool/result',
@@ -442,7 +573,7 @@ async function* executeSingleStep(
           ok: outcome.ok,
           isError: !outcome.ok,
           denied: outcome.denied,
-          content: spillCheck.content,
+          content: persistedContent,
           spilled: spillCheck.spilled,
           spillPath: spillCheck.spillPath,
           resultCard: outcome.resultCard,
@@ -454,6 +585,41 @@ async function* executeSingleStep(
 
       if (outcome.additionalContexts.length > 0) {
         extraContexts.push(...outcome.additionalContexts);
+      }
+
+      // Round-9 Item 5: Convergence Churn Guard — detect repeated tiny micro-edits on the same file
+      if (outcome.toolName === 'edit_file' || outcome.toolName === 'write_file') {
+        const targetPath = String(outcome.resultCard?.path ?? '').trim().toLowerCase();
+        if (targetPath && outcome.ok) {
+          const added = Number(outcome.resultCard?.addedLines ?? 0);
+          const removed = Number(outcome.resultCard?.removedLines ?? 0);
+          if (added <= 5 && removed <= 5 && added + removed > 0) {
+            const nextCount = (turnMetrics.consecutiveSmallEditsByFile.get(targetPath) ?? 0) + 1;
+            turnMetrics.consecutiveSmallEditsByFile.set(targetPath, nextCount);
+            if (nextCount === 3) {
+              extraContexts.push(
+                `<convergence-guardrail>You have made ${nextCount} consecutive small edits (<=5 lines each) to "${path.basename(String(outcome.resultCard?.path ?? targetPath))}" with no new error reported. If functional and visual requirements are already met, stop micro-tweaking now, summarize your work, and deliver the final result.</convergence-guardrail>`
+              );
+            } else if (nextCount >= 5) {
+              extraContexts.push(
+                `<convergence-guardrail severity="urgent">Convergence limit reached (${nextCount} consecutive micro-edits on "${path.basename(String(outcome.resultCard?.path ?? targetPath))}"). Do NOT make further cosmetic tweaks; immediately finalize any checklist items and deliver your concise summary to the user.</convergence-guardrail>`
+              );
+            }
+          } else {
+            turnMetrics.consecutiveSmallEditsByFile.delete(targetPath);
+          }
+        }
+      } else if (
+        (outcome.toolName === 'run_shell' || outcome.toolName === 'preview_page_capture') &&
+        (!outcome.ok ||
+          (outcome.toolName === 'preview_page_capture' &&
+            typeof outcome.output === 'object' &&
+            outcome.output !== null &&
+            (((outcome.output as any).consoleErrors?.length ?? 0) > 0 ||
+              ((outcome.output as any).pageErrors?.length ?? 0) > 0)))
+      ) {
+        // Real error discovered -> reset churn counters so fixing genuine bugs is never impeded
+        turnMetrics.consecutiveSmallEditsByFile.clear();
       }
     }
 

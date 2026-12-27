@@ -102,6 +102,12 @@ export interface TodoItem {
   status: 'pending' | 'in_progress' | 'done';
 }
 
+export interface ContextBreakdownState {
+  systemPromptTokens: number;
+  toolDefinitionTokens: number;
+  messageTokens: number;
+}
+
 export interface TokenMeterState {
   inputTokens: number;
   outputTokens: number;
@@ -109,6 +115,7 @@ export interface TokenMeterState {
   contextWindow: number;
   utilization: number;
   compactionCount: number;
+  breakdown?: ContextBreakdownState;
 }
 
 export interface SubagentSummary {
@@ -154,6 +161,76 @@ export interface InboxQueueState {
   steer: Array<{ id: string; text: string; createdAt: number }>;
 }
 
+export function normalizeTodoStatus(raw: unknown): TodoItem['status'] {
+  const s = String(raw ?? '').trim().toLowerCase();
+  if (s === 'done' || s === 'completed' || s === 'complete' || s === 'finished' || s === 'checked') {
+    return 'done';
+  }
+  if (
+    s === 'in_progress' ||
+    s === 'in-progress' ||
+    s === 'inprogress' ||
+    s === 'active' ||
+    s === 'running' ||
+    s === 'working'
+  ) {
+    return 'in_progress';
+  }
+  return 'pending';
+}
+
+export function applyTodoUpdatePayload(
+  prev: readonly TodoItem[],
+  payload: Record<string, unknown>
+): TodoItem[] {
+  const rawList = Array.isArray(payload.todos) ? payload.todos : null;
+  if (!rawList) return [...prev];
+
+  const mergeRequested = payload.merge === true || payload.mode === 'merge';
+  const isPartialDelta =
+    mergeRequested ||
+    (prev.length > 0 &&
+      rawList.length > 0 &&
+      rawList.every(
+        (item: any) =>
+          item &&
+          typeof item.id === 'string' &&
+          prev.some((existing) => existing.id === item.id) &&
+          (typeof item.text !== 'string' || !item.text.trim())
+      ));
+
+  if (isPartialDelta) {
+    const byId = new Map<string, TodoItem>(prev.map((item) => [item.id, { ...item }]));
+    const order = prev.map((item) => item.id);
+    for (let i = 0; i < rawList.length; i++) {
+      const raw = rawList[i] as any;
+      if (!raw || typeof raw !== 'object') continue;
+      const id = String(raw.id ?? `todo_${i + 1}`);
+      const existing = byId.get(id);
+      const text =
+        typeof raw.text === 'string' && raw.text.trim()
+          ? raw.text.trim()
+          : (existing?.text ?? id);
+      const status =
+        raw.status !== undefined
+          ? normalizeTodoStatus(raw.status)
+          : (existing?.status ?? 'pending');
+      byId.set(id, { id, text, status });
+      if (!order.includes(id)) order.push(id);
+    }
+    return order.map((id) => byId.get(id)!).filter(Boolean);
+  }
+
+  return rawList
+    .filter((raw: any) => raw && typeof raw === 'object')
+    .map((raw: any, idx: number) => ({
+      id: String(raw.id ?? `todo_${idx + 1}`),
+      text: String(raw.text ?? raw.content ?? raw.title ?? `Step ${idx + 1}`).trim(),
+      status: normalizeTodoStatus(raw.status),
+    }))
+    .filter((item) => item.text.length > 0);
+}
+
 /**
  * Registers the standard Lite Agent projections consumed by the desktop Inspector & UI.
  */
@@ -163,7 +240,7 @@ export function registerDefaultProjections(registry: ProjectionRegistry): void {
     init: () => [],
     apply: (state, ev) => {
       if (ev.type === 'todo/update' && Array.isArray(ev.payload.todos)) {
-        return ev.payload.todos as TodoItem[];
+        return applyTodoUpdatePayload(state, ev.payload);
       }
       return state;
     },
@@ -186,6 +263,7 @@ export function registerDefaultProjections(registry: ProjectionRegistry): void {
         const inputTokens = u.inputTokens ?? state.inputTokens;
         const outputTokens = u.outputTokens ?? state.outputTokens;
         const cachedTokens = u.cachedTokens ?? state.cachedTokens;
+        const breakdown = u.breakdown ?? state.breakdown;
         return {
           inputTokens,
           outputTokens,
@@ -193,6 +271,7 @@ export function registerDefaultProjections(registry: ProjectionRegistry): void {
           contextWindow,
           utilization: contextWindow > 0 ? Math.min(1, inputTokens / contextWindow) : 0,
           compactionCount: state.compactionCount,
+          breakdown,
         };
       }
       if (ev.type === 'compaction/summary' || ev.type === 'compaction/prune') {

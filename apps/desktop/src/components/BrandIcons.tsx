@@ -861,3 +861,227 @@ export const BrandShieldFullIcon: React.FC<BrandIconProps> = ({
     <circle cx="12" cy="15.4" r="0.95" fill={color} />
   </svg>
 );
+
+/**
+ * Round-10 File-Type Micro-Icons (Uniform 24x24 grid, 1.65px crisp linear stroke)
+ */
+export const BrandDocFileIcon: React.FC<BrandIconProps> = ({
+  size = 14,
+  strokeWidth = 1.65,
+  className,
+  color = 'currentColor',
+}) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 24 24"
+    fill="none"
+    xmlns="http://www.w3.org/2000/svg"
+    className={className}
+    aria-hidden="true"
+  >
+    <path
+      d="M6.5 3.75H14.1L18.5 8.15V18.75C18.5 19.58 17.83 20.25 17 20.25H7C6.17 20.25 5.5 19.58 5.5 18.75V4.75C5.5 4.2 5.95 3.75 6.5 3.75Z"
+      stroke={color}
+      strokeWidth={strokeWidth}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+    <path
+      d="M13.9 3.9V8.3H18.3"
+      stroke={color}
+      strokeWidth={strokeWidth}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+    <path
+      d="M8.75 12.2H15.25M8.75 15.6H13.4"
+      stroke={color}
+      strokeWidth={strokeWidth}
+      strokeLinecap="round"
+    />
+  </svg>
+);
+
+export const BrandMarkdownFileIcon: React.FC<BrandIconProps> = ({
+  size = 14,
+  strokeWidth = 1.65,
+  className,
+  color = 'currentColor',
+}) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 24 24"
+    fill="none"
+    xmlns="http://www.w3.org/2000/svg"
+    className={className}
+    aria-hidden="true"
+  >
+    <rect
+      x="3.25"
+      y="5.25"
+      width="17.5"
+      height="13.5"
+      rx="2.6"
+      stroke={color}
+      strokeWidth={strokeWidth}
+    />
+    <path
+      d="M6.75 15V9.25L9.5 12.35L12.25 9.25V15"
+      stroke={color}
+      strokeWidth={strokeWidth}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+    <path
+      d="M16.5 9.25V14.75M14.5 12.85L16.5 14.9L18.5 12.85"
+      stroke={color}
+      strokeWidth={strokeWidth}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+  </svg>
+);
+
+export const BrandCodeFileIcon: React.FC<BrandIconProps> = ({
+  size = 14,
+  strokeWidth = 1.65,
+  className,
+  color = 'currentColor',
+}) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 24 24"
+    fill="none"
+    xmlns="http://www.w3.org/2000/svg"
+    className={className}
+    aria-hidden="true"
+  >
+    <path
+      d="M6.5 3.75H14.1L18.5 8.15V18.75C18.5 19.58 17.83 20.25 17 20.25H7C6.17 20.25 5.5 19.58 5.5 18.75V4.75C5.5 4.2 5.95 3.75 6.5 3.75Z"
+      stroke={color}
+      strokeWidth={strokeWidth}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+    <path
+      d="M13.9 3.9V8.3H18.3"
+      stroke={color}
+      strokeWidth={strokeWidth}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+    <path
+      d="M10.4 11.75L8.4 13.75L10.4 15.75M13.6 11.75L15.6 13.75L13.6 15.75"
+      stroke={color}
+      strokeWidth={strokeWidth}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+  </svg>
+);
+
+export const BrandImageFileIcon: React.FC<BrandIconProps> = ({
+  size = 14,
+  strokeWidth = 1.65,
+  className,
+  color = 'currentColor',
+}) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 24 24"
+    fill="none"
+    xmlns="http://www.w3.org/2000/svg"
+    className={className}
+    aria-hidden="true"
+  >
+    <rect
+      x="3.75"
+      y="4.5"
+      width="16.5"
+      height="15"
+      rx="2.6"
+      stroke={color}
+      strokeWidth={strokeWidth}
+    />
+    <circle cx="9.2" cy="9.4" r="1.35" fill={color} />
+    <path
+      d="M4.6 16.9L9.4 12.1L12.7 15.4L15.4 12.7L19.4 16.9"
+      stroke={color}
+      strokeWidth={strokeWidth}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+  </svg>
+);
+
+export const BrandVideoFileIcon: React.FC<BrandIconProps> = ({
+  size = 14,
+  strokeWidth = 1.65,
+  className,
+  color = 'currentColor',
+}) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 24 24"
+    fill="none"
+    xmlns="http://www.w3.org/2000/svg"
+    className={className}
+    aria-hidden="true"
+  >
+    <rect
+      x="3.75"
+      y="4.75"
+      width="16.5"
+      height="14.5"
+      rx="2.6"
+      stroke={color}
+      strokeWidth={strokeWidth}
+    />
+    <path
+      d="M10 9.15L15.2 12L10 14.85V9.15Z"
+      stroke={color}
+      strokeWidth={strokeWidth}
+      strokeLinejoin="round"
+    />
+  </svg>
+);
+
+/**
+ * Round-11 Item 1: Workspace Add/Create Folder Icon (Folder-Plus)
+ * Rounded folder silhouette with crisp linear `+` badge at top-right (1.5px stroke).
+ */
+export const BrandFolderPlusIcon: React.FC<BrandIconProps> = ({
+  size = 15,
+  strokeWidth = 1.5,
+  className,
+  color = 'currentColor',
+}) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 24 24"
+    fill="none"
+    xmlns="http://www.w3.org/2000/svg"
+    className={className}
+    aria-hidden="true"
+  >
+    <path
+      d="M13 7.55H11.8C11.2 7.55 10.62 7.29 10.23 6.84L9.25 5.71C8.86 5.26 8.28 5 7.68 5H5.5C4.12 5 3 6.12 3 7.5V17C3 18.38 4.12 19.5 5.5 19.5H18.5C19.88 19.5 21 18.38 21 17V12.2"
+      stroke={color}
+      strokeWidth={strokeWidth}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+    <path
+      d="M18.25 4.25V9.75M15.5 7H21"
+      stroke={color}
+      strokeWidth={strokeWidth}
+      strokeLinecap="round"
+    />
+  </svg>
+);

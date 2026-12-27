@@ -67,6 +67,10 @@ export class PermissionEngine {
     this.approvalResponder = responder;
   }
 
+  hasSessionAxes(sessionId: string): boolean {
+    return this.sessionAxes.has(sessionId);
+  }
+
   getAxes(sessionId: string): PermissionAxes {
     const existing = this.sessionAxes.get(sessionId);
     if (existing) return { ...existing };
@@ -92,7 +96,7 @@ export class PermissionEngine {
    * Pure synchronous policy evaluation (Deny-First -> 9 bypassImmune -> 3-axis -> Auto fast path).
    */
   evaluateStatic(input: PermissionEvalInput): PermissionEvalResult {
-    const axes = this.getAxes(input.sessionId);
+    const axes = input.axesOverride ? { ...input.axesOverride } : this.getAxes(input.sessionId);
     try {
       // 1. Always-Deny Rules (highest priority, cannot be overridden)
       const denyHit = this.matchAlwaysDeny(input);

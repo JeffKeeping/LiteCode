@@ -203,6 +203,7 @@ export class ToolPipeline {
         escalation,
         sourceSubagentId: ctx.sourceSubagentId,
         sourceSubagentRole: ctx.sourceSubagentRole,
+        axesOverride: ctx.permissionAxesSnapshot,
       },
       guardGate('allow')
     );

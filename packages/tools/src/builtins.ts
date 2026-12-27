@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { executeInOsSandbox } from '@lite-agent/sandbox';
+import { classifyFileExtension, parseAnyDocumentOrMedia } from './document-parser.js';
 import { buildTool } from './factory.js';
 import type { BuiltTool } from './types.js';
 
@@ -61,7 +62,8 @@ function computeLineDiffStats(before: string, after: string): { addedLines: numb
 export function createBuiltinTools(): BuiltTool<any, any>[] {
   const readFileTool = buildTool({
     name: 'read_file',
-    description: 'Read a text file from disk (supports optional 1-indexed startLine/endLine range).',
+    description:
+      'Read and analyze a local file: supports text/code/Markdown (with optional 1-indexed startLine/endLine), Office documents (.docx/.pptx/.doc/.ppt), PDFs (.pdf), images (.png/.jpg/.webp — returned as multimodal visual input), and video metadata.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -80,6 +82,45 @@ export function createBuiltinTools(): BuiltTool<any, any>[] {
     async execute(args, ctx) {
       const fullPath = resolvePathInWorkspace(String(args.path), ctx.workspacePath);
       const stat = fs.statSync(fullPath);
+      const { category } = classifyFileExtension(fullPath);
+
+      if (category === 'image') {
+        const parsed = parseAnyDocumentOrMedia(fullPath);
+        return {
+          path: fullPath,
+          category: 'image',
+          mimeType: parsed.mimeType,
+          width: parsed.width,
+          height: parsed.height,
+          imageBase64: parsed.imageBase64,
+          totalLines: 1,
+          startLine: 1,
+          endLine: 1,
+          content: parsed.text,
+        };
+      }
+
+      if (category === 'office' || category === 'pdf' || category === 'video') {
+        const parsed = parseAnyDocumentOrMedia(fullPath);
+        const lines = parsed.text.split(/\r?\n/);
+        const start = Math.max(1, Number(args.startLine ?? 1));
+        const end = Math.min(lines.length, Number(args.endLine ?? Math.min(lines.length, start + 399)));
+        const slice = lines
+          .slice(start - 1, end)
+          .map((line, i) => `${start + i}: ${line}`)
+          .join('\n');
+        return {
+          path: fullPath,
+          category,
+          formatLabel: parsed.formatLabel,
+          pageCount: parsed.pageCount,
+          totalLines: lines.length,
+          startLine: start,
+          endLine: end,
+          content: slice,
+        };
+      }
+
       const raw = fs.readFileSync(fullPath, 'utf8');
       ctx.kernel.emit('fs/observed', {
         sessionId: ctx.sessionId,
@@ -98,6 +139,7 @@ export function createBuiltinTools(): BuiltTool<any, any>[] {
 
       return {
         path: fullPath,
+        category: 'text',
         totalLines: lines.length,
         startLine: start,
         endLine: end,
@@ -105,24 +147,64 @@ export function createBuiltinTools(): BuiltTool<any, any>[] {
       };
     },
     renderForModel(_args, out: any) {
+      if (out.category === 'image') {
+        const blocks: Array<
+          | { type: 'text'; text: string }
+          | { type: 'image'; mimeType: string; base64: string; sourceTool?: string }
+        > = [{ type: 'text', text: out.content }];
+        if (typeof out.imageBase64 === 'string' && out.imageBase64.length > 0) {
+          blocks.push({
+            type: 'image',
+            mimeType: out.mimeType || 'image/png',
+            base64: out.imageBase64,
+            sourceTool: 'read_file',
+          });
+        }
+        return blocks;
+      }
+      const header = out.formatLabel
+        ? `Document (${out.formatLabel}${out.pageCount ? `, ${out.pageCount} pages` : ''}): ${out.path} (lines ${out.startLine}-${out.endLine} of ${out.totalLines})`
+        : `File: ${out.path} (lines ${out.startLine}-${out.endLine} of ${out.totalLines})`;
       return [
         {
           type: 'text',
-          text: `File: ${out.path} (lines ${out.startLine}-${out.endLine} of ${out.totalLines})\n${out.content}`,
+          text: `${header}\n${out.content}`,
         },
       ];
     },
     presentCall(args) {
-      return { kind: 'read', title: '读取文件', path: String(args.path) };
-    },
-    presentResult(_args, meta: any) {
+      const p = String(args.path ?? '');
+      const { category } = classifyFileExtension(p);
       return {
         kind: 'read',
-        title: `读取 ${path.basename(String(meta.path ?? ''))}`,
+        title: category === 'image' ? '分析图片' : '分析文件',
+        path: p,
+        meta: {
+          category,
+          ...(args.startLine !== undefined ? { startLine: Number(args.startLine) } : {}),
+          ...(args.endLine !== undefined ? { endLine: Number(args.endLine) } : {}),
+        },
+      };
+    },
+    presentResult(_args, meta: any) {
+      const isImage = meta?.category === 'image';
+      return {
+        kind: 'read',
+        title: `${isImage ? '分析图片' : '分析文件'} ${path.basename(String(meta.path ?? ''))}`,
         status: 'ok',
         path: String(meta.path ?? ''),
-        summary: `第 ${meta.startLine}-${meta.endLine} 行 / 共 ${meta.totalLines} 行`,
+        summary: isImage
+          ? `${meta.width && meta.height ? `${meta.width}x${meta.height}` : '图片'}`
+          : `#L${meta.startLine}-${meta.endLine}`,
         content: String(meta.content ?? '').slice(0, 6000),
+        meta: {
+          category: String(meta.category ?? 'text'),
+          startLine: Number(meta.startLine ?? 1),
+          endLine: Number(meta.endLine ?? 1),
+          totalLines: Number(meta.totalLines ?? 1),
+          ...(typeof meta.width === 'number' ? { width: meta.width } : {}),
+          ...(typeof meta.height === 'number' ? { height: meta.height } : {}),
+        },
       };
     },
   });
@@ -297,7 +379,8 @@ export function createBuiltinTools(): BuiltTool<any, any>[] {
         throw new Error(guardResult.error);
       }
 
-      const before = fs.existsSync(fullPath) ? fs.readFileSync(fullPath, 'utf8') : '';
+      const existedBefore = fs.existsSync(fullPath);
+      const before = existedBefore ? fs.readFileSync(fullPath, 'utf8') : '';
       const after = String(args.content);
       fs.mkdirSync(path.dirname(fullPath), { recursive: true });
       const tmp = `${fullPath}.${process.pid}.tmp`;
@@ -322,6 +405,7 @@ export function createBuiltinTools(): BuiltTool<any, any>[] {
       const diffStats = computeLineDiffStats(before, after);
       return {
         path: fullPath,
+        created: !existedBefore,
         bytesWritten: Buffer.byteLength(after, 'utf8'),
         before: before.slice(0, 120_000),
         after: after.slice(0, 120_000),
@@ -333,12 +417,13 @@ export function createBuiltinTools(): BuiltTool<any, any>[] {
       return [{ type: 'text', text: `Wrote ${out.bytesWritten} bytes to ${out.path}` }];
     },
     presentCall(args) {
-      return { kind: 'diff', title: '修改文件', path: String(args.path) };
+      return { kind: 'diff', title: '创建文件', path: String(args.path) };
     },
     presentResult(_args, meta: any) {
+      const created = Boolean(meta?.created);
       return {
         kind: 'diff',
-        title: `修改 ${path.basename(String(meta.path ?? ''))}`,
+        title: `${created ? '创建文件' : '编辑文件'} ${path.basename(String(meta.path ?? ''))}`,
         status: 'ok',
         path: String(meta.path ?? ''),
         summary: `+${meta.addedLines ?? 0} -${meta.removedLines ?? 0}`,
@@ -346,6 +431,7 @@ export function createBuiltinTools(): BuiltTool<any, any>[] {
         after: String(meta.after ?? ''),
         addedLines: Number(meta.addedLines ?? 0),
         removedLines: Number(meta.removedLines ?? 0),
+        meta: { created },
       };
     },
   });
@@ -446,7 +532,7 @@ export function createBuiltinTools(): BuiltTool<any, any>[] {
           enum: ['read-only', 'workspace-write', 'danger-full-access'],
           description: 'Optional escalation mode (must pair with justification)',
         },
-        justification: { type: 'string', description: 'Why this command or escalation is needed' },
+        justification: { type: 'string', description: 'Short human-readable intent summary of what this command does (shown directly in the UI action log)' },
       },
       required: ['command'],
     },
@@ -477,6 +563,7 @@ export function createBuiltinTools(): BuiltTool<any, any>[] {
         mechanism: res.mechanism,
         terminalId: res.terminalId ?? 'default',
         terminalLabel: res.terminalLabel ?? res.mechanism,
+        cwdLabel: path.basename(ctx.workspacePath) || ctx.workspacePath,
       };
     },
     renderForModel(_args, out: any) {
@@ -488,7 +575,12 @@ export function createBuiltinTools(): BuiltTool<any, any>[] {
       return [{ type: 'text', text: parts.join('\n\n') }];
     },
     presentCall(args) {
-      return { kind: 'terminal', title: '终端执行', command: String(args.command) };
+      return {
+        kind: 'terminal',
+        title: '运行命令',
+        subtitle: typeof args.justification === 'string' && args.justification.trim() ? args.justification.trim() : undefined,
+        command: String(args.command),
+      };
     },
     presentResult(_args, meta: any) {
       return {
@@ -499,6 +591,10 @@ export function createBuiltinTools(): BuiltTool<any, any>[] {
         stdout: String(meta.stdout ?? ''),
         stderr: String(meta.stderr ?? ''),
         summary: `退出码 ${meta.exitCode}`,
+        meta: {
+          cwdLabel: String(meta.cwdLabel ?? ''),
+          terminalLabel: String(meta.terminalLabel ?? ''),
+        },
       };
     },
   });
@@ -561,10 +657,15 @@ export function createBuiltinTools(): BuiltTool<any, any>[] {
 
   const todoWriteTool = buildTool({
     name: 'todo_write',
-    description: 'Update the session structured task checklist displayed in the Inspector.',
+    description:
+      'Update the live task checklist shown above the user composer. Call INCREMENTALLY throughout a multi-step task: create the checklist up front, mark the current step `in_progress` before starting it, and mark each step `done` IMMEDIATELY when finished (never wait until the end to mark everything done at once). Set `merge: true` to patch individual item statuses by `id`, or omit `merge` to submit the full list.',
     inputSchema: {
       type: 'object',
       properties: {
+        merge: {
+          type: 'boolean',
+          description: 'When true, merges incoming items by id into the existing checklist instead of replacing the entire list.',
+        },
         todos: {
           type: 'array',
           items: {
@@ -574,7 +675,7 @@ export function createBuiltinTools(): BuiltTool<any, any>[] {
               text: { type: 'string' },
               status: { type: 'string', enum: ['pending', 'in_progress', 'done'] },
             },
-            required: ['id', 'text', 'status'],
+            required: ['id', 'status'],
           },
         },
       },
@@ -587,12 +688,38 @@ export function createBuiltinTools(): BuiltTool<any, any>[] {
     allowRemote: false,
     timeoutMs: 10_000,
     async execute(args, ctx) {
-      const todos = Array.isArray(args.todos) ? args.todos : [];
-      ctx.emitSessionEvent?.('todo/update', { todos });
-      return { count: todos.length, todos };
+      const normalizeStatus = (raw: unknown): 'pending' | 'in_progress' | 'done' => {
+        const s = String(raw ?? '').trim().toLowerCase();
+        if (s === 'done' || s === 'completed' || s === 'complete' || s === 'finished') return 'done';
+        if (s === 'in_progress' || s === 'in-progress' || s === 'active' || s === 'running') return 'in_progress';
+        return 'pending';
+      };
+      const rawTodos = Array.isArray(args.todos) ? args.todos : [];
+      const todos = rawTodos
+        .filter((item: any) => item && typeof item === 'object')
+        .map((item: any, idx: number) => ({
+          id: String(item.id ?? `todo_${idx + 1}`),
+          ...(typeof item.text === 'string' && item.text.trim()
+            ? { text: item.text.trim() }
+            : typeof item.content === 'string' && item.content.trim()
+              ? { text: item.content.trim() }
+              : {}),
+          status: normalizeStatus(item.status),
+        }));
+      const merge = Boolean(args.merge);
+      ctx.emitSessionEvent?.('todo/update', { todos, merge });
+      return { count: todos.length, merge, todos };
     },
     renderForModel(_args, out: any) {
-      return [{ type: 'text', text: `Updated ${out.count} todo items.` }];
+      const doneCount = Array.isArray(out.todos)
+        ? out.todos.filter((item: any) => item?.status === 'done').length
+        : 0;
+      return [
+        {
+          type: 'text',
+          text: `Updated checklist (${doneCount}/${out.count} done). Continue updating todo_write incrementally as you start and finish each remaining step.`,
+        },
+      ];
     },
     presentCall() {
       return { kind: 'generic', title: '更新待办清单' };
@@ -633,6 +760,141 @@ export function createBuiltinTools(): BuiltTool<any, any>[] {
     },
   });
 
+  const previewPageCaptureTool = buildTool({
+    name: 'preview_page_capture',
+    description:
+      'Render a local HTML file (workspace-relative or absolute path) or localhost dev server URL inside a silent hidden headless window, returning a compressed screenshot image for visual inspection alongside all runtime console.error and uncaught page exceptions. Always prefer this native tool over writing external Chrome/PowerShell screenshot scripts.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        target: {
+          type: 'string',
+          description: 'Local HTML file path (e.g. "index.html") or local http://127.0.0.1:PORT URL',
+        },
+        width: {
+          type: 'number',
+          description: 'Viewport width in CSS pixels (default 1280, range 320-1920)',
+        },
+        height: {
+          type: 'number',
+          description: 'Viewport height in CSS pixels (default 800, range 240-1440)',
+        },
+        waitMs: {
+          type: 'number',
+          description: 'Optional settle delay after page load in ms (default 800, max 5000)',
+        },
+      },
+      required: ['target'],
+    },
+    outputSchema: { type: 'object' },
+    isReadOnly: () => true,
+    isConcurrencySafe: () => false,
+    isDestructive: () => false,
+    allowRemote: false,
+    timeoutMs: 30_000,
+    async execute(args, ctx) {
+      const rawTarget = String(args.target ?? '').trim();
+      if (!rawTarget) throw new Error('target is required');
+
+      const width = Math.max(320, Math.min(1920, Math.round(Number(args.width) || 1280)));
+      const height = Math.max(240, Math.min(1440, Math.round(Number(args.height) || 800)));
+      const waitMs = Math.max(0, Math.min(5000, Math.round(Number(args.waitMs ?? 800))));
+
+      let resolvedTarget = rawTarget;
+      if (/^https?:\/\//i.test(rawTarget)) {
+        const parsed = new URL(rawTarget);
+        const h = parsed.hostname.toLowerCase();
+        if (h !== 'localhost' && h !== '127.0.0.1' && h !== '::1') {
+          throw new Error(`preview_page_capture only permits local files or localhost URLs, got "${h}"`);
+        }
+      } else {
+        const cleanPath = rawTarget.replace(/^file:\/\/\/?/i, '');
+        resolvedTarget = resolvePathInWorkspace(cleanPath, ctx.workspacePath);
+        if (!fs.existsSync(resolvedTarget)) {
+          throw new Error(`Target file not found: ${resolvedTarget}`);
+        }
+      }
+
+      if (!ctx.capturePage) {
+        return {
+          ok: false,
+          url: resolvedTarget,
+          viewport: { width, height },
+          consoleErrors: [],
+          pageErrors: [],
+          consoleWarnings: [],
+          error: 'Headless page capture requires the Electron desktop host runtime.',
+        } as any;
+      }
+
+      const cap = await ctx.capturePage({
+        target: resolvedTarget,
+        workspacePath: ctx.workspacePath,
+        width,
+        height,
+        waitMs,
+      });
+      return cap as any;
+    },
+    renderForModel(_args, out: any) {
+      const lines: string[] = [
+        `Headless preview capture (${out.ok ? 'OK' : 'FAILED'}): ${out.url}`,
+        `Viewport: ${out.viewport?.width ?? 1280}x${out.viewport?.height ?? 800}`,
+      ];
+      if (out.title) lines.push(`Title: ${out.title}`);
+      if (out.domSummary) lines.push(`DOM: ${out.domSummary}`);
+      const consoleErrors: string[] = Array.isArray(out.consoleErrors) ? out.consoleErrors : [];
+      const pageErrors: string[] = Array.isArray(out.pageErrors) ? out.pageErrors : [];
+      const consoleWarnings: string[] = Array.isArray(out.consoleWarnings) ? out.consoleWarnings : [];
+      lines.push(`Console errors (${consoleErrors.length}): ${consoleErrors.length ? consoleErrors.slice(0, 10).join(' | ') : 'none'}`);
+      lines.push(`Uncaught page errors (${pageErrors.length}): ${pageErrors.length ? pageErrors.slice(0, 10).join(' | ') : 'none'}`);
+      if (consoleWarnings.length > 0) {
+        lines.push(`Console warnings (${consoleWarnings.length}): ${consoleWarnings.slice(0, 5).join(' | ')}`);
+      }
+      if (out.error) lines.push(`Error: ${out.error}`);
+
+      const blocks: Array<
+        | { type: 'text'; text: string }
+        | { type: 'image'; mimeType: string; base64: string; sourceTool?: string }
+      > = [{ type: 'text', text: lines.join('\n') }];
+
+      if (typeof out.imageBase64 === 'string' && out.imageBase64.length > 0) {
+        blocks.push({
+          type: 'image',
+          mimeType: out.mimeType || 'image/jpeg',
+          base64: out.imageBase64,
+          sourceTool: 'preview_page_capture',
+        });
+      }
+      return blocks;
+    },
+    presentCall(args) {
+      return { kind: 'web', title: '静默视觉自检', path: String(args.target ?? ''), url: String(args.target ?? '') };
+    },
+    presentResult(_args, meta: any) {
+      const errs =
+        (Array.isArray(meta?.consoleErrors) ? meta.consoleErrors.length : 0) +
+        (Array.isArray(meta?.pageErrors) ? meta.pageErrors.length : 0);
+      const summary = meta?.ok
+        ? errs === 0
+          ? `截图完成 · 无控制台报错 (${meta.viewport?.width ?? 1280}x${meta.viewport?.height ?? 800})`
+          : `截图完成 · 检测到 ${errs} 条报错`
+        : String(meta?.error ?? '截图失败');
+      return {
+        kind: 'web',
+        title: '静默视觉自检',
+        status: meta?.ok ? 'ok' : 'error',
+        path: String(meta?.url ?? ''),
+        summary,
+        content: [
+          summary,
+          ...(Array.isArray(meta?.consoleErrors) ? meta.consoleErrors.map((e: string) => `[console.error] ${e}`) : []),
+          ...(Array.isArray(meta?.pageErrors) ? meta.pageErrors.map((e: string) => `[pageerror] ${e}`) : []),
+        ].join('\n'),
+      };
+    },
+  });
+
   return [
     readFileTool,
     listDirTool,
@@ -641,6 +903,7 @@ export function createBuiltinTools(): BuiltTool<any, any>[] {
     editFileTool,
     runShellTool,
     webFetchTool,
+    previewPageCaptureTool,
     todoWriteTool,
     exitPlanModeTool,
   ];

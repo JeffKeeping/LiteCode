@@ -1251,7 +1251,6 @@ select:focus-visible,
   position: fixed;
   inset: 0;
   background: var(--bg-scrim);
-  backdrop-filter: blur(2px);
   z-index: 200;
   display: flex;
   align-items: center;
@@ -3494,3 +3493,1116 @@ body,
 [data-theme="dark"] .syn-num { color: #fdba74; }
 [data-theme="dark"] .syn-comment { color: #94a3b8; }
 [data-theme="dark"] .syn-tag { color: #f9a8d4; }
+
+
+/* ================================================================
+   Round-7 Refinement: Complete Timeline De-boxing (Borderless & Transparent)
+   & Elimination of Browser Native / Colored Focus Outlines on Step Rows
+   ================================================================ */
+
+/* Strip native Chromium orange/blue outline on interactive role="button" containers */
+[role="button"]:focus {
+  outline: none;
+}
+
+/* Remove box-in-box container fill & border on outer Master Execution Group */
+.master-timeline-group,
+.master-timeline-group.expanded,
+.master-timeline-group.collapsed {
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  overflow: visible;
+}
+
+.master-timeline-header {
+  min-height: 32px;
+  padding: 4px 8px 4px 2px;
+  border-radius: 7px;
+  background: transparent;
+}
+
+.master-timeline-header:focus,
+.master-timeline-header:focus-visible {
+  outline: none;
+  box-shadow: none;
+}
+
+.master-timeline-body {
+  padding: 2px 0 4px 10px;
+  border-top: none;
+}
+
+.master-timeline-body .execution-timeline {
+  padding-left: 11px;
+  border-left: 1.5px solid var(--hairline);
+  margin: 0;
+  gap: 2px;
+}
+
+/* Strip focus ring on individual execution step rows — keep only crisp subtle hover */
+.timeline-row-trigger:focus,
+.timeline-row-trigger:focus-visible,
+.timeline-node button:focus,
+.timeline-node button:focus-visible {
+  outline: none;
+  box-shadow: none;
+}
+
+/* De-boxed Transparent Inline Output for Thinking / Command / Read Disclosures */
+.timeline-detail {
+  margin: 2px 0 8px 12px;
+  padding: 3px 0 3px 14px;
+  border: none;
+  border-left: 1.5px solid var(--hairline);
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  max-height: 320px;
+  overflow: auto;
+}
+
+.timeline-detail.thinking-body {
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  line-height: 1.62;
+  white-space: pre-wrap;
+}
+
+.timeline-detail .timeline-code {
+  color: var(--text-secondary);
+  font-family: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+
+/* ================================================================
+   Round-8 Refinements: Direct Settings Footer, Ghost "+ New" Button,
+   Floating Todo Auto-Dismiss Fade, Smart Thinking Scroll Polish
+   ================================================================ */
+
+/* Item 3: Normalize "+ 新建" resting state to transparent ghost matching sidebar nav items */
+.new-task-btn {
+  height: 34px;
+  padding: 0 10px;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-weight: 500;
+  gap: 10px;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.new-task-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.new-task-btn:active {
+  background: var(--bg-active-pill);
+  color: var(--text-primary);
+}
+
+/* Item 2: Direct Pinned Settings Footer (replaces Account Bar & Drop-up Popover) */
+.sidebar-footer-wrap {
+  border-top: 1px solid var(--hairline);
+  padding: 8px 12px;
+}
+
+.sidebar-settings-btn {
+  width: 100%;
+  height: 36px;
+  padding: 0 10px;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  text-align: left;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.sidebar-settings-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.sidebar-settings-btn:active {
+  background: var(--bg-active-pill);
+  color: var(--text-primary);
+}
+
+/* Item 4: Floating Todo Bar Smooth Completion Fade-Out & Collapse */
+.floating-todo-card {
+  transition:
+    opacity 0.3s ease,
+    transform 0.3s ease,
+    max-height 0.32s ease,
+    margin-bottom 0.3s ease,
+    border-color 0.14s ease;
+  max-height: 240px;
+}
+
+.floating-todo-card.dismissing {
+  opacity: 0;
+  transform: translateY(4px);
+  max-height: 0;
+  margin-bottom: 0;
+  border-color: transparent;
+  pointer-events: none;
+}
+
+.floating-todo-count.done {
+  background: var(--status-ok-bg);
+  color: var(--status-ok);
+}
+
+/* Item 5: Smooth scrollable thinking viewport */
+.timeline-detail.thinking-body {
+  overscroll-behavior: contain;
+}
+
+
+/* ================================================================
+   Round-9 Refinements: Throughput Rate, Multi-Segment Context Bar,
+   Inline Session Rename, Pointer Cursor on File Links
+   ================================================================ */
+
+/* Item 6: Real-time Throughput Rate beside Elapsed / Duration Timer */
+.timer-sep {
+  opacity: 0.55;
+  margin: 0 2px;
+}
+
+.timer-tps {
+  font-family: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+  opacity: 0.92;
+}
+
+/* Item 7: Multi-Segment Stacked Context Progress Bar & Legend */
+.meter-track.segmented {
+  display: flex;
+  align-items: stretch;
+  gap: 1.5px;
+  height: 7px;
+  background: var(--bg-active-pill);
+}
+
+.meter-seg {
+  height: 100%;
+  min-width: 2px;
+  transition: width 0.25s ease;
+}
+
+.meter-seg:first-child {
+  border-top-left-radius: 999px;
+  border-bottom-left-radius: 999px;
+}
+
+.meter-seg:last-child {
+  border-top-right-radius: 999px;
+  border-bottom-right-radius: 999px;
+}
+
+.meter-seg.system,
+.usage-legend-dot.system {
+  background: #0ea5e9;
+}
+
+[data-theme="dark"] .meter-seg.system,
+[data-theme="dark"] .usage-legend-dot.system {
+  background: #38bdf8;
+}
+
+.meter-seg.tools,
+.usage-legend-dot.tools {
+  background: #f59e0b;
+}
+
+[data-theme="dark"] .meter-seg.tools,
+[data-theme="dark"] .usage-legend-dot.tools {
+  background: #fbbf24;
+}
+
+.meter-seg.messages,
+.usage-legend-dot.messages {
+  background: var(--accent);
+}
+
+.usage-legend {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.usage-legend-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+}
+
+.usage-legend-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-secondary);
+}
+
+.usage-legend-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+/* Item 8: Inline Session Rename Controls in Sidebar */
+.history-item-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  flex-shrink: 0;
+}
+
+.history-rename-input {
+  width: 100%;
+  height: 24px;
+  padding: 0 6px;
+  border-radius: 5px;
+  border: 1px solid var(--hairline-strong);
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  outline: none;
+}
+
+/* Item 9 & Round-11 Item 4: Direct pointer cursor without expensive universal `*` Blink recalc */
+.inline-file-link,
+.timeline-target-link,
+.timeline-row-trigger,
+.diff-trigger-row,
+.master-timeline-header {
+  cursor: pointer;
+  user-select: none;
+}
+
+/* ================================================================
+   Round-10 Refinements:
+   1. Verb-First Clean Semantic Execution Stream
+   2. Dual-Morph Multimodal Attachments (Electric Purple Inline Doc Tokens
+      + 48x48 Media Thumbnail Tray + Full-Screen Dark-Scrim Lightbox)
+   3. Bottom-Left `+` File Import Trigger replacing `无文件夹 v`
+   ================================================================ */
+
+/* Item 1: Verb-First Semantic Action Log */
+.master-timeline-header.verb-first-master {
+  gap: 8px;
+  padding: 4px 6px 4px 2px;
+}
+
+.master-timeline-header.verb-first-master .master-timeline-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.master-summary-chevron {
+  color: var(--text-muted);
+  flex-shrink: 0;
+  transition: transform 0.16s ease, color 0.12s ease;
+  transform: rotate(-90deg);
+}
+
+.master-summary-chevron.open {
+  transform: rotate(0deg);
+}
+
+.master-timeline-header:hover .master-summary-chevron {
+  color: var(--text-primary);
+}
+
+.timeline-row-trigger.verb-first-row {
+  min-height: 28px;
+  padding: 3px 6px 3px 4px;
+  gap: 7px;
+  border-radius: 6px;
+  background: transparent;
+  align-items: center;
+}
+
+.timeline-verb {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.timeline-micro-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.timeline-micro-icon.thinking {
+  color: var(--accent-text);
+}
+
+.timeline-target.command-intent {
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 400;
+}
+
+.timeline-inline-meta {
+  font-family: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.diff-delta-group.inline-diff-delta {
+  margin-left: 2px;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.timeline-row-chevron {
+  color: var(--text-muted);
+  flex-shrink: 0;
+  transition: transform 0.15s ease, color 0.12s ease;
+}
+
+.timeline-row-chevron.open {
+  transform: rotate(90deg);
+  color: var(--text-primary);
+}
+
+.timeline-row-trigger:hover .timeline-row-chevron {
+  color: var(--text-primary);
+}
+
+/* Item 3: Bottom-Left `+` File Import Trigger */
+.composer-import-btn {
+  width: 30px;
+  height: 30px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-secondary);
+  background: transparent;
+  transition: background 0.12s ease, color 0.12s ease;
+  flex-shrink: 0;
+}
+
+.composer-import-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.composer-import-btn:active {
+  background: var(--bg-active-pill);
+}
+
+/* Item 2 Morph 1: Rich Inline ContentEditable Editor + Electric Purple Document Tokens */
+.omni-rich-editor {
+  width: 100%;
+  min-height: 44px;
+  max-height: 220px;
+  overflow-y: auto;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 14px;
+  line-height: 1.6;
+  padding: 2px 4px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.omni-rich-editor.centered {
+  min-height: 52px;
+}
+
+.omni-rich-editor:empty::before {
+  content: attr(data-placeholder);
+  color: var(--text-muted);
+  pointer-events: none;
+  display: block;
+}
+
+.omni-rich-editor:focus,
+.omni-rich-editor:focus-visible {
+  outline: none;
+  box-shadow: none;
+}
+
+.inline-doc-token {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px 1px 5px;
+  margin: 0 2px;
+  border-radius: 6px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.45;
+  vertical-align: baseline;
+  user-select: none;
+  max-width: 280px;
+}
+
+.inline-doc-token.clickable {
+  cursor: pointer;
+  border: none;
+  transition: background 0.12s ease, filter 0.12s ease;
+}
+
+.inline-doc-token.clickable:hover {
+  filter: brightness(0.95);
+}
+
+[data-theme="dark"] .inline-doc-token.clickable:hover {
+  filter: brightness(1.12);
+}
+
+.inline-doc-token-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--accent-text);
+  flex-shrink: 0;
+}
+
+.inline-doc-token-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Item 2 Morph 2: Top Media Attachment Preview Strip inside .omni-input-card */
+.composer-media-tray {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  padding: 2px 2px 10px;
+  margin: -2px -2px 0;
+  border-bottom: 1px solid var(--hairline);
+}
+
+.media-thumb-tile {
+  position: relative;
+  width: 48px;
+  height: 48px;
+  flex-shrink: 0;
+}
+
+.media-thumb-preview-btn {
+  width: 48px;
+  height: 48px;
+  padding: 0;
+  border-radius: 10px;
+  overflow: hidden;
+  border: 1px solid var(--hairline-strong);
+  background: var(--bg-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  position: relative;
+  transition: transform 0.14s ease, border-color 0.14s ease;
+}
+
+.media-thumb-preview-btn:hover {
+  transform: scale(1.03);
+  border-color: var(--text-muted);
+}
+
+.media-thumb-img,
+.media-thumb-video {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.media-thumb-play-badge {
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.7);
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding-left: 1px;
+  pointer-events: none;
+}
+
+.media-thumb-remove-btn {
+  position: absolute;
+  top: -5px;
+  right: -5px;
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  background: rgba(20, 21, 24, 0.86);
+  color: #ffffff;
+  border: 1.5px solid var(--bg-composer);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  z-index: 2;
+  transition: background 0.12s ease, transform 0.12s ease;
+}
+
+.media-thumb-remove-btn:hover {
+  background: #141518;
+  transform: scale(1.08);
+}
+
+/* Sent User Message Media Strip & Doc Chips */
+.user-msg-media-strip {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.user-msg-media-thumb {
+  width: 64px;
+  height: 64px;
+  padding: 0;
+  border-radius: 10px;
+  overflow: hidden;
+  border: 1px solid var(--hairline-strong);
+  background: var(--bg-subtle);
+  position: relative;
+  cursor: pointer;
+  transition: transform 0.14s ease, border-color 0.14s ease;
+}
+
+.user-msg-media-thumb:hover {
+  transform: scale(1.03);
+  border-color: var(--text-muted);
+}
+
+.user-msg-doc-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+
+/* Item 2 Morph 2: Full-Screen Dark-Scrim Media Lightbox */
+.media-lightbox-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 400;
+  background: rgba(10, 12, 16, 0.9);
+  display: flex;
+  flex-direction: column;
+  animation: lightboxFadeIn 0.14s ease;
+}
+
+@keyframes lightboxFadeIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+.media-lightbox-topbar {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 58px;
+  padding: 0 20px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  z-index: 10;
+  pointer-events: none;
+}
+
+.media-lightbox-title {
+  pointer-events: auto;
+  max-width: 60vw;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: rgba(20, 21, 24, 0.72);
+  color: rgba(255, 255, 255, 0.92);
+  font-size: 12.5px;
+  font-weight: 500;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.media-lightbox-actions {
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.media-lightbox-btn {
+  width: 36px;
+  height: 36px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.12);
+  color: rgba(255, 255, 255, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.12s ease, transform 0.12s ease;
+}
+
+.media-lightbox-btn:hover {
+  background: rgba(255, 255, 255, 0.22);
+}
+
+.media-lightbox-btn.active {
+  background: rgba(34, 197, 94, 0.26);
+  border-color: rgba(74, 222, 128, 0.45);
+  color: #86efac;
+}
+
+.media-lightbox-stage {
+  flex: 1;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  padding: 64px 32px 76px;
+}
+
+.media-lightbox-image {
+  max-width: 90vw;
+  max-height: 82vh;
+  object-fit: contain;
+  border-radius: 6px;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+  transition: transform 0.12s ease-out;
+  user-select: none;
+}
+
+.media-lightbox-image.grabbable {
+  cursor: grab;
+}
+
+.media-lightbox-image.grabbing {
+  cursor: grabbing;
+  transition: none;
+}
+
+.media-lightbox-video {
+  max-width: 90vw;
+  max-height: 82vh;
+  border-radius: 8px;
+  background: #000000;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.6);
+  outline: none;
+}
+
+.media-lightbox-zoom-pill {
+  position: absolute;
+  bottom: 22px;
+  left: 50%;
+  transform: translateX(-50%);
+  height: 38px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: rgba(20, 21, 24, 0.84);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  z-index: 10;
+}
+
+.media-lightbox-zoom-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
+  color: rgba(255, 255, 255, 0.9);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+
+.media-lightbox-zoom-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.media-lightbox-zoom-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.media-lightbox-zoom-pct {
+  min-width: 52px;
+  height: 28px;
+  padding: 0 6px;
+  border-radius: 999px;
+  color: rgba(255, 255, 255, 0.94);
+  font-family: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+
+.media-lightbox-zoom-pct:hover {
+  background: rgba(255, 255, 255, 0.14);
+}
+
+/* ================================================================
+   Round-11 Refinements:
+   1. Sidebar Workspace Primary Section Header & Folder-Plus Popover
+   3. Collapsible Two-Zone Terminal Card with Conditional Hairline Divider
+   4. Long Conversation Paint Containment & Windowed History Control
+   ================================================================ */
+
+/* Item 1: Workspace Section Header directly above folder tree */
+.sidebar-workspace-header {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 2px 14px 4px 16px;
+  user-select: none;
+}
+
+.sidebar-workspace-title {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-muted);
+  letter-spacing: 0.02em;
+}
+
+.sidebar-workspace-add-btn {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-muted);
+  background: transparent;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.sidebar-workspace-add-btn:hover,
+.sidebar-workspace-add-btn.active {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.workspace-add-popover {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 12px;
+  width: 216px;
+  padding: 5px;
+  border-radius: 10px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--hairline-strong);
+  box-shadow: var(--popover-shadow);
+  z-index: 95;
+}
+
+.workspace-create-form {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 6px 5px 4px;
+}
+
+.tree-group-header {
+  cursor: pointer;
+}
+
+.tree-group-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tree-group-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.tree-group-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+
+.tree-group-header:hover .tree-group-actions,
+.tree-group-header:focus-within .tree-group-actions {
+  opacity: 1;
+}
+
+/* Item 3: Concise Terminal Command Header & Two-Zone Conditional Divider Card */
+.terminal-header-row {
+  gap: 6px;
+}
+
+.terminal-toggle-chevron {
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.terminal-header-row:hover .terminal-toggle-chevron {
+  color: var(--text-primary);
+}
+
+.terminal-header-sep {
+  color: var(--text-muted);
+  opacity: 0.6;
+  font-size: 12px;
+  flex-shrink: 0;
+}
+
+.terminal-header-summary {
+  font-size: 12.5px;
+  color: var(--text-muted);
+  font-family: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.terminal-exec-card {
+  margin: 4px 0 8px 18px;
+  border-radius: 10px;
+  border: 1px solid var(--hairline-strong);
+  background: var(--bg-subtle);
+  overflow: hidden;
+  font-family: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+}
+
+.terminal-card-cmd-zone {
+  padding: 9px 12px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.terminal-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.terminal-card-meta-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.terminal-status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.terminal-status-dot.ok {
+  background: #16a34a;
+}
+
+[data-theme="dark"] .terminal-status-dot.ok {
+  background: #4ade80;
+}
+
+.terminal-status-dot.error {
+  background: #dc2626;
+}
+
+[data-theme="dark"] .terminal-status-dot.error {
+  background: #f87171;
+}
+
+.terminal-status-dot.running {
+  background: var(--accent);
+  animation: pulse-dot 1.1s ease-in-out infinite;
+}
+
+.terminal-cwd-label {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.terminal-copy-btn {
+  font-family: "Segoe UI Variable Text", "Inter", sans-serif;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-muted);
+  background: transparent;
+  padding: 2px 6px;
+  border-radius: 5px;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.terminal-copy-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.terminal-copy-btn.copied {
+  color: var(--status-ok);
+}
+
+.terminal-cmd-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-primary);
+  overflow-x: auto;
+}
+
+.terminal-cmd-line {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.terminal-cmd-prompt {
+  color: var(--text-muted);
+  user-select: none;
+  flex-shrink: 0;
+}
+
+.terminal-cmd-text {
+  min-width: 0;
+  flex: 1;
+}
+
+/* Conditional Bottom Zone: ONLY rendered when stdout or stderr is non-empty */
+.terminal-card-output-zone {
+  border-top: 1px solid var(--hairline);
+  padding: 9px 12px 10px;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+  max-height: 280px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overscroll-behavior: contain;
+}
+
+/* Item 4: Paint/Hit-Test Containment & Windowed History Button */
+.conversation-inner {
+  contain: layout style;
+}
+
+.sidebar-history {
+  contain: layout style;
+}
+
+.msg-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 72px;
+}
+
+.load-earlier-btn {
+  align-self: center;
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid var(--hairline-strong);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.load-earlier-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+/* ================================================================
+   Round-12 Refinements:
+   - Deferred Next-Turn Permission Hint
+   - Zero-Flash Session Switching Subtle Loading Bar
+   ================================================================ */
+.perm-deferred-hint {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--accent-text);
+  background: var(--accent-soft);
+  padding: 2px 8px;
+  border-radius: 999px;
+  white-space: nowrap;
+  animation: lightboxFadeIn 0.14s ease;
+}
+
+.session-loading-bar {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: linear-gradient(90deg, transparent, var(--accent), transparent);
+  opacity: 0.72;
+  pointer-events: none;
+  z-index: 12;
+}

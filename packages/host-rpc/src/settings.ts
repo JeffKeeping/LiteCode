@@ -70,6 +70,7 @@ export interface LiteAgentSettings extends Record<string, unknown> {
     showRawEvents: boolean;
     rpcPort: number;
     workspaceDefault: string;
+    mountedWorkspaces?: string[];
   };
 }
 
@@ -128,6 +129,7 @@ export function createDefaultSettings(): LiteAgentSettings {
       showRawEvents: false,
       rpcPort: 17321,
       workspaceDefault: '',
+      mountedWorkspaces: [],
     },
   };
 }

@@ -32,7 +32,7 @@ export interface RemoteModelLimitMetadata {
 export function inferMaxModelCapabilities(
   modelId: string,
   remote?: RemoteModelLimitMetadata
-): { contextWindow: number; maxOutputTokens: number; supportsVision: boolean } {
+): { contextWindow: number; maxOutputTokens: number; supportsVision: boolean; supportsVideo: boolean } {
   const lower = (modelId || '').toLowerCase();
   const remoteCtx =
     remote?.context_window ??
@@ -96,7 +96,8 @@ export function inferMaxModelCapabilities(
   }
 
   const supportsVision = /vision|vl|4o|4\.1|4\.5|gpt-5|claude|gemini|o3|o4|glm-4\.5|glm-4\.6|glm-5|grok/.test(lower);
-  return { contextWindow, maxOutputTokens, supportsVision };
+  const supportsVideo = /gemini[-_\s]?(2|3|1\.5)|qwen[23]?\.?5?[-_]?vl|qwen[-_]?omni|glm[-_]?4\.?[56]?v|doubao[-_]?.*vision/.test(lower);
+  return { contextWindow, maxOutputTokens, supportsVision, supportsVideo };
 }
 
 export const BUILTIN_PROVIDERS: ProviderRouteConfig[] = [

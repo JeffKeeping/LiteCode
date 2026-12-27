@@ -1,4 +1,4 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useRef } from 'react';
 import { ExternalLink, FileWarning, X } from 'lucide-react';
 import { useI18n } from '../i18n';
 import type { FilePreviewData } from '../types';
@@ -26,6 +26,22 @@ export const InspectorPane: React.FC<InspectorPaneProps> = React.memo(({
   onRevealInExplorer,
 }) => {
   const { t } = useI18n();
+  const iframeRef = useRef<HTMLIFrameElement>(null);
+
+  // Round-11 Item 4: Synchronously tear down sandboxed HTML/WebGL/Canvas iframe on close or switch
+  useEffect(() => {
+    const frame = iframeRef.current;
+    return () => {
+      if (frame) {
+        try {
+          frame.srcdoc = '';
+          frame.src = 'about:blank';
+        } catch {
+          // ignore
+        }
+      }
+    };
+  }, [previewFile?.path, previewFile?.kind]);
 
   useEffect(() => {
     if (!previewFile && !previewLoading) return;
@@ -103,6 +119,8 @@ export const InspectorPane: React.FC<InspectorPaneProps> = React.memo(({
             </div>
           ) : previewFile.kind === 'html' ? (
             <iframe
+              ref={iframeRef}
+              key={previewFile.path}
               title={previewFile.name}
               className="preview-iframe"
               sandbox="allow-scripts"

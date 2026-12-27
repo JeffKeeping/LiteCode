@@ -18,6 +18,8 @@ export interface CompatMatrix {
   supportsPromptCache: boolean;
 }
 
+export type InputModality = 'text' | 'image' | 'video';
+
 export interface ModelCatalogEntry {
   id: string;
   name: string;
@@ -26,8 +28,9 @@ export interface ModelCatalogEntry {
   contextWindow: number;
   maxOutputTokens: number;
   supportsVision: boolean;
+  supportsVideo?: boolean;
   supportsTools: boolean;
-  inputModalities?: Array<'text' | 'image'>;
+  inputModalities?: InputModality[];
   reasoningEfforts: ReasoningEffort[];
   defaultEffort: ReasoningEffort;
   effortWireMap: Partial<Record<ReasoningEffort, EffortWireMapping>>;
@@ -58,6 +61,14 @@ export type ContentBlock =
       width?: number;
       height?: number;
     }
+  | {
+      type: 'video';
+      attachmentId?: string;
+      mimeType: string;
+      base64?: string;
+      sizeBytes?: number;
+      durationSec?: number;
+    }
   | { type: 'tool_use'; id: string; name: string; input: Record<string, unknown>; rawArguments?: string }
   | { type: 'tool_result'; tool_use_id: string; name?: string; content: string | ContentBlock[]; is_error?: boolean };
 
@@ -74,11 +85,18 @@ export interface LlmToolSchema {
   inputSchema: Record<string, unknown>;
 }
 
+export interface LlmContextBreakdown {
+  systemPromptTokens: number;
+  toolDefinitionTokens: number;
+  messageTokens: number;
+}
+
 export interface LlmUsage {
   inputTokens: number;
   outputTokens: number;
   cachedTokens: number;
   contextWindow: number;
+  breakdown?: LlmContextBreakdown;
 }
 
 export type LlmStopReason =

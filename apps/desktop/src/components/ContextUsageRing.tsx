@@ -10,18 +10,31 @@ const DEFAULT_METER: TokenMeterState = {
   inputTokens: 0,
   outputTokens: 0,
   cachedTokens: 0,
-  contextWindow: 128_000,
+  contextWindow: 262_144,
   utilization: 0,
   compactionCount: 0,
 };
 
 function formatWindowSize(tokens: number): string {
-  if (!Number.isFinite(tokens) || tokens <= 0) return '128K';
+  if (!Number.isFinite(tokens) || tokens <= 0) return '256K';
   if (tokens >= 1_000_000) {
     const m = tokens / 1_000_000;
     return `${Number.isInteger(m) ? m : m.toFixed(1)}M`;
   }
   return `${Math.round(tokens / 1000)}K`;
+}
+
+/**
+ * Round-9 Item 7: Strict 2-decimal truncation with ZERO rounding-up.
+ * Example: 99,998 / 100,000 -> 99.99% (NEVER rounds to 100.00%).
+ */
+export function formatTruncatedPercent2(part: number, total: number): string {
+  if (!Number.isFinite(part) || !Number.isFinite(total) || total <= 0 || part <= 0) {
+    return '0.00%';
+  }
+  const clamped = Math.min(part, total);
+  const hundredths = Math.floor((clamped * 10_000) / total);
+  return `${(hundredths / 100).toFixed(2)}%`;
 }
 
 export const ContextUsageRing: React.FC<ContextUsageRingProps> = React.memo(({ tokenMeter }) => {
@@ -49,11 +62,23 @@ export const ContextUsageRing: React.FC<ContextUsageRingProps> = React.memo(({ t
 
   const meter = tokenMeter ?? DEFAULT_METER;
   const rawUtil = Number.isFinite(meter.utilization) ? meter.utilization : 0;
-  const pct = Math.max(0, Math.min(100, Math.round(rawUtil * 100)));
-  const cacheRate =
-    meter.inputTokens > 0
-      ? Math.max(0, Math.min(100, Math.round((meter.cachedTokens / meter.inputTokens) * 100)))
-      : 0;
+  const pct = Math.max(0, Math.min(100, Math.floor(rawUtil * 100)));
+  const cacheHitLabel = formatTruncatedPercent2(meter.cachedTokens, meter.inputTokens);
+
+  const ctxWin = Math.max(1, meter.contextWindow || 262_144);
+  const sysTokens = Math.max(0, meter.breakdown?.systemPromptTokens ?? 0);
+  const toolTokens = Math.max(0, meter.breakdown?.toolDefinitionTokens ?? 0);
+  const msgTokens =
+    meter.breakdown !== undefined
+      ? Math.max(0, meter.breakdown.messageTokens)
+      : Math.max(0, meter.inputTokens - sysTokens - toolTokens);
+
+  const sysWidthPct = Math.min(100, (sysTokens / ctxWin) * 100);
+  const toolWidthPct = Math.min(Math.max(0, 100 - sysWidthPct), (toolTokens / ctxWin) * 100);
+  const msgWidthPct = Math.min(
+    Math.max(0, 100 - sysWidthPct - toolWidthPct),
+    (msgTokens / ctxWin) * 100
+  );
 
   const toneClass = pct >= 85 ? 'danger' : pct >= 65 ? 'warn' : 'normal';
   const strokeColor =
@@ -114,24 +139,74 @@ export const ContextUsageRing: React.FC<ContextUsageRingProps> = React.memo(({ t
         <div className="usage-popover" role="dialog" aria-label={t('inspectorContext')}>
           <div className="usage-popover-head">
             <span className="usage-popover-title">{t('inspectorContext')}</span>
-            <span className={`usage-popover-pct ${toneClass}`}>{pct}%</span>
+            <span className={`usage-popover-pct ${toneClass}`}>
+              {formatTruncatedPercent2(meter.inputTokens, ctxWin)}
+            </span>
           </div>
 
-          <div className="meter-track">
-            <div
-              className="meter-fill"
-              style={{
-                width: `${pct}%`,
-                background: strokeColor,
-              }}
-            />
+          {/* Round-9 Item 7: Multi-Segment Stacked Context Breakdown Bar */}
+          <div className="meter-track segmented" aria-label={t('inspectorContext')}>
+            {sysWidthPct > 0 && (
+              <div
+                className="meter-seg system"
+                style={{ width: `${sysWidthPct}%` }}
+                title={`${t('usageSystemPrompt')}: ${sysTokens.toLocaleString()}`}
+              />
+            )}
+            {toolWidthPct > 0 && (
+              <div
+                className="meter-seg tools"
+                style={{ width: `${toolWidthPct}%` }}
+                title={`${t('usageToolDefs')}: ${toolTokens.toLocaleString()}`}
+              />
+            )}
+            {msgWidthPct > 0 && (
+              <div
+                className="meter-seg messages"
+                style={{ width: `${msgWidthPct}%` }}
+                title={`${t('usageMessages')}: ${msgTokens.toLocaleString()}`}
+              />
+            )}
           </div>
+
+          {/* 3-Segment Color-Dot Breakdown Legend */}
+          <div className="usage-legend">
+            <div className="usage-legend-row">
+              <span className="usage-legend-left">
+                <span className="usage-legend-dot system" />
+                <span>{t('usageSystemPrompt')}</span>
+              </span>
+              <span className="usage-metric-val">
+                {sysTokens.toLocaleString()} ({formatTruncatedPercent2(sysTokens, ctxWin)})
+              </span>
+            </div>
+            <div className="usage-legend-row">
+              <span className="usage-legend-left">
+                <span className="usage-legend-dot tools" />
+                <span>{t('usageToolDefs')}</span>
+              </span>
+              <span className="usage-metric-val">
+                {toolTokens.toLocaleString()} ({formatTruncatedPercent2(toolTokens, ctxWin)})
+              </span>
+            </div>
+            <div className="usage-legend-row">
+              <span className="usage-legend-left">
+                <span className="usage-legend-dot messages" />
+                <span>{t('usageMessages')}</span>
+              </span>
+              <span className="usage-metric-val">
+                {msgTokens.toLocaleString()} ({formatTruncatedPercent2(msgTokens, ctxWin)})
+              </span>
+            </div>
+          </div>
+
+          <div className="popover-divider" style={{ margin: '0' }} />
 
           <div className="usage-popover-grid">
             <div className="usage-metric-row">
               <span className="usage-metric-label">{t('usageInputWindow')}</span>
               <span className="usage-metric-val">
-                {meter.inputTokens.toLocaleString()} / {formatWindowSize(meter.contextWindow)}
+                {meter.inputTokens.toLocaleString()} / {formatWindowSize(ctxWin)}
               </span>
             </div>
             <div className="usage-metric-row">
@@ -140,7 +215,7 @@ export const ContextUsageRing: React.FC<ContextUsageRingProps> = React.memo(({ t
             </div>
             <div className="usage-metric-row">
               <span className="usage-metric-label">{t('inspectorCacheHit')}</span>
-              <span className="usage-metric-val">{cacheRate}%</span>
+              <span className="usage-metric-val">{cacheHitLabel}</span>
             </div>
             <div className="usage-metric-row">
               <span className="usage-metric-label">{t('inspectorCompactions')}</span>

@@ -56,6 +56,7 @@ export interface PermissionEvalInput {
   escalation?: Partial<EscalationRequest>;
   sourceSubagentId?: string;
   sourceSubagentRole?: string;
+  axesOverride?: PermissionAxes;
 }
 
 export interface ApprovalRequestPayload {

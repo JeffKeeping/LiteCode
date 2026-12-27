@@ -13,6 +13,8 @@ export interface DetectedTerminal {
   syntaxHint: string;
 }
 
+export type InputModality = 'text' | 'image' | 'video';
+
 export interface ModelCatalogEntry {
   id: string;
   name: string;
@@ -21,8 +23,9 @@ export interface ModelCatalogEntry {
   contextWindow: number;
   maxOutputTokens: number;
   supportsVision: boolean;
+  supportsVideo?: boolean;
   supportsTools: boolean;
-  inputModalities?: Array<'text' | 'image'>;
+  inputModalities?: InputModality[];
   reasoningEfforts: ReasoningEffort[];
   defaultEffort: ReasoningEffort;
 }
@@ -57,6 +60,7 @@ export interface SessionMetadata {
   createdAt: number;
   updatedAt: number;
   blank: boolean;
+  userRenamed?: boolean;
   messageCount: number;
   lastPreview: string;
   providerId?: ProviderId;
@@ -85,10 +89,14 @@ export interface WorkspaceSessionGroup {
 
 export interface AttachmentMeta {
   id: string;
-  sha256: string;
+  sha256?: string;
   name: string;
   mimeType: string;
   sizeBytes: number;
+  kind?: 'image' | 'video' | 'document';
+  localPath?: string;
+  mediaUrl?: string;
+  previewDataUrl?: string;
 }
 
 export interface ToolCallCardView {
@@ -99,6 +107,7 @@ export interface ToolCallCardView {
   path?: string;
   query?: string;
   url?: string;
+  meta?: Record<string, unknown>;
 }
 
 export interface ToolResultCardView {
@@ -117,6 +126,7 @@ export interface ToolResultCardView {
   matches?: Array<{ path: string; line?: number; preview: string }>;
   content?: string;
   url?: string;
+  meta?: Record<string, unknown>;
 }
 
 export interface LiveSessionStream {
@@ -124,6 +134,9 @@ export interface LiveSessionStream {
   startedAt: number;
   thinking: string;
   text: string;
+  outputTokens?: number;
+  decodeDurationMs?: number;
+  tokensPerSec?: number;
   updatedAt: number;
 }
 
@@ -156,6 +169,12 @@ export interface TodoItem {
   status: 'pending' | 'in_progress' | 'done';
 }
 
+export interface ContextBreakdownState {
+  systemPromptTokens: number;
+  toolDefinitionTokens: number;
+  messageTokens: number;
+}
+
 export interface TokenMeterState {
   inputTokens: number;
   outputTokens: number;
@@ -163,6 +182,7 @@ export interface TokenMeterState {
   contextWindow: number;
   utilization: number;
   compactionCount: number;
+  breakdown?: ContextBreakdownState;
 }
 
 export interface SubagentSummary {
@@ -292,6 +312,7 @@ export interface LiteAgentSettings {
     showRawEvents: boolean;
     rpcPort: number;
     workspaceDefault: string;
+    mountedWorkspaces?: string[];
   };
 }
 
@@ -354,8 +375,16 @@ declare global {
       toggleMaximize: () => Promise<boolean>;
       close: () => Promise<void>;
       isMaximized: () => Promise<boolean>;
+      setWindowThemeBg?: (theme: 'light' | 'dark') => Promise<void>;
       getRpcUrl: () => Promise<string>;
       selectFolder: () => Promise<string | null>;
+      selectFiles: () => Promise<string[]>;
+      saveAttachmentCopy: (params: {
+        sourcePath?: string;
+        dataUrl?: string;
+        mediaUrl?: string;
+        defaultName: string;
+      }) => Promise<{ saved: boolean; path?: string }>;
       showItemInFolder: (filePath: string) => Promise<boolean>;
       onMaximizedChange: (cb: (maximized: boolean) => void) => () => void;
     };

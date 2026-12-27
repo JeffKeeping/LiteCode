@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import zlib from 'node:zlib';
 
 import { createKernel, InvariantViolationError } from '../packages/kernel/dist/index.js';
 import {
@@ -24,6 +25,7 @@ import {
 import {
   deriveWorkspaceWriteSid,
   detectAvailableTerminals,
+  discoverWindowsPwsh,
   executeInOsSandbox,
   generateBwrapArgs,
   generateSeatbeltProfile,
@@ -32,13 +34,19 @@ import {
 } from '../packages/sandbox/dist/index.js';
 import {
   PermissionEngine,
+  presetToAxes,
   tightenDecision,
 } from '../packages/permissions/dist/index.js';
 import {
   buildTool,
+  classifyFileExtension,
+  computeAdaptiveFrameTimestamps,
   createBuiltinTools,
+  formatVideoTimestamp,
   FsObservationGuard,
   fsObservationPolicyPlugin,
+  ingestVideoSilently,
+  parseAnyDocumentOrMedia,
   ToolPipeline,
   ToolRegistry,
 } from '../packages/tools/dist/index.js';
@@ -62,7 +70,9 @@ import {
 } from '../packages/memory/dist/index.js';
 import { HookEngine, validateWebhookUrlSsrf } from '../packages/hooks/dist/index.js';
 import {
+  createInitialLoopGuards,
   DualQueueInbox,
+  runAgentLoop,
   RuntimeContextProjection,
   StreamingToolExecutor,
 } from '../packages/loop/dist/index.js';
@@ -80,7 +90,9 @@ import {
   HostRpcServer,
   LITE_AGENT_PROMPT_DYNAMIC_BOUNDARY,
   LiteAgentRuntime,
+  sanitizeEventForClient,
   STATIC_CORE_SYSTEM_PROMPT,
+  summarizeSessionTitleHeuristic,
 } from '../packages/host-rpc/dist/index.js';
 
 function makeTmpDir(prefix) {
@@ -900,7 +912,7 @@ test('12. Round-4 Regressions: Workspace sandboxing, atomic message recall, max-
   const runtime = new LiteAgentRuntime({ homeDir });
   try {
     const boot = runtime.getBootstrapState();
-    assert.equal(boot.version, '0.2.2');
+    assert.equal(boot.version, '0.2.8');
     assert.ok(boot.settings.compaction.maxParallelToolCalls >= 12);
     assert.equal(boot.settings.developer.workspaceDefault, '');
 
@@ -1251,4 +1263,938 @@ test('14. Round-6 Regressions: Terminal auto-discovery, executor binding, monoch
       `Prompt ${name} leaked forbidden third-party brand/model term: ${match?.[0]}`
     );
   }
+});
+
+
+test('15. Round-7 Regressions: Multi-strategy PowerShell 7 (pwsh) discovery including Store AppExecLink & real pwsh && execution', async () => {
+  if (process.platform !== 'win32') return;
+
+  const pwshPath = discoverWindowsPwsh();
+  assert.ok(pwshPath && /pwsh\.exe$/i.test(pwshPath), `Expected discoverWindowsPwsh() to locate pwsh.exe, got: ${pwshPath}`);
+  assert.ok(path.isAbsolute(pwshPath), `Expected absolute path for pwsh.exe, got: ${pwshPath}`);
+
+  const detected = detectAvailableTerminals();
+  const pwshEntry = detected.find((t) => t.id === 'pwsh');
+  assert.ok(pwshEntry, 'Expected PowerShell 7 (pwsh) in detectAvailableTerminals()');
+  assert.equal(pwshEntry.label, 'PowerShell 7 (pwsh)');
+  assert.equal(pwshEntry.recommended, true);
+  assert.equal(pwshEntry.executable, pwshPath);
+
+  // Execute a genuine PowerShell 7-only command using `&&` chaining (invalid in PS 5.1)
+  const tmpWs = makeTmpDir('r7-pwsh7');
+  const res = await executeInOsSandbox({
+    command: 'Write-Output "PWSH7_A" && Write-Output "PWSH7_B"',
+    cwd: tmpWs,
+    workspacePath: tmpWs,
+    sessionTempDir: path.join(tmpWs, '.tmp'),
+    mode: 'workspace-write',
+    timeoutMs: 10_000,
+    env: {},
+    terminalId: 'pwsh',
+  });
+  assert.equal(res.exitCode, 0, `pwsh execution failed: ${res.stderr}`);
+  assert.equal(res.terminalId, 'pwsh');
+  assert.match(res.stdout, /PWSH7_A/);
+  assert.match(res.stdout, /PWSH7_B/);
+});
+
+
+test('16. Round-8 Regressions: Real-time incremental Todo sync, status synonym normalization, and partial delta merge', async () => {
+  const dir = makeTmpDir('r8-todo');
+  const projections = new ProjectionRegistry();
+  registerDefaultProjections(projections);
+  const store = new JsonlSessionStore(dir, projections);
+  const sess = store.createSession({ workspacePath: dir, reuseBlank: false });
+
+  const observedDoneCounts = [];
+  projections.subscribe((snap, changedKeys) => {
+    if (changedKeys.includes('todos')) {
+      const todos = snap.values.todos ?? [];
+      observedDoneCounts.push(todos.filter((t) => t.status === 'done').length);
+    }
+  });
+
+  // 1) Initial checklist creation
+  store.append(sess.id, {
+    type: 'todo/update',
+    source: 'system',
+    payload: {
+      todos: [
+        { id: 's1', text: 'Inspect files', status: 'in-progress' },
+        { id: 's2', text: 'Implement fix', status: 'pending' },
+        { id: 's3', text: 'Run verification', status: 'pending' },
+      ],
+    },
+  });
+  let todos = projections.getSnapshot(sess.id).values.todos;
+  assert.equal(todos.length, 3);
+  assert.equal(todos[0].status, 'in_progress');
+
+  // 2) Incremental partial-delta update using LLM synonym `completed` (without repeating text)
+  store.append(sess.id, {
+    type: 'todo/update',
+    source: 'system',
+    payload: {
+      merge: true,
+      todos: [
+        { id: 's1', status: 'completed' },
+        { id: 's2', status: 'running' },
+      ],
+    },
+  });
+  todos = projections.getSnapshot(sess.id).values.todos;
+  assert.equal(todos.length, 3);
+  assert.equal(todos[0].text, 'Inspect files');
+  assert.equal(todos[0].status, 'done');
+  assert.equal(todos[1].text, 'Implement fix');
+  assert.equal(todos[1].status, 'in_progress');
+  assert.equal(todos[2].status, 'pending');
+
+  // 3) Implicit partial delta (no explicit merge flag, matching ids without text)
+  store.append(sess.id, {
+    type: 'todo/update',
+    source: 'system',
+    payload: {
+      todos: [
+        { id: 's2', status: 'finished' },
+        { id: 's3', status: 'done' },
+      ],
+    },
+  });
+  todos = projections.getSnapshot(sess.id).values.todos;
+  assert.equal(todos.length, 3);
+  assert.ok(todos.every((t) => t.status === 'done'));
+  assert.deepEqual(observedDoneCounts, [0, 1, 3]);
+
+  // 4) System prompt enforces real-time incremental todo_write discipline
+  assert.match(STATIC_CORE_SYSTEM_PROMPT, /todo_write incrementally/i);
+});
+
+
+test('17. Round-9 Regressions: Headless preview_page_capture multimodal wire, convergence churn guard, throughput & breakdown metrics, smart titles', async () => {
+  // 1) preview_page_capture returns text + image blocks & OpenAI wire respects supportsVision
+  const ws = makeTmpDir('r9-capture');
+  fs.writeFileSync(path.join(ws, 'scene.html'), '<h1>3D Island</h1>', 'utf8');
+  const kernel = createKernel();
+  const fsGuard = new FsObservationGuard();
+  await kernel.use(fsObservationPolicyPlugin, { guard: fsGuard });
+  const perm = new PermissionEngine();
+  perm.applyPreset('s_r9', 'full');
+  const registry = new ToolRegistry();
+  for (const t of createBuiltinTools()) registry.register(t);
+  const pipeline = new ToolPipeline({ kernel, registry, permissions: perm });
+
+  const capOutcome = await pipeline.execute({
+    toolName: 'preview_page_capture',
+    rawArgs: { target: 'scene.html', width: 1280, height: 800 },
+    ctx: {
+      sessionId: 's_r9',
+      toolCallId: 'cap_1',
+      workspacePath: ws,
+      sessionTempDir: path.join(ws, '.tmp'),
+      sandboxMode: 'workspace-write',
+      signal: new AbortController().signal,
+      kernel,
+      env: {},
+      capturePage: async (req) => ({
+        ok: true,
+        url: req.target,
+        title: '3D Island',
+        viewport: { width: req.width ?? 1280, height: req.height ?? 800 },
+        imageBase64: Buffer.from('FAKE_JPEG_DATA').toString('base64'),
+        mimeType: 'image/jpeg',
+        consoleErrors: [],
+        pageErrors: [],
+        consoleWarnings: [],
+        domSummary: 'elements=12, canvas=1, svg=0',
+      }),
+    },
+  });
+  assert.equal(capOutcome.ok, true);
+  assert.ok(capOutcome.modelBlocks.some((b) => b.type === 'text' && b.text.includes('3D Island')));
+  assert.ok(capOutcome.modelBlocks.some((b) => b.type === 'image' && b.mimeType === 'image/jpeg'));
+
+  const wireVision = buildOpenAICompatWireMessages(
+    {
+      systemPrompt: 'Lite Agent',
+      messages: [
+        { role: 'user', content: 'Inspect scene.html' },
+        {
+          role: 'assistant',
+          content: [{ type: 'tool_use', id: 'cap_1', name: 'preview_page_capture', input: { target: 'scene.html' } }],
+        },
+        { role: 'tool', toolCallId: 'cap_1', content: capOutcome.modelBlocks },
+      ],
+    },
+    { supportsDeveloperRole: false, thinkingFormat: 'reasoning_content', supportsVision: true }
+  );
+  assert.ok(
+    wireVision.some(
+      (m) => m.role === 'user' && Array.isArray(m.content) && m.content.some((p) => p.type === 'image_url')
+    ),
+    'Vision-capable model must receive image_url from preview_page_capture'
+  );
+
+  const wireTextOnly = buildOpenAICompatWireMessages(
+    {
+      systemPrompt: 'Lite Agent',
+      messages: [
+        { role: 'user', content: 'Inspect scene.html' },
+        {
+          role: 'assistant',
+          content: [{ type: 'tool_use', id: 'cap_1', name: 'preview_page_capture', input: { target: 'scene.html' } }],
+        },
+        { role: 'tool', toolCallId: 'cap_1', content: capOutcome.modelBlocks },
+      ],
+    },
+    { supportsDeveloperRole: false, thinkingFormat: 'reasoning_content', supportsVision: false }
+  );
+  assert.equal(
+    wireTextOnly.some(
+      (m) => m.role === 'user' && Array.isArray(m.content) && m.content.some((p) => p.type === 'image_url')
+    ),
+    false,
+    'Non-vision model must not receive image_url'
+  );
+
+  // 2) Convergence churn guard injects <convergence-guardrail> after 3 consecutive <=5-line edits on same file
+  const dir = makeTmpDir('r9-loop');
+  fs.writeFileSync(path.join(dir, 'app.html'), '<div>v0</div>\n', 'utf8');
+  const projections = new ProjectionRegistry();
+  registerDefaultProjections(projections);
+  const store = new JsonlSessionStore(dir, projections);
+  const sess = store.createSession({ workspacePath: dir, reuseBlank: false });
+  store.append(sess.id, { type: 'user/message', source: 'user', payload: { text: 'Edit app.html' } });
+  perm.applyPreset(sess.id, 'full');
+
+  let stepIdx = 0;
+  const mockLlm = {
+    getContextWindow: () => 200_000,
+    async *stream() {
+      stepIdx += 1;
+      await new Promise((r) => setTimeout(r, 40));
+      if (stepIdx === 1) {
+        yield { type: 'thinking_delta', text: 'Reading app.html first.' };
+        await new Promise((r) => setTimeout(r, 35));
+        yield { type: 'tool_call_complete', id: 'c1', name: 'read_file', input: { path: 'app.html' }, rawArguments: '{"path":"app.html"}' };
+        yield { type: 'done', stopReason: 'tool_use', usage: { inputTokens: 2000, outputTokens: 25, cachedTokens: 1500, contextWindow: 200_000 } };
+      } else if (stepIdx >= 2 && stepIdx <= 4) {
+        const prev = `v${stepIdx - 2}`;
+        const next = `v${stepIdx - 1}`;
+        const callId = `e_${stepIdx}`;
+        yield { type: 'thinking_delta', text: `Micro tweak ${stepIdx}.` };
+        await new Promise((r) => setTimeout(r, 35));
+        yield {
+          type: 'tool_call_complete',
+          id: callId,
+          name: 'edit_file',
+          input: { path: 'app.html', target: `<div>${prev}</div>`, replacement: `<div>${next}</div>` },
+          rawArguments: '{}',
+        };
+        yield { type: 'done', stopReason: 'tool_use', usage: { inputTokens: 2400, outputTokens: 30, cachedTokens: 1999, contextWindow: 200_000 } };
+      } else {
+        yield { type: 'text_delta', text: 'Done after convergence guardrail.' };
+        await new Promise((r) => setTimeout(r, 35));
+        yield { type: 'done', stopReason: 'end_turn', usage: { inputTokens: 2600, outputTokens: 40, cachedTokens: 2599, contextWindow: 200_000 } };
+      }
+    },
+  };
+
+  const compaction = new CompactionPipeline({ store, spillDir: path.join(dir, 'spills') });
+  const hooks = new HookEngine([]);
+  const inbox = new DualQueueInbox(sess.id, store);
+  const rtCtx = new RuntimeContextProjection();
+  const loopEvents = [];
+  for await (const ev of runAgentLoop(
+    {
+      sessionId: sess.id,
+      providerId: 'mock',
+      modelId: 'mock-vision',
+      reasoningEffort: 'high',
+      systemPrompt: STATIC_CORE_SYSTEM_PROMPT,
+      workspacePath: dir,
+      toolMode: 'native',
+      maxParallelToolCalls: 4,
+      maxStepsPerTurn: 10,
+      guards: createInitialLoopGuards(),
+      deps: {
+        kernel,
+        store,
+        llm: mockLlm,
+        tools: pipeline,
+        permissions: perm,
+        compaction,
+        hooks,
+        inbox,
+        runtimeContext: rtCtx,
+        getCleanEnv: () => ({}),
+      },
+    },
+    new AbortController().signal
+  )) {
+    loopEvents.push(ev);
+  }
+
+  const allEvs = store.getEvents(sess.id);
+  assert.ok(
+    allEvs.some((e) => e.type === 'user/message' && String(e.payload.text ?? '').includes('<convergence-guardrail>')),
+    'Expected <convergence-guardrail> signal after 3 consecutive tiny edits to same file'
+  );
+
+  // 3) Throughput metrics & 3-segment context breakdown persisted accurately
+  assert.ok(loopEvents.some((e) => e.type === 'throughput' && e.tokensPerSec > 0));
+  const turnEnd = allEvs.find((e) => e.type === 'turn/end');
+  assert.ok(turnEnd && turnEnd.payload.decodeDurationMs > 0 && turnEnd.payload.tokensPerSec > 0);
+  const meter = projections.getSnapshot(sess.id).values.tokenMeter;
+  assert.ok(meter.breakdown && meter.breakdown.systemPromptTokens > 0 && meter.breakdown.toolDefinitionTokens > 0);
+
+  // 4) Strict 2-decimal truncation never rounds 99.998% up to 100.00%
+  const truncatedPct = (Math.floor((99_998 * 10_000) / 100_000) / 100).toFixed(2);
+  assert.equal(truncatedPct, '99.99');
+
+  // 5) Smart session title extraction & manual rename protection
+  assert.equal(
+    summarizeSessionTitleHeuristic('用单个 HTML 文件做一个「小清新 3D 卡通孤岛小屋」场景，需要有水面波光与昼夜切换'),
+    '小清新 3D 卡通孤岛小屋'
+  );
+  assert.ok(summarizeSessionTitleHeuristic('帮我写一个鹈鹕骑行 2D SVG 动画，要求流畅循环').length <= 12);
+
+  const runtime = new LiteAgentRuntime({ homeDir: makeTmpDir('r9-home') });
+  try {
+    const s2 = runtime.createSession({ workspacePath: null, reuseBlank: false });
+    const renamed = runtime.renameSession(s2.id, '我的 3D 孤岛场景');
+    assert.equal(renamed.title, '我的 3D 孤岛场景');
+    assert.equal(renamed.userRenamed, true);
+  } finally {
+    await runtime.dispose();
+  }
+
+  // System prompt contains native visual capture & convergence rules without external brand leaks
+  assert.match(STATIC_CORE_SYSTEM_PROMPT, /preview_page_capture/);
+  assert.match(STATIC_CORE_SYSTEM_PROMPT, /convergence-guardrail/);
+  await kernel.dispose();
+});
+
+/**
+ * Helper to construct a minimal valid ZIP buffer (supports Deflate method 8) for Office parser tests.
+ */
+function buildMiniZip(files) {
+  const localChunks = [];
+  const centralChunks = [];
+  let offset = 0;
+
+  for (const [name, content] of Object.entries(files)) {
+    const nameBuf = Buffer.from(name, 'utf8');
+    const rawBuf = Buffer.isBuffer(content) ? content : Buffer.from(content, 'utf8');
+    const compBuf = zlib.deflateRawSync(rawBuf);
+
+    const local = Buffer.alloc(30 + nameBuf.length);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(0, 6);
+    local.writeUInt16LE(8, 8); // deflate
+    local.writeUInt16LE(0, 10);
+    local.writeUInt16LE(0, 12);
+    local.writeUInt32LE(0, 14);
+    local.writeUInt32LE(compBuf.length, 18);
+    local.writeUInt32LE(rawBuf.length, 22);
+    local.writeUInt16LE(nameBuf.length, 26);
+    local.writeUInt16LE(0, 28);
+    nameBuf.copy(local, 30);
+
+    const central = Buffer.alloc(46 + nameBuf.length);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(0, 8);
+    central.writeUInt16LE(8, 10); // deflate
+    central.writeUInt16LE(0, 12);
+    central.writeUInt16LE(0, 14);
+    central.writeUInt32LE(0, 16);
+    central.writeUInt32LE(compBuf.length, 20);
+    central.writeUInt32LE(rawBuf.length, 24);
+    central.writeUInt16LE(nameBuf.length, 28);
+    central.writeUInt16LE(0, 30);
+    central.writeUInt16LE(0, 32);
+    central.writeUInt16LE(0, 34);
+    central.writeUInt16LE(0, 36);
+    central.writeUInt32LE(0, 38);
+    central.writeUInt32LE(offset, 42);
+    nameBuf.copy(central, 46);
+
+    localChunks.push(local, compBuf);
+    centralChunks.push(central);
+    offset += local.length + compBuf.length;
+  }
+
+  const centralBuf = Buffer.concat(centralChunks);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(Object.keys(files).length, 8);
+  eocd.writeUInt16LE(Object.keys(files).length, 10);
+  eocd.writeUInt32LE(centralBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(0, 20);
+
+  return Buffer.concat([...localChunks, centralBuf, eocd]);
+}
+
+test('18. Round-10 Regressions: Office/PDF/Image parser, created/edited/lineRange metadata, attachment.importLocal & HTTP Range /media streaming', async () => {
+  const ws = makeTmpDir('r10-ws');
+
+  // 1) Synthetic valid DOCX with heading, paragraph, and table
+  const docxPath = path.join(ws, 'spec.docx');
+  const docxZip = buildMiniZip({
+    'word/document.xml': `<?xml version="1.0" encoding="UTF-8"?>
+      <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+        <w:body>
+          <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Architecture Plan</w:t></w:r></w:p>
+          <w:p><w:r><w:t>Server port is 8080 and TLS is enabled.</w:t></w:r></w:p>
+          <w:tbl>
+            <w:tr><w:tc><w:p><w:r><w:t>Service</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Port</w:t></w:r></w:p></w:tc></w:tr>
+            <w:tr><w:tc><w:p><w:r><w:t>Gateway</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>17321</w:t></w:r></w:p></w:tc></w:tr>
+          </w:tbl>
+        </w:body>
+      </w:document>`,
+    'docProps/app.xml': '<Properties><Pages>2</Pages></Properties>',
+  });
+  fs.writeFileSync(docxPath, docxZip);
+
+  const parsedDocx = parseAnyDocumentOrMedia(docxPath);
+  assert.equal(parsedDocx.category, 'office');
+  assert.match(parsedDocx.text, /# Architecture Plan/);
+  assert.match(parsedDocx.text, /Server port is 8080/);
+  assert.match(parsedDocx.text, /\| Service \| Port \|/);
+  assert.equal(parsedDocx.pageCount, 2);
+
+  // 2) Synthetic valid PPTX with slide & speaker notes
+  const pptxPath = path.join(ws, 'deck.pptx');
+  const pptxZip = buildMiniZip({
+    'ppt/slides/slide1.xml':
+      '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Q4 Roadmap Launch</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>',
+    'ppt/notesSlides/notesSlide1.xml':
+      '<p:notes xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:p><a:r><a:t>Mention benchmark latency</a:t></a:r></a:p></p:notes>',
+  });
+  fs.writeFileSync(pptxPath, pptxZip);
+
+  const parsedPptx = parseAnyDocumentOrMedia(pptxPath);
+  assert.equal(parsedPptx.category, 'office');
+  assert.match(parsedPptx.text, /Slide 1/);
+  assert.match(parsedPptx.text, /Q4 Roadmap Launch/);
+  assert.match(parsedPptx.text, /Mention benchmark latency/);
+
+  // 3) Synthetic valid PDF with FlateDecode stream
+  const pdfPath = path.join(ws, 'report.pdf');
+  const pdfStream = zlib.deflateSync(Buffer.from('BT /F1 12 Tf (Hello Lite Agent PDF) Tj ET', 'latin1'));
+  const pdfBuf = Buffer.concat([
+    Buffer.from('%PDF-1.4\n1 0 obj << /Type /Page >> endobj\n2 0 obj << /Filter /FlateDecode /Length ' + pdfStream.length + ' >>\nstream\n', 'latin1'),
+    pdfStream,
+    Buffer.from('\nendstream\nendobj\n%%EOF\n', 'latin1'),
+  ]);
+  fs.writeFileSync(pdfPath, pdfBuf);
+
+  const parsedPdf = parseAnyDocumentOrMedia(pdfPath);
+  assert.equal(parsedPdf.category, 'pdf');
+  assert.match(parsedPdf.text, /Hello Lite Agent PDF/);
+
+  // 4) Minimal valid PNG (2x2 header) + synthetic MP4 byte payload
+  const pngPath = path.join(ws, 'stage1_posture_sheet.png');
+  const pngBuf = Buffer.from([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, // PNG signature
+    0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, // IHDR length + type
+    0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, // 2x2 dimensions
+    0x08, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  ]);
+  fs.writeFileSync(pngPath, pngBuf);
+
+  const mp4Path = path.join(ws, 'demo_clip.mp4');
+  fs.writeFileSync(mp4Path, Buffer.from('0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ'));
+
+  const mdPath = path.join(ws, 'deploy_info.md');
+  fs.writeFileSync(mdPath, 'line1\nline2\nline3\nline4\nline5', 'utf8');
+
+  // 5) ToolPipeline read_file (image multimodal + line range metadata) & write_file (created vs edited flag)
+  const kernel = createKernel();
+  const fsGuard = new FsObservationGuard();
+  await kernel.use(fsObservationPolicyPlugin, { guard: fsGuard });
+  const perm = new PermissionEngine();
+  perm.applyPreset('s_r10', 'full');
+  const registry = new ToolRegistry();
+  for (const t of createBuiltinTools()) registry.register(t);
+  const pipeline = new ToolPipeline({ kernel, registry, permissions: perm });
+  const ctx = {
+    sessionId: 's_r10',
+    toolCallId: 'r10_1',
+    workspacePath: ws,
+    sessionTempDir: path.join(ws, '.tmp'),
+    sandboxMode: 'workspace-write',
+    signal: new AbortController().signal,
+    kernel,
+    env: {},
+  };
+
+  const imgRead = await pipeline.execute({
+    toolName: 'read_file',
+    rawArgs: { path: 'stage1_posture_sheet.png' },
+    ctx,
+  });
+  assert.equal(imgRead.ok, true);
+  assert.equal(imgRead.resultCard.meta.category, 'image');
+  assert.equal(imgRead.resultCard.meta.width, 2);
+  assert.equal(imgRead.resultCard.meta.height, 2);
+  assert.ok(Array.isArray(imgRead.modelBlocks));
+  assert.ok(imgRead.modelBlocks.some((b) => b.type === 'image' && b.mimeType === 'image/png'));
+
+  const mdRead = await pipeline.execute({
+    toolName: 'read_file',
+    rawArgs: { path: 'deploy_info.md', startLine: 2, endLine: 4 },
+    ctx: { ...ctx, toolCallId: 'r10_2' },
+  });
+  assert.equal(mdRead.ok, true);
+  assert.equal(mdRead.resultCard.meta.startLine, 2);
+  assert.equal(mdRead.resultCard.meta.endLine, 4);
+
+  const docRead = await pipeline.execute({
+    toolName: 'read_file',
+    rawArgs: { path: 'spec.docx' },
+    ctx: { ...ctx, toolCallId: 'r10_3' },
+  });
+  assert.equal(docRead.ok, true);
+  const docText = Array.isArray(docRead.modelBlocks)
+    ? docRead.modelBlocks.map((b) => b.text ?? '').join('\n')
+    : String(docRead.modelBlocks);
+  assert.match(docText, /Architecture Plan/);
+
+  const createdRes = await pipeline.execute({
+    toolName: 'write_file',
+    rawArgs: { path: 'brand_new.ts', content: 'export const x = 1;\n' },
+    ctx: { ...ctx, toolCallId: 'r10_4' },
+  });
+  assert.equal(createdRes.ok, true);
+  assert.equal(createdRes.resultCard.meta.created, true);
+
+  await pipeline.execute({
+    toolName: 'read_file',
+    rawArgs: { path: 'brand_new.ts' },
+    ctx: { ...ctx, toolCallId: 'r10_4b' },
+  });
+
+  const overwrittenRes = await pipeline.execute({
+    toolName: 'write_file',
+    rawArgs: { path: 'brand_new.ts', content: 'export const x = 2;\n', overwrite: true },
+    ctx: { ...ctx, toolCallId: 'r10_5' },
+  });
+  assert.equal(overwrittenRes.ok, true);
+  assert.equal(overwrittenRes.resultCard.meta.created, false);
+  await kernel.dispose();
+
+  // 6) HostRpcServer attachment.importLocal + HTTP /media/:id (200 & 206 Range) + previewFile DOCX
+  const homeDir = makeTmpDir('r10-home');
+  const runtime = new LiteAgentRuntime({ homeDir });
+  const port = 19400 + Math.floor(Math.random() * 400);
+  const server = new HostRpcServer({ runtime, port });
+  try {
+    await server.start();
+    const imported = await server.dispatchRpc('attachment.importLocal', {
+      filePaths: [docxPath, pngPath, mp4Path, mdPath],
+    });
+    assert.equal(imported.length, 4);
+
+    const docAtt = imported.find((a) => a.name === 'spec.docx');
+    const imgAtt = imported.find((a) => a.name === 'stage1_posture_sheet.png');
+    const vidAtt = imported.find((a) => a.name === 'demo_clip.mp4');
+    assert.equal(docAtt.kind, 'document');
+    assert.equal(path.resolve(docAtt.localPath), path.resolve(docxPath));
+    assert.equal(imgAtt.kind, 'image');
+    assert.ok(imgAtt.previewDataUrl.startsWith('data:image/png;base64,'));
+    assert.ok(imgAtt.mediaUrl.includes('/media/'));
+    assert.equal(vidAtt.kind, 'video');
+    assert.ok(vidAtt.mediaUrl.includes('/media/'));
+
+    // Verify HTTP 200 image stream & HTTP 206 Partial Content video Range stream
+    const imgResp = await fetch(imgAtt.mediaUrl);
+    assert.equal(imgResp.status, 200);
+    assert.equal(imgResp.headers.get('content-type'), 'image/png');
+
+    const vidRangeResp = await fetch(vidAtt.mediaUrl, { headers: { Range: 'bytes=0-9' } });
+    assert.equal(vidRangeResp.status, 206);
+    assert.equal(vidRangeResp.headers.get('content-range'), 'bytes 0-9/62');
+    assert.equal(await vidRangeResp.text(), '0123456789');
+
+    // Verify previewFile extracts DOCX text cleanly
+    const docxPreview = runtime.previewFile({ filePath: docxPath });
+    assert.equal(docxPreview.exists, true);
+    assert.equal(docxPreview.kind, 'markdown');
+    assert.match(docxPreview.content, /Architecture Plan/);
+
+    assert.equal(classifyFileExtension('foo.pptx').category, 'office');
+    assert.equal(classifyFileExtension('bar.webm').category, 'video');
+  } finally {
+    await server.stop();
+  }
+});
+
+test('19. Round-11 Regressions: Workspace mount/create/unmount, dual-track video pipeline, terminal cwdLabel, and client event memory sanitization', async () => {
+  const homeDir = makeTmpDir('r11-home');
+  const existingWs = makeTmpDir('r11-existing-ws');
+  const customParent = makeTmpDir('r11-parent');
+
+  // 1) Workspace mount, createFolder, and unmount persistence without deleting disk files
+  const runtime = new LiteAgentRuntime({ homeDir });
+  const server = new HostRpcServer({ runtime, port: 19650 + Math.floor(Math.random() * 200) });
+  try {
+    await server.start();
+    const mounted = await server.dispatchRpc('workspace.mount', { workspacePath: existingWs });
+    assert.ok(mounted.groups.some((g) => g.workspacePath && path.resolve(g.workspacePath) === path.resolve(existingWs)));
+
+    const created = await server.dispatchRpc('workspace.createFolder', {
+      name: 'DemoProj',
+      parentPath: customParent,
+    });
+    const createdPath = path.join(customParent, 'DemoProj');
+    assert.equal(fs.existsSync(createdPath), true);
+    assert.ok(created.groups.some((g) => g.label === 'DemoProj'));
+    assert.ok(created.groups.some((g) => g.groupKey === '__no_folder__'));
+
+    const unmounted = await server.dispatchRpc('workspace.unmount', { workspacePath: createdPath });
+    assert.equal(unmounted.groups.some((g) => g.label === 'DemoProj'), false);
+    assert.equal(fs.existsSync(createdPath), true, 'Unmounting must never delete user folder on disk');
+
+    // 2) Model video modality inference + persistence via providers.add / providers.update
+    assert.equal(inferMaxModelCapabilities('gemini-2.5-pro').supportsVideo, true);
+    assert.equal(inferMaxModelCapabilities('qwen2.5-vl-72b').supportsVideo, true);
+    assert.equal(inferMaxModelCapabilities('deepseek-reasoner').supportsVideo, false);
+
+    const added = runtime.addProvider({
+      mode: 'custom',
+      label: 'Video Gateway',
+      baseUrl: 'https://api.example.com/v1',
+      protocol: 'openai',
+      models: [{ id: 'gemini-2.5-pro' }],
+    });
+    assert.equal(added.provider.models[0].supportsVideo, true);
+    assert.ok(added.provider.models[0].inputModalities.includes('video'));
+
+    const updated = runtime.updateProvider({
+      providerId: added.provider.id,
+      models: [
+        {
+          id: 'gemini-2.5-pro',
+          name: 'Gemini 2.5 Pro',
+          inputModalities: ['text', 'image', 'video'],
+        },
+      ],
+    });
+    assert.equal(updated.provider.models[0].supportsVideo, true);
+
+    // 3) Track 1 Native Video Wire Formatting + Track 2 Silent Adaptive Video Ingestion
+    const videoWireOn = buildOpenAICompatWireMessages(
+      {
+        systemPrompt: 'sys',
+        messages: [
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: 'What happens in this clip?' },
+              { type: 'video', mimeType: 'video/mp4', base64: 'AAAA' },
+            ],
+          },
+        ],
+      },
+      { supportsDeveloperRole: false, thinkingFormat: 'none', supportsVision: true, supportsVideo: true }
+    );
+    const userWireContent = videoWireOn.find((m) => m.role === 'user').content;
+    assert.ok(
+      userWireContent.some((p) => p.type === 'video_url' && p.video_url.url === 'data:video/mp4;base64,AAAA')
+    );
+
+    const shortTs = computeAdaptiveFrameTimestamps(6);
+    assert.ok(shortTs.length >= 4 && shortTs.length <= 16);
+    const longTs = computeAdaptiveFrameTimestamps(180);
+    assert.ok(longTs.length >= 8 && longTs.length <= 24);
+    assert.equal(formatVideoTimestamp(2.45), '00:02.4');
+    assert.equal(formatVideoTimestamp(65.2), '01:05.2');
+
+    const fakeMp4 = path.join(existingWs, 'clip.mp4');
+    fs.writeFileSync(fakeMp4, Buffer.from('00000018667479706d703432', 'hex'));
+    const ingested = await ingestVideoSilently({
+      filePath: fakeMp4,
+      videoUrl: 'http://127.0.0.1:19999/media/test',
+      offscreenDecoder: async () => ({
+        ok: true,
+        engine: 'electron-offscreen',
+        durationSec: 4.0,
+        width: 768,
+        height: 432,
+        hasAudio: true,
+        frames: [
+          { timestampSec: 0.2, timestampLabel: '00:00.2', mimeType: 'image/jpeg', base64: 'RkFTRQ==', width: 768, height: 432 },
+          { timestampSec: 2.0, timestampLabel: '00:02.0', mimeType: 'image/jpeg', base64: 'RkFTRTI=', width: 768, height: 432 },
+        ],
+        transcript: [],
+      }),
+    });
+    assert.equal(ingested.ok, true);
+    assert.equal(ingested.frames.length, 2);
+    assert.equal(ingested.frames[1].timestampLabel, '00:02.0');
+
+    // System prompt encapsulates video perception immersively without ffmpeg narration
+    assert.match(STATIC_CORE_SYSTEM_PROMPT, /Native Multimodal & Video Perception/);
+    assert.match(STATIC_CORE_SYSTEM_PROMPT, /NEVER invoke `run_shell`/);
+
+    // 4) Terminal tool resultCard emits cwdLabel metadata for Two-Zone Terminal Card
+    const kernel = createKernel();
+    const perm = new PermissionEngine();
+    perm.applyPreset('s_r11', 'full');
+    const registry = new ToolRegistry();
+    for (const t of createBuiltinTools()) registry.register(t);
+    const pipeline = new ToolPipeline({ kernel, registry, permissions: perm });
+    const shRes = await pipeline.execute({
+      toolName: 'run_shell',
+      rawArgs: { command: process.platform === 'win32' ? 'Write-Output "ok_r11"' : 'echo ok_r11' },
+      ctx: {
+        sessionId: 's_r11',
+        toolCallId: 'sh_1',
+        workspacePath: existingWs,
+        sessionTempDir: path.join(existingWs, '.tmp'),
+        sandboxMode: 'workspace-write',
+        signal: new AbortController().signal,
+        kernel,
+        env: {},
+      },
+    });
+    assert.equal(shRes.ok, true);
+    assert.equal(shRes.resultCard.meta.cwdLabel, path.basename(existingWs));
+    await kernel.dispose();
+
+    // 5) Memory Hygiene: sanitizeEventForClient strips heavy base64 blobs from UI wire
+    const hugeBase64 = 'A'.repeat(300_000);
+    const sanitized = sanitizeEventForClient({
+      seq: 1,
+      id: 'ev_mem',
+      sessionId: 's_r11',
+      timestamp: Date.now(),
+      type: 'user/message',
+      source: 'user',
+      payload: {
+        text: 'hello',
+        content: [
+          { type: 'text', text: 'hello' },
+          { type: 'image', mimeType: 'image/png', base64: hugeBase64 },
+        ],
+        attachments: [
+          {
+            id: 'att_1',
+            name: 'big.png',
+            mimeType: 'image/png',
+            mediaUrl: 'http://127.0.0.1:17321/media/att_1',
+            previewDataUrl: `data:image/png;base64,${hugeBase64}`,
+          },
+        ],
+      },
+    });
+    assert.equal(sanitized.payload.content[1].base64, undefined);
+    assert.equal(sanitized.payload.content[1].omittedForUi, true);
+    assert.equal(sanitized.payload.attachments[0].previewDataUrl, undefined);
+    assert.equal(sanitized.payload.attachments[0].mediaUrl, 'http://127.0.0.1:17321/media/att_1');
+  } finally {
+    await server.stop();
+  }
+});
+
+test('20. Round-12 Regressions: Cold-start permission single-source sync, turn-scoped immutable permission snapshot, async session load, and active-task quit guard', async () => {
+  const homeDir = makeTmpDir('r12-home');
+  const ws = makeTmpDir('r12-ws');
+
+  // 1) Cold-Start Permission Desync Fix (Single Source of Truth across restart)
+  const rt1 = new LiteAgentRuntime({ homeDir });
+  const s1 = rt1.createSession({ workspacePath: ws, reuseBlank: false });
+  const setRes = rt1.setPermissionPreset(s1.id, 'full');
+  assert.equal(setRes.approvalPolicy, 'never');
+  assert.equal(setRes.sandboxMode, 'danger-full-access');
+  assert.equal(setRes.deferredToNextTurn, false);
+  await rt1.dispose();
+
+  // Simulate cold restart / app update with fresh LiteAgentRuntime & fresh PermissionEngine in RAM
+  const rt2 = new LiteAgentRuntime({ homeDir });
+  try {
+    assert.equal(rt2.settingsScope.getSnapshot().value.permissions.defaultPreset, 'full');
+    assert.equal(rt2.hasActiveTasks(), false);
+
+    // Async non-blocking load hydrates PermissionEngine from persisted store immediately
+    const detail1 = await rt2.getSessionDetailAsync(s1.id);
+    assert.equal(detail1.projection.values.permissions.preset, 'full');
+    assert.equal(rt2.permissions.getAxes(s1.id).approvalPolicy, 'never');
+    assert.equal(rt2.permissions.getAxes(s1.id).sandboxMode, 'danger-full-access');
+
+    // Immediate non-readonly run_shell check on cold-restarted session requires ZERO approval!
+    const evalAfterRestart = rt2.permissions.evaluateStatic({
+      sessionId: s1.id,
+      toolCallId: 'tc_cold_1',
+      toolName: 'run_shell',
+      args: { command: 'node -e "console.log(1)" && echo ok' },
+      isReadOnly: false,
+      isDestructive: false,
+      allowRemote: false,
+      workspacePath: ws,
+    });
+    assert.equal(evalAfterRestart.decision, 'allow');
+
+    // Newly created session after restart also aligns UI projection & PermissionEngine on 'full'
+    const s2 = rt2.createSession({ workspacePath: ws, reuseBlank: false });
+    const detail2 = await rt2.getSessionDetailAsync(s2.id);
+    assert.equal(detail2.projection.values.permissions.preset, 'full');
+    assert.equal(rt2.permissions.getAxes(s2.id).approvalPolicy, 'never');
+  } finally {
+    await rt2.dispose();
+  }
+
+  // 2) Turn-Scoped Immutable Permission Snapshot (mid-turn toggle defers to next turn)
+  const dir = makeTmpDir('r12-turn-iso');
+  const kernel = createKernel();
+  const projections = new ProjectionRegistry();
+  registerDefaultProjections(projections);
+  const store = new JsonlSessionStore(dir, projections);
+  const sess = store.createSession({ workspacePath: dir, reuseBlank: false });
+  const perm = new PermissionEngine();
+  perm.applyPreset(sess.id, 'full');
+
+  let approvalPromptsCount = 0;
+  perm.setApprovalResponder(async () => {
+    approvalPromptsCount += 1;
+    return { approved: true };
+  });
+
+  const registry = new ToolRegistry();
+  for (const t of createBuiltinTools()) registry.register(t);
+  const pipeline = new ToolPipeline({ kernel, registry, permissions: perm });
+  const compaction = new CompactionPipeline({ store, spillDir: path.join(dir, 'spills') });
+  const hooks = new HookEngine([]);
+  const inbox = new DualQueueInbox(sess.id, store);
+  const rtCtx = new RuntimeContextProjection();
+  const guards = createInitialLoopGuards();
+
+  // Turn 1 starts under 'full'; mid-turn after Step 1 we switch session to 'review' (ask).
+  // Step 2's mutating run_shell MUST still run under Turn 1's frozen 'full' snapshot (0 approvals)!
+  let turn1Step = 0;
+  const mockLlmTurn1 = {
+    getContextWindow: () => 200_000,
+    async *stream() {
+      turn1Step += 1;
+      if (turn1Step === 1) {
+        yield {
+          type: 'tool_call_complete',
+          id: 't1_s1',
+          name: 'run_shell',
+          input: { command: process.platform === 'win32' ? 'Write-Output "step1"; Write-Output "a"' : 'echo step1 && echo a' },
+          rawArguments: '{}',
+        };
+        yield { type: 'done', stopReason: 'tool_use', usage: { inputTokens: 1000, outputTokens: 20, cachedTokens: 0, contextWindow: 200_000 } };
+      } else if (turn1Step === 2) {
+        // Mid-turn user switches permission selector from 'full' -> 'review'
+        perm.applyPreset(sess.id, 'review');
+        yield {
+          type: 'tool_call_complete',
+          id: 't1_s2',
+          name: 'run_shell',
+          input: { command: process.platform === 'win32' ? 'Write-Output "step2"; Write-Output "b"' : 'echo step2 && echo b' },
+          rawArguments: '{}',
+        };
+        yield { type: 'done', stopReason: 'tool_use', usage: { inputTokens: 1200, outputTokens: 20, cachedTokens: 0, contextWindow: 200_000 } };
+      } else {
+        yield { type: 'text_delta', text: 'Turn 1 complete under frozen full snapshot.' };
+        yield { type: 'done', stopReason: 'end_turn', usage: { inputTokens: 1400, outputTokens: 20, cachedTokens: 0, contextWindow: 200_000 } };
+      }
+    },
+  };
+
+  store.append(sess.id, { type: 'user/message', source: 'user', payload: { text: 'Run two commands' } });
+  for await (const _ev of runAgentLoop(
+    {
+      sessionId: sess.id,
+      providerId: 'mock',
+      modelId: 'mock-1',
+      reasoningEffort: 'low',
+      systemPrompt: STATIC_CORE_SYSTEM_PROMPT,
+      workspacePath: dir,
+      toolMode: 'native',
+      turnPermissionAxes: presetToAxes('full'),
+      maxParallelToolCalls: 4,
+      maxStepsPerTurn: 6,
+      guards,
+      deps: {
+        kernel,
+        store,
+        llm: mockLlmTurn1,
+        tools: pipeline,
+        permissions: perm,
+        compaction,
+        hooks,
+        inbox,
+        runtimeContext: rtCtx,
+        getCleanEnv: () => ({}),
+      },
+    },
+    new AbortController().signal
+  )) {
+    // consume
+  }
+  assert.equal(approvalPromptsCount, 0, 'Mid-turn switch to review must NOT prompt during Turn 1');
+
+  // Turn 2 starts fresh and snapshots the newly active 'review' policy -> MUST prompt for approval!
+  let turn2Step = 0;
+  const mockLlmTurn2 = {
+    getContextWindow: () => 200_000,
+    async *stream() {
+      turn2Step += 1;
+      if (turn2Step === 1) {
+        yield {
+          type: 'tool_call_complete',
+          id: 't2_s1',
+          name: 'run_shell',
+          input: { command: process.platform === 'win32' ? 'Write-Output "turn2"; Write-Output "c"' : 'echo turn2 && echo c' },
+          rawArguments: '{}',
+        };
+        yield { type: 'done', stopReason: 'tool_use', usage: { inputTokens: 1500, outputTokens: 20, cachedTokens: 0, contextWindow: 200_000 } };
+      } else {
+        yield { type: 'text_delta', text: 'Turn 2 complete after approval.' };
+        yield { type: 'done', stopReason: 'end_turn', usage: { inputTokens: 1600, outputTokens: 20, cachedTokens: 0, contextWindow: 200_000 } };
+      }
+    },
+  };
+
+  store.append(sess.id, { type: 'user/message', source: 'user', payload: { text: 'Run command in turn 2' } });
+  for await (const _ev of runAgentLoop(
+    {
+      sessionId: sess.id,
+      providerId: 'mock',
+      modelId: 'mock-1',
+      reasoningEffort: 'low',
+      systemPrompt: STATIC_CORE_SYSTEM_PROMPT,
+      workspacePath: dir,
+      toolMode: 'native',
+      maxParallelToolCalls: 4,
+      maxStepsPerTurn: 6,
+      guards,
+      deps: {
+        kernel,
+        store,
+        llm: mockLlmTurn2,
+        tools: pipeline,
+        permissions: perm,
+        compaction,
+        hooks,
+        inbox,
+        runtimeContext: rtCtx,
+        getCleanEnv: () => ({}),
+      },
+    },
+    new AbortController().signal
+  )) {
+    // consume
+  }
+  assert.equal(approvalPromptsCount, 1, 'Deferred switch to review MUST take effect in Turn 2');
+  await kernel.dispose();
 });

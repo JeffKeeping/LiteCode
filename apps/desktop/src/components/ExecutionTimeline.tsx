@@ -1,14 +1,19 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { ChevronDown, ChevronRight, ChevronUp } from 'lucide-react';
 import {
-  BrandStepCommandIcon,
-  BrandStepDiffDrawerIcon,
-  BrandStepEditIcon,
-  BrandStepReadIcon,
+  BrandCodeFileIcon,
+  BrandDocFileIcon,
+  BrandFolderIcon,
+  BrandImageFileIcon,
+  BrandMarkdownFileIcon,
+  BrandStepSearchIcon,
   BrandStepToolIcon,
+  BrandStepWebIcon,
   BrandThinkingIcon,
   BrandTimerIcon,
+  BrandVideoFileIcon,
 } from './BrandIcons';
-import { useI18n } from '../i18n';
+import { useI18n, type Locale } from '../i18n';
 import type { ToolCallCardView, ToolResultCardView } from '../types';
 import type { DiffDrawerTarget } from './DiffInspectorDrawer';
 import { ErrorBoundary } from './ErrorBoundary';
@@ -32,11 +37,17 @@ export type TimelineStepItem =
       timestamp?: number;
     };
 
-type SemanticActionCategory = 'thinking' | 'read' | 'command' | 'edit' | 'generic';
+type MasterSummaryBucket = 'thinking' | 'explore' | 'image' | 'command' | 'create' | 'edit' | 'tool';
 
 const INITIAL_LINE_WINDOW = 120;
 const LINE_WINDOW_STEP = 200;
 const MAX_LINE_CHARS = 1200;
+
+const IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif|bmp|svg|ico)$/i;
+const VIDEO_EXT_RE = /\.(?:mp4|webm|mov|mkv|avi|m4v)$/i;
+const MARKDOWN_EXT_RE = /\.(?:md|markdown|mdx)$/i;
+const CODE_EXT_RE =
+  /\.(?:ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|kt|c|cpp|h|hpp|cs|rb|php|html|htm|css|scss|less|json|yaml|yml|toml|xml|sql|sh|ps1|bat|cmd|vue|svelte)$/i;
 
 function safeText(val: unknown): string {
   if (typeof val === 'string') return val;
@@ -48,45 +59,117 @@ function safeText(val: unknown): string {
   }
 }
 
-function classifyTool(toolName: string, cardKind?: string): SemanticActionCategory {
-  if (toolName === 'edit_file' || toolName === 'write_file' || cardKind === 'diff') {
-    return 'edit';
-  }
-  if (toolName === 'run_shell' || toolName === 'run_code' || cardKind === 'terminal') {
-    return 'command';
-  }
-  if (
-    toolName === 'read_file' ||
-    toolName === 'list_dir' ||
-    toolName === 'search_files' ||
-    toolName === 'web_fetch' ||
-    cardKind === 'read' ||
-    cardKind === 'search' ||
-    cardKind === 'web'
-  ) {
-    return 'read';
-  }
-  return 'generic';
-}
-
 function extractRawFilePath(step: Extract<TimelineStepItem, { kind: 'tool' }>): string | null {
   const candidate =
     step.resultCard?.path ??
     step.callCard?.path ??
     (typeof step.args?.path === 'string' ? step.args.path : undefined);
-  if (!candidate || candidate === '.' || candidate === './') return null;
+  if (!candidate) return null;
   return candidate;
 }
 
-function shortTargetLabel(step: Extract<TimelineStepItem, { kind: 'tool' }>): string {
-  const rawPath = extractRawFilePath(step);
-  if (rawPath) {
-    const segs = rawPath.split(/[\\/]/).filter(Boolean);
-    return segs.length > 0 ? segs[segs.length - 1]! : rawPath;
+function baseFileName(filePath: string): string {
+  const cleaned = filePath.replace(/[\\/]+$/, '');
+  if (!cleaned || cleaned === '.' || cleaned === './') return '.';
+  const segs = cleaned.split(/[\\/]/).filter(Boolean);
+  return segs.length > 0 ? segs[segs.length - 1]! : cleaned;
+}
+
+function isImageReadStep(step: Extract<TimelineStepItem, { kind: 'tool' }>): boolean {
+  if (step.toolName !== 'read_file') return false;
+  const metaCat = step.resultCard?.meta?.category ?? step.callCard?.meta?.category;
+  if (metaCat === 'image') return true;
+  const p = extractRawFilePath(step);
+  return Boolean(p && IMAGE_EXT_RE.test(p));
+}
+
+function isCreatedFileStep(step: Extract<TimelineStepItem, { kind: 'tool' }>): boolean {
+  if (step.toolName !== 'write_file') return false;
+  if (typeof step.resultCard?.meta?.created === 'boolean') {
+    return step.resultCard.meta.created;
   }
-  if (step.callCard?.command) return safeText(step.callCard.command).slice(0, 64);
-  if (step.callCard?.query) return `"${safeText(step.callCard.query).slice(0, 48)}"`;
-  if (step.callCard?.url) return safeText(step.callCard.url).slice(0, 64);
+  const before = safeText(step.resultCard?.before);
+  return !before;
+}
+
+function extractLineRangeBadge(step: Extract<TimelineStepItem, { kind: 'tool' }>): string | null {
+  if (step.toolName !== 'read_file' || isImageReadStep(step)) return null;
+  const metaStart = step.resultCard?.meta?.startLine ?? step.callCard?.meta?.startLine;
+  const metaEnd = step.resultCard?.meta?.endLine ?? step.callCard?.meta?.endLine;
+  if (typeof metaStart === 'number' && typeof metaEnd === 'number' && metaStart > 0 && metaEnd >= metaStart) {
+    return metaStart === metaEnd ? `#L${metaStart}` : `#L${metaStart}-${metaEnd}`;
+  }
+  const argStart = typeof step.args?.startLine === 'number' ? step.args.startLine : undefined;
+  const argEnd = typeof step.args?.endLine === 'number' ? step.args.endLine : undefined;
+  if (argStart !== undefined || argEnd !== undefined) {
+    const start = Math.max(1, argStart ?? 1);
+    return argEnd !== undefined ? (argEnd === start ? `#L${start}` : `#L${start}-${argEnd}`) : `#L${start}+`;
+  }
+  const argOffset = typeof step.args?.offset === 'number' ? step.args.offset : undefined;
+  const argLimit = typeof step.args?.limit === 'number' ? step.args.limit : undefined;
+  if (argOffset !== undefined || argLimit !== undefined) {
+    const start = Math.max(1, argOffset ?? 1);
+    const end = argLimit ? start + Math.max(1, argLimit) - 1 : start;
+    return argLimit ? `#L${start}-${end}` : `#L${start}+`;
+  }
+  return null;
+}
+
+function renderFileTypeMicroIcon(filePath: string | null, forceKind?: 'folder' | 'image' | 'video') {
+  if (forceKind === 'folder') return <BrandFolderIcon size={13.5} strokeWidth={1.65} />;
+  if (forceKind === 'image') return <BrandImageFileIcon size={13.5} strokeWidth={1.65} />;
+  if (forceKind === 'video') return <BrandVideoFileIcon size={13.5} strokeWidth={1.65} />;
+  const p = (filePath ?? '').toLowerCase();
+  if (IMAGE_EXT_RE.test(p)) return <BrandImageFileIcon size={13.5} strokeWidth={1.65} />;
+  if (VIDEO_EXT_RE.test(p)) return <BrandVideoFileIcon size={13.5} strokeWidth={1.65} />;
+  if (MARKDOWN_EXT_RE.test(p)) return <BrandMarkdownFileIcon size={13.5} strokeWidth={1.65} />;
+  if (CODE_EXT_RE.test(p)) return <BrandCodeFileIcon size={13.5} strokeWidth={1.65} />;
+  return <BrandDocFileIcon size={13.5} strokeWidth={1.65} />;
+}
+
+/**
+ * Round-11 Item 3: Concise, restrained command summary without repetitive over-translated filler.
+ * Uses a short justification when supplied; otherwise distills the real normalized command snippet.
+ */
+function conciseCommandSummary(rawCommand: string, subtitle?: string, locale: Locale = 'zh-CN'): string {
+  const cleanSub = (subtitle ?? '').replace(/\s+/g, ' ').trim();
+  if (cleanSub && cleanSub.length <= 46 && !/^(?:powershell|pwsh|cmd|bash|sh)\b/i.test(cleanSub)) {
+    return cleanSub;
+  }
+
+  const lines = rawCommand
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0 && !l.startsWith('#'));
+
+  const firstReal = (lines[0] ?? '')
+    .replace(/^\s*(?:cd|Set-Location|Push-Location)\s+[^;&|]+[;&|]+\s*/i, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!firstReal) {
+    return locale === 'en-US' ? 'shell' : '终端脚本';
+  }
+  return firstReal.length > 48 ? `${firstReal.slice(0, 48)}…` : firstReal;
+}
+
+function summarizeGenericToolTarget(step: Extract<TimelineStepItem, { kind: 'tool' }>, locale: Locale): string {
+  const isEn = locale === 'en-US';
+  if (step.toolName === 'todo_write') {
+    const items = Array.isArray(step.args?.items) ? step.args.items.length : 0;
+    return isEn
+      ? `todo_write · update tasks (${items})`
+      : `todo_write · 更新待办清单 (${items} 项)`;
+  }
+  if (step.toolName.startsWith('mcp__')) {
+    const parts = step.toolName.slice(5).split('__');
+    const server = parts[0] ?? 'mcp';
+    const tool = parts.slice(1).join('.') || 'call';
+    return `${server} / ${tool}`;
+  }
+  const argPath = typeof step.args?.path === 'string' ? baseFileName(step.args.path) : '';
+  if (argPath) return `${step.toolName} · ${argPath}`;
+  if (step.callCard?.subtitle) return `${step.toolName} · ${step.callCard.subtitle.slice(0, 42)}`;
   return step.toolName;
 }
 
@@ -107,22 +190,30 @@ function formatCompactDuration(ms: number): string {
   return `${mins}m ${String(secs).padStart(2, '0')}s`;
 }
 
-/**
- * Item 7: High-affordance enlarged disclosure triangle (13px-14px visual glyph inside >=24x24px hit target).
- */
-const DisclosureTriangle: React.FC<{ open: boolean; size?: number }> = ({ open, size = 13 }) => (
-  <span className="disclosure-hit-target" aria-hidden="true">
-    <svg
-      className={`disclosure-triangle-svg ${open ? 'open' : ''}`}
-      width={size}
-      height={size}
-      viewBox="0 0 12 12"
-      fill="none"
-    >
-      <path d="M3.75 2.1L9 6L3.75 9.9V2.1Z" fill="currentColor" />
-    </svg>
-  </span>
-);
+function classifyMasterBucket(item: TimelineStepItem): MasterSummaryBucket {
+  if (item.kind === 'thinking') return 'thinking';
+  const kind = item.resultCard?.kind ?? item.callCard?.kind;
+  if (item.toolName === 'write_file') {
+    return isCreatedFileStep(item) ? 'create' : 'edit';
+  }
+  if (item.toolName === 'edit_file' || kind === 'diff') return 'edit';
+  if (item.toolName === 'run_shell' || item.toolName === 'run_code' || kind === 'terminal') {
+    return 'command';
+  }
+  if (isImageReadStep(item) || item.toolName === 'preview_page_capture') return 'image';
+  if (
+    item.toolName === 'read_file' ||
+    item.toolName === 'list_dir' ||
+    item.toolName === 'search_files' ||
+    item.toolName === 'web_fetch' ||
+    kind === 'read' ||
+    kind === 'search' ||
+    kind === 'web'
+  ) {
+    return 'explore';
+  }
+  return 'tool';
+}
 
 /**
  * Windowed paginated text viewer so expanding 512KB terminal stdout NEVER blocks or crashes Chromium.
@@ -164,13 +255,90 @@ const PaginatedLogBlock: React.FC<{
   );
 };
 
+/**
+ * Round-8 & Round-9 Non-Intrusive Smart Sticky-Bottom Auto-Scroll for Thinking Trace.
+ */
+const ThinkingDetailViewport: React.FC<{
+  text: string;
+  streaming: boolean;
+}> = React.memo(({ text, streaming }) => {
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const isPinnedRef = useRef<boolean>(streaming);
+  const lastScrollTopRef = useRef<number>(0);
+  const upwardLockUntilRef = useRef<number>(0);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    if (streaming && isPinnedRef.current && Date.now() >= upwardLockUntilRef.current) {
+      el.scrollTop = el.scrollHeight;
+      lastScrollTopRef.current = el.scrollTop;
+    }
+  }, [text, streaming]);
+
+  const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
+    const el = scrollRef.current;
+    if (e.deltaY < 0 && el && el.scrollHeight > el.clientHeight + 2) {
+      isPinnedRef.current = false;
+      upwardLockUntilRef.current = Date.now() + 450;
+    }
+  };
+
+  const handleScroll = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const curTop = el.scrollTop;
+    const prevTop = lastScrollTopRef.current;
+    lastScrollTopRef.current = curTop;
+
+    const distanceFromBottom = el.scrollHeight - curTop - el.clientHeight;
+    if (curTop < prevTop - 1) {
+      isPinnedRef.current = false;
+      return;
+    }
+    if (Date.now() < upwardLockUntilRef.current) {
+      return;
+    }
+    if (curTop > prevTop && distanceFromBottom <= 20) {
+      isPinnedRef.current = true;
+    } else if (distanceFromBottom > 32) {
+      isPinnedRef.current = false;
+    }
+  };
+
+  const liveBody = useMemo(() => {
+    if (!streaming) return null;
+    const rawLines = safeText(text).split(/\r?\n/);
+    const slice = rawLines.length > 2000 ? rawLines.slice(-2000) : rawLines;
+    return slice
+      .map((l) => (l.length > MAX_LINE_CHARS ? `${l.slice(0, MAX_LINE_CHARS)} …` : l))
+      .join('\n');
+  }, [text, streaming]);
+
+  return (
+    <div
+      ref={scrollRef}
+      className="timeline-detail thinking-body"
+      onWheel={handleWheel}
+      onScroll={handleScroll}
+    >
+      {streaming ? <div>{liveBody}</div> : <PaginatedLogBlock text={text} />}
+    </div>
+  );
+});
+
+/**
+ * Round-10 Item 1: Clean Verb-First Typed Action Row
+ * Uniform inline layout: `[Semantic Verb] + [File-Type / Action Micro-Icon] + [Target] + [Metadata / >]`
+ */
 const TimelineRowInner: React.FC<{
   item: TimelineStepItem;
   onOpenFilePreview?: (filePath: string) => void;
   onOpenDiffDrawer?: (target: DiffDrawerTarget) => void;
 }> = React.memo(({ item, onOpenFilePreview, onOpenDiffDrawer }) => {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const [expanded, setExpanded] = useState(false);
+  const [cmdCopied, setCmdCopied] = useState(false);
 
   if (item.kind === 'thinking') {
     const body = safeText(item.text);
@@ -179,58 +347,201 @@ const TimelineRowInner: React.FC<{
       <div className="timeline-node">
         <button
           type="button"
-          className="timeline-row-trigger"
+          className="timeline-row-trigger verb-first-row"
           aria-expanded={expanded}
           onClick={(e) => {
             e.stopPropagation();
             setExpanded((v) => !v);
           }}
         >
-          <DisclosureTriangle open={expanded} size={13} />
-          <span className="timeline-icon thinking">
-            <BrandThinkingIcon size={14} strokeWidth={1.65} />
+          <span className="timeline-verb">{t('actionThinking')}</span>
+          <span className="timeline-micro-icon thinking">
+            <BrandThinkingIcon size={13.5} strokeWidth={1.65} />
           </span>
-          <span className="timeline-action-label">{t('actionThinking')}</span>
           {item.streaming && <span className="timeline-live-dot" />}
+          <ChevronRight
+            size={13}
+            strokeWidth={1.75}
+            className={`timeline-row-chevron ${expanded ? 'open' : ''}`}
+          />
         </button>
-        {expanded && (
-          <div className="timeline-detail thinking-body">
-            <PaginatedLogBlock text={body} />
-          </div>
-        )}
+        {expanded && <ThinkingDetailViewport text={body} streaming={Boolean(item.streaming)} />}
       </div>
     );
   }
 
-  const category = classifyTool(item.toolName, item.resultCard?.kind ?? item.callCard?.kind);
   const rawFilePath = extractRawFilePath(item);
-  const target = shortTargetLabel(item);
   const status = item.pending ? 'running' : (item.resultCard?.status ?? 'ok');
-  const isFileClickable =
-    Boolean(rawFilePath && onOpenFilePreview) &&
-    (category === 'edit' || item.toolName === 'read_file');
+  const cardKind = item.resultCard?.kind ?? item.callCard?.kind;
 
-  let actionLabel = t('actionGeneric');
-  let icon = <BrandStepToolIcon size={14} strokeWidth={1.65} />;
-  if (category === 'read') {
-    actionLabel = t('actionRead');
-    icon = <BrandStepReadIcon size={14} strokeWidth={1.65} />;
-  } else if (category === 'command') {
-    actionLabel = t('actionRunCommand');
-    icon = <BrandStepCommandIcon size={14} strokeWidth={1.65} />;
-  } else if (category === 'edit') {
-    actionLabel = t('actionEditFile');
-    icon = <BrandStepEditIcon size={14} strokeWidth={1.65} />;
+  const isEditOrCreate =
+    item.toolName === 'edit_file' || item.toolName === 'write_file' || cardKind === 'diff';
+  const isCommand =
+    item.toolName === 'run_shell' || item.toolName === 'run_code' || cardKind === 'terminal';
+  const isImageAnalyze = isImageReadStep(item);
+  const isVisualInspect = item.toolName === 'preview_page_capture';
+  const isFileRead = item.toolName === 'read_file' && !isImageAnalyze;
+  const isListDir = item.toolName === 'list_dir';
+  const isSearch = item.toolName === 'search_files' || cardKind === 'search';
+  const isWeb = item.toolName === 'web_fetch' || cardKind === 'web';
+
+  let verb = t('verbCallTool');
+  let microIcon: React.ReactNode = <BrandStepToolIcon size={13.5} strokeWidth={1.65} />;
+  let targetText = summarizeGenericToolTarget(item, locale);
+  let inlineMeta: string | null = null;
+  let showChevron = true;
+
+  if (isEditOrCreate) {
+    const created = isCreatedFileStep(item);
+    verb = created ? t('verbCreateFile') : t('verbEditFile');
+    microIcon = renderFileTypeMicroIcon(rawFilePath);
+    targetText = rawFilePath ? baseFileName(rawFilePath) : item.toolName;
+    showChevron = false;
+  } else if (isImageAnalyze) {
+    verb = t('verbAnalyzeImage');
+    microIcon = renderFileTypeMicroIcon(rawFilePath, 'image');
+    targetText = rawFilePath ? baseFileName(rawFilePath) : item.toolName;
+    const w = item.resultCard?.meta?.width;
+    const h = item.resultCard?.meta?.height;
+    if (typeof w === 'number' && typeof h === 'number') {
+      inlineMeta = `${w}×${h}`;
+    }
+  } else if (isVisualInspect) {
+    verb = t('verbAnalyzeImage');
+    microIcon = <BrandImageFileIcon size={13.5} strokeWidth={1.65} />;
+    const targetUrl =
+      typeof item.args?.target === 'string'
+        ? baseFileName(item.args.target)
+        : safeText(item.callCard?.url || item.callCard?.title || 'page');
+    targetText = targetUrl;
+  } else if (isFileRead) {
+    verb = t('verbAnalyzeFile');
+    microIcon = renderFileTypeMicroIcon(rawFilePath);
+    targetText = rawFilePath ? baseFileName(rawFilePath) : item.toolName;
+    inlineMeta = extractLineRangeBadge(item);
+  } else if (isListDir) {
+    verb = t('verbListDir');
+    microIcon = renderFileTypeMicroIcon(rawFilePath, 'folder');
+    targetText = rawFilePath ? baseFileName(rawFilePath) : '.';
+  } else if (isSearch) {
+    verb = t('verbSearchFiles');
+    microIcon = <BrandStepSearchIcon size={13.5} strokeWidth={1.65} />;
+    targetText = item.callCard?.query
+      ? `"${safeText(item.callCard.query).slice(0, 48)}"`
+      : safeText(item.args?.pattern || item.args?.query || 'files');
+    const matchCount = Array.isArray(item.resultCard?.matches) ? item.resultCard.matches.length : 0;
+    if (matchCount > 0) inlineMeta = `${matchCount}`;
+  } else if (isWeb) {
+    verb = t('verbWebFetch');
+    microIcon = <BrandStepWebIcon size={13.5} strokeWidth={1.65} />;
+    targetText = safeText(item.callCard?.url || item.args?.url || '').slice(0, 60);
+  } else if (isCommand) {
+    const rawCmd = safeText(item.callCard?.command ?? item.args?.command ?? '');
+    const cmdSummary =
+      item.toolName === 'run_code'
+        ? locale === 'en-US'
+          ? 'run_code'
+          : '代码编排'
+        : conciseCommandSummary(rawCmd, item.callCard?.subtitle, locale);
+    const stdoutText = safeText(item.resultCard?.stdout);
+    const stderrText = safeText(item.resultCard?.stderr);
+    const hasOutput = stdoutText.trim().length > 0 || stderrText.trim().length > 0;
+    const cwdLabel =
+      typeof item.resultCard?.meta?.cwdLabel === 'string' && item.resultCard.meta.cwdLabel.trim()
+        ? item.resultCard.meta.cwdLabel.trim()
+        : 'workspace';
+    const cmdLines = rawCmd
+      ? rawCmd.split(/\r?\n/)
+      : [item.toolName === 'run_code' ? safeText(item.args?.code ?? '') : ''];
+    const dotClass =
+      status === 'running'
+        ? 'running'
+        : status === 'error' || status === 'denied'
+          ? 'error'
+          : 'ok';
+
+    return (
+      <div className="timeline-node">
+        <button
+          type="button"
+          className={`timeline-row-trigger verb-first-row terminal-header-row ${expanded ? 'expanded' : ''}`}
+          aria-expanded={expanded}
+          onClick={(e) => {
+            e.stopPropagation();
+            setExpanded((v) => !v);
+          }}
+        >
+          {expanded ? (
+            <ChevronUp size={13} strokeWidth={1.75} className="terminal-toggle-chevron" />
+          ) : (
+            <ChevronRight size={13} strokeWidth={1.75} className="terminal-toggle-chevron" />
+          )}
+          <span className="timeline-verb">{t('verbRunCommandCard')}</span>
+          <span className="terminal-header-sep">·</span>
+          <span className="terminal-header-summary">{cmdSummary}</span>
+          <span className="timeline-right-meta">
+            {status === 'running' && <span className="timeline-live-dot" />}
+            {(status === 'error' || status === 'denied') && (
+              <span className={`tool-status-badge ${status}`}>
+                {status === 'denied' ? t('toolDenied') : t('toolError')}
+              </span>
+            )}
+          </span>
+        </button>
+
+        {/* Round-11 Item 3: Two-Zone Rounded Terminal Card with Conditional Hairline Divider */}
+        {expanded && (
+          <div className="terminal-exec-card">
+            <div className="terminal-card-cmd-zone">
+              <div className="terminal-card-top">
+                <span className="terminal-card-meta-left">
+                  <span className={`terminal-status-dot ${dotClass}`} aria-hidden="true" />
+                  <span className="terminal-cwd-label">{cwdLabel}</span>
+                </span>
+                <button
+                  type="button"
+                  className={`terminal-copy-btn ${cmdCopied ? 'copied' : ''}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    const copySrc = rawCmd || cmdLines.join('\n');
+                    if (!copySrc) return;
+                    void navigator.clipboard?.writeText(copySrc).then(() => {
+                      setCmdCopied(true);
+                      setTimeout(() => setCmdCopied(false), 1400);
+                    });
+                  }}
+                >
+                  {cmdCopied ? t('copiedCode') : t('copyCode')}
+                </button>
+              </div>
+              <div className="terminal-cmd-lines">
+                {cmdLines.map((line, idx) => (
+                  <div className="terminal-cmd-line" key={idx}>
+                    <span className="terminal-cmd-prompt">$</span>
+                    <span className="terminal-cmd-text">{line}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {hasOutput && (
+              <div className="terminal-card-output-zone">
+                {stdoutText.trim().length > 0 && <PaginatedLogBlock text={stdoutText} />}
+                {stderrText.trim().length > 0 && <PaginatedLogBlock text={stderrText} danger />}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  } else if (item.toolName.startsWith('mcp__')) {
+    verb = t('verbCallMcp');
+    microIcon = <BrandStepToolIcon size={13.5} strokeWidth={1.65} />;
   }
 
   let addedLines: number | undefined = item.resultCard?.addedLines;
   let removedLines: number | undefined = item.resultCard?.removedLines;
-  if (
-    category === 'edit' &&
-    item.resultCard &&
-    addedLines === undefined &&
-    removedLines === undefined
-  ) {
+  if (isEditOrCreate && item.resultCard && addedLines === undefined && removedLines === undefined) {
     const est = estimateFallbackDiffLines(item.resultCard.before, item.resultCard.after);
     addedLines = est.added;
     removedLines = est.removed;
@@ -241,15 +552,13 @@ const TimelineRowInner: React.FC<{
   const stdoutText = safeText(item.resultCard?.stdout);
   const stderrText = safeText(item.resultCard?.stderr);
 
-  // Round-5 Item 4: Clicking an `edit` step opens the Slide-out IDE Unified Diff Drawer
-  // instead of expanding a cramped inline code block inside the chat stream.
-  const isDiffDrawerStep = category === 'edit';
+  const isFilePreviewClickable = Boolean(rawFilePath && onOpenFilePreview && (isFileRead || isImageAnalyze));
 
   const triggerDiffDrawer = () => {
     if (!onOpenDiffDrawer) return;
     onOpenDiffDrawer({
-      filePath: rawFilePath ?? target,
-      displayName: target,
+      filePath: rawFilePath ?? targetText,
+      displayName: targetText,
       before: beforeText,
       after: afterText,
       addedLines,
@@ -260,14 +569,14 @@ const TimelineRowInner: React.FC<{
   return (
     <div className="timeline-node">
       <div
-        className={`timeline-row-trigger ${isDiffDrawerStep ? 'diff-trigger-row' : ''}`}
+        className={`timeline-row-trigger verb-first-row ${isEditOrCreate ? 'diff-trigger-row' : ''}`}
         role="button"
         tabIndex={0}
-        aria-expanded={isDiffDrawerStep ? undefined : expanded}
-        title={isDiffDrawerStep ? t('openDiffDrawerTooltip') : undefined}
+        aria-expanded={isEditOrCreate ? undefined : expanded}
+        title={isEditOrCreate ? t('openDiffDrawerTooltip') : (rawFilePath ?? undefined)}
         onClick={(e) => {
           e.stopPropagation();
-          if (isDiffDrawerStep) {
+          if (isEditOrCreate) {
             triggerDiffDrawer();
           } else {
             setExpanded((v) => !v);
@@ -276,7 +585,7 @@ const TimelineRowInner: React.FC<{
         onKeyDown={(e) => {
           if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault();
-            if (isDiffDrawerStep) {
+            if (isEditOrCreate) {
               triggerDiffDrawer();
             } else {
               setExpanded((v) => !v);
@@ -284,61 +593,63 @@ const TimelineRowInner: React.FC<{
           }
         }}
       >
-        {isDiffDrawerStep ? (
-          <span className="disclosure-hit-target diff-open-affordance" aria-hidden="true">
-            <BrandStepDiffDrawerIcon size={13} strokeWidth={1.7} />
-          </span>
-        ) : (
-          <DisclosureTriangle open={expanded} size={13} />
-        )}
-        <span className={`timeline-icon ${category}`}>{icon}</span>
-        <span className="timeline-action-label">{actionLabel}</span>
+        <span className="timeline-verb">{verb}</span>
 
-        {isDiffDrawerStep ? (
-          <span className="inline-file-link timeline-target-link" title={rawFilePath ?? target}>
-            {target}
+        {microIcon && <span className="timeline-micro-icon">{microIcon}</span>}
+
+        {isEditOrCreate ? (
+          <span className="inline-file-link timeline-target-link" title={rawFilePath ?? targetText}>
+            {targetText}
           </span>
-        ) : isFileClickable ? (
+        ) : isFilePreviewClickable ? (
           <button
             type="button"
             className="inline-file-link timeline-target-link"
-            title={target}
+            title={rawFilePath ?? targetText}
             onClick={(e) => {
               e.stopPropagation();
               onOpenFilePreview?.(rawFilePath!);
             }}
           >
-            {target}
+            {targetText}
           </button>
         ) : (
-          <span className="timeline-target">{target}</span>
+          <span className={`timeline-target ${isCommand ? 'command-intent' : ''}`}>
+            {targetText}
+          </span>
+        )}
+
+        {inlineMeta && <span className="timeline-inline-meta">{inlineMeta}</span>}
+
+        {isEditOrCreate && !item.pending && status === 'ok' && (
+          <span className="diff-delta-group inline-diff-delta">
+            <span className="diff-delta-add">+{addedLines ?? 0}</span>
+            <span className="diff-delta-del">-{removedLines ?? 0}</span>
+          </span>
         )}
 
         <span className="timeline-right-meta">
-          {category === 'edit' && !item.pending && status === 'ok' && (
-            <span className="diff-delta-group">
-              {(addedLines ?? 0) > 0 && <span className="diff-delta-add">+{addedLines}</span>}
-              {(removedLines ?? 0) > 0 && <span className="diff-delta-del">-{removedLines}</span>}
-              {(addedLines ?? 0) === 0 && (removedLines ?? 0) === 0 && (
-                <span className="diff-delta-add">+0</span>
-              )}
-            </span>
-          )}
-
           {status === 'running' && <span className="timeline-live-dot" />}
           {(status === 'error' || status === 'denied') && (
             <span className={`tool-status-badge ${status}`}>
               {status === 'denied' ? t('toolDenied') : t('toolError')}
             </span>
           )}
+          {showChevron && (
+            <ChevronRight
+              size={13}
+              strokeWidth={1.75}
+              className={`timeline-row-chevron ${expanded ? 'open' : ''}`}
+            />
+          )}
         </span>
       </div>
 
-      {!isDiffDrawerStep && expanded && (
+      {!isEditOrCreate && expanded && (
         <div className="timeline-detail">
           {!item.resultCard ? (
             <div className="muted-note">{t('toolRunning')}...</div>
-          ) : category === 'command' ? (
+          ) : isCommand ? (
             <div className="timeline-code">
               {item.callCard?.command && (
                 <div style={{ color: 'var(--text-muted)', marginBottom: 4 }}>
@@ -360,6 +671,11 @@ const TimelineRowInner: React.FC<{
             </div>
           ) : (
             <div className="timeline-code">
+              {item.args && Object.keys(item.args).length > 0 && !isFileRead && !isImageAnalyze && (
+                <div style={{ color: 'var(--text-muted)', marginBottom: 6 }}>
+                  {safeText(item.args)}
+                </div>
+              )}
               <PaginatedLogBlock
                 text={safeText(item.resultCard.content || item.resultCard.summary || t('toolDone'))}
               />
@@ -372,17 +688,19 @@ const TimelineRowInner: React.FC<{
 });
 
 /**
- * Item 3 & 7: Two-Level Nested Accordion Execution Timeline
- * Round-5 Item 3: Master summary row hides red "失败" badge to eliminate anxiety from intermediate retries.
- * Round-5 Item 4: Edit steps trigger the Slide-out IDE Unified Diff Drawer instead of inline expansion.
+ * Round-10 Item 1: Structured Semantic Action Log (Verb-First Clean Execution Stream)
+ * - Compact single-line Master Summary Header (`已探索文件、执行命令、编辑文件 v`)
+ * - Preserves Round-9 stable expansion across step transitions (`turnRunning`)
+ * - Borderless high-density typed action rows with right Diff Drawer integration
  */
 export const ExecutionTimeline: React.FC<{
   items: TimelineStepItem[];
   durationMs?: number | null;
+  turnRunning?: boolean;
   onOpenFilePreview?: (filePath: string) => void;
   onOpenDiffDrawer?: (target: DiffDrawerTarget) => void;
-}> = React.memo(({ items, durationMs, onOpenFilePreview, onOpenDiffDrawer }) => {
-  const { t } = useI18n();
+}> = React.memo(({ items, durationMs, turnRunning, onOpenFilePreview, onOpenDiffDrawer }) => {
+  const { locale, t } = useI18n();
 
   const nonEmpty = useMemo(
     () => items.filter((it) => it.kind === 'tool' || safeText(it.text).trim().length > 0),
@@ -390,13 +708,13 @@ export const ExecutionTimeline: React.FC<{
   );
 
   const summary = useMemo(() => {
-    let isLive = false;
+    let hasLiveStep = false;
     let totalAdded = 0;
     let totalRemoved = 0;
     let hasEdits = false;
     let minTs = Number.POSITIVE_INFINITY;
     let maxTs = 0;
-    const categoryOrder: SemanticActionCategory[] = [];
+    const buckets: MasterSummaryBucket[] = [];
 
     for (const item of nonEmpty) {
       if (typeof item.timestamp === 'number' && item.timestamp > 0) {
@@ -404,13 +722,15 @@ export const ExecutionTimeline: React.FC<{
         if (item.timestamp > maxTs) maxTs = item.timestamp;
       }
       if (item.kind === 'thinking') {
-        if (item.streaming) isLive = true;
-        if (!categoryOrder.includes('thinking')) categoryOrder.push('thinking');
+        if (item.streaming) hasLiveStep = true;
       } else {
-        if (item.pending) isLive = true;
-        const cat = classifyTool(item.toolName, item.resultCard?.kind ?? item.callCard?.kind);
-        if (!categoryOrder.includes(cat)) categoryOrder.push(cat);
-        if (cat === 'edit' && item.resultCard && item.resultCard.status === 'ok') {
+        if (item.pending) hasLiveStep = true;
+        const kind = item.resultCard?.kind ?? item.callCard?.kind;
+        if (
+          (item.toolName === 'edit_file' || item.toolName === 'write_file' || kind === 'diff') &&
+          item.resultCard &&
+          item.resultCard.status === 'ok'
+        ) {
           hasEdits = true;
           if (item.resultCard.addedLines !== undefined || item.resultCard.removedLines !== undefined) {
             totalAdded += item.resultCard.addedLines ?? 0;
@@ -422,7 +742,15 @@ export const ExecutionTimeline: React.FC<{
           }
         }
       }
+      const bucket = classifyMasterBucket(item);
+      if (!buckets.includes(bucket)) {
+        buckets.push(bucket);
+      }
     }
+
+    // If there are concrete tool actions alongside thinking, omit "thinking" from the headline for crispness
+    const displayBuckets =
+      buckets.length > 1 ? buckets.filter((b) => b !== 'thinking') : buckets;
 
     const spanMs =
       typeof durationMs === 'number' && durationMs > 0
@@ -431,15 +759,17 @@ export const ExecutionTimeline: React.FC<{
           ? maxTs - minTs
           : null;
 
+    const isLive = hasLiveStep || Boolean(turnRunning);
+
     return {
       isLive,
       totalAdded,
       totalRemoved,
       hasEdits,
-      categoryOrder,
+      displayBuckets,
       spanMs,
     };
-  }, [nonEmpty, durationMs]);
+  }, [nonEmpty, durationMs, turnRunning]);
 
   const [masterExpanded, setMasterExpanded] = useState<boolean>(summary.isLive);
   const userToggledRef = useRef(false);
@@ -456,54 +786,49 @@ export const ExecutionTimeline: React.FC<{
 
   if (nonEmpty.length === 0) return null;
 
-  const categoryLabelMap: Record<SemanticActionCategory, string> = {
-    thinking: t('actionThinking'),
-    read: t('actionRead'),
-    command: t('actionRunCommand'),
-    edit: t('actionEditFile'),
-    generic: t('actionGeneric'),
+  const bucketPhraseMap: Record<MasterSummaryBucket, string> = {
+    thinking: t('summaryBucketThinking'),
+    explore: t('summaryBucketExplore'),
+    image: t('summaryBucketImage'),
+    command: t('summaryBucketCommand'),
+    create: t('summaryBucketCreate'),
+    edit: t('summaryBucketEdit'),
+    tool: t('summaryBucketTool'),
   };
 
-  const categoriesText = summary.categoryOrder.map((c) => categoryLabelMap[c]).join(' / ');
-  const headlinePrefix = summary.isLive
-    ? t('masterStepsRunning').replace('{count}', String(nonEmpty.length))
-    : t('masterStepsDone').replace('{count}', String(nonEmpty.length));
+  const sep = locale === 'en-US' ? ', ' : '、';
+  const joinedVerbs = summary.displayBuckets.map((b) => bucketPhraseMap[b]).join(sep);
+  const masterHeadline = summary.isLive
+    ? `${t('masterRunningPrefix')}${joinedVerbs}`
+    : `${t('masterDonePrefix')}${joinedVerbs}`;
 
   return (
     <div className={`master-timeline-group ${masterExpanded ? 'expanded' : 'collapsed'}`}>
       <button
         type="button"
-        className="master-timeline-header"
+        className="master-timeline-header verb-first-master"
         aria-expanded={masterExpanded}
         onClick={() => {
           userToggledRef.current = true;
           setMasterExpanded((v) => !v);
         }}
       >
-        <DisclosureTriangle open={masterExpanded} size={14} />
-
         {summary.isLive && <span className="timeline-live-dot" />}
 
         <span className="master-timeline-summary">
-          <span className="master-timeline-headline">{headlinePrefix}</span>
-          {categoriesText && (
-            <>
-              <span className="master-timeline-sep">·</span>
-              <span className="master-timeline-cats">{categoriesText}</span>
-            </>
-          )}
+          <span className="master-timeline-headline">{masterHeadline}</span>
+          <ChevronDown
+            size={13.5}
+            strokeWidth={1.8}
+            className={`master-summary-chevron ${masterExpanded ? 'open' : ''}`}
+          />
         </span>
 
         <span className="timeline-right-meta">
           {summary.hasEdits && (
             <span className="diff-delta-group">
-              {summary.totalAdded > 0 && <span className="diff-delta-add">+{summary.totalAdded}</span>}
-              {summary.totalRemoved > 0 && (
-                <span className="diff-delta-del">-{summary.totalRemoved}</span>
-              )}
-              {summary.totalAdded === 0 && summary.totalRemoved === 0 && (
-                <span className="diff-delta-add">+0</span>
-              )}
+              <span className="diff-delta-add">+{summary.totalAdded}</span>
+              <span className="diff-delta-del">-{summary.totalRemoved}</span>
             </span>
           )}
           {!summary.isLive && summary.spanMs !== null && summary.spanMs >= 1000 && (

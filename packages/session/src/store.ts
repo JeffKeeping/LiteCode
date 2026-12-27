@@ -140,6 +140,66 @@ export class JsonlSessionStore {
     return this.loadHandleFromDisk(sessionId);
   }
 
+  /**
+   * Round-12 Item 3: Non-blocking async JSONL loader so switching to cold large sessions
+   * never stalls the Node host event loop.
+   */
+  async ensureHandleAsync(sessionId: string): Promise<void> {
+    if (this.handles.has(sessionId)) return;
+    const logPath = this.getLogPath(sessionId);
+    const events: SessionEvent[] = [];
+    try {
+      const content = await fs.promises.readFile(logPath, 'utf8');
+      for (const line of content.split('\n')) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        try {
+          events.push(JSON.parse(trimmed) as SessionEvent);
+        } catch {
+          // Ignore partial trailing line after hard crash
+        }
+      }
+    } catch {
+      // Missing log file -> start empty
+    }
+    if (this.handles.has(sessionId)) return;
+
+    const surface = new SessionSurface();
+    surface.rebuild(events);
+    this.projections.replay(sessionId, events);
+
+    const existingMeta = this.metadataMap.get(sessionId);
+    const createdAt = events[0]?.timestamp ?? existingMeta?.createdAt ?? Date.now();
+    const updatedAt = events[events.length - 1]?.timestamp ?? existingMeta?.updatedAt ?? createdAt;
+    const userMessages = events.filter((e) => e.type === 'user/message' && e.source !== 'plugin');
+    const firstUserText = String(userMessages[0]?.payload.text ?? userMessages[0]?.payload.content ?? '');
+    const lastUserOrAssistant = [...events]
+      .reverse()
+      .find((e) => e.type === 'assistant/message' || (e.type === 'user/message' && e.source !== 'plugin'));
+
+    const meta: SessionMetadata = existingMeta ?? {
+      id: sessionId,
+      title: firstUserText ? firstUserText.slice(0, 42) : '新任务',
+      workspacePath: null,
+      folderName: null,
+      createdAt,
+      updatedAt,
+      blank: userMessages.length === 0,
+      messageCount: userMessages.length,
+      lastPreview: lastUserOrAssistant
+        ? String(lastUserOrAssistant.payload.text ?? '').slice(0, 80)
+        : '',
+    };
+
+    this.handles.set(sessionId, {
+      meta,
+      events,
+      surface,
+      lastSeq: events.length > 0 ? events[events.length - 1]!.seq : 0,
+      pendingLines: [],
+    });
+  }
+
   createSession(options: {
     workspacePath?: string | null;
     title?: string;
@@ -406,9 +466,10 @@ export class JsonlSessionStore {
   }
 
   /**
-   * Groups sessions by workspace folder, placing unassigned sessions under "无文件夹".
+   * Groups sessions by workspace folder, placing unassigned sessions under "无文件夹"
+   * and ensuring explicitly mounted workspaces always appear as collapsible folders.
    */
-  listSessionsGrouped(): WorkspaceSessionGroup[] {
+  listSessionsGrouped(mountedWorkspaces: readonly string[] = []): WorkspaceSessionGroup[] {
     const groups = new Map<string, WorkspaceSessionGroup>();
     const all = this.listSessions();
 
@@ -420,17 +481,32 @@ export class JsonlSessionStore {
       sessions: [],
     });
 
+    for (const rawWs of mountedWorkspaces) {
+      if (!rawWs || !rawWs.trim()) continue;
+      const resolved = path.resolve(rawWs.trim());
+      const key = resolved.toLowerCase();
+      if (!groups.has(key)) {
+        groups.set(key, {
+          groupKey: key,
+          label: path.basename(resolved) || resolved,
+          workspacePath: resolved,
+          sessions: [],
+        });
+      }
+    }
+
     for (const meta of all) {
       if (!meta.workspacePath) {
         groups.get('__no_folder__')!.sessions.push(meta);
       } else {
-        const key = meta.workspacePath.toLowerCase();
+        const resolved = path.resolve(meta.workspacePath);
+        const key = resolved.toLowerCase();
         let group = groups.get(key);
         if (!group) {
           group = {
             groupKey: key,
-            label: meta.folderName ?? path.basename(meta.workspacePath),
-            workspacePath: meta.workspacePath,
+            label: meta.folderName ?? (path.basename(resolved) || resolved),
+            workspacePath: resolved,
             sessions: [],
           };
           groups.set(key, group);
@@ -440,7 +516,7 @@ export class JsonlSessionStore {
     }
 
     const result = Array.from(groups.values());
-    // Workspace folders first, "无文件夹" last (or only group if no workspace sessions)
+    // Workspace folders first, "无文件夹" alongside cleanly
     return result.sort((a, b) => {
       if (a.groupKey === '__no_folder__') return 1;
       if (b.groupKey === '__no_folder__') return -1;

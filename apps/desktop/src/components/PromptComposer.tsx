@@ -1,10 +1,11 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowUp,
   Check,
   ChevronDown,
-  Paperclip,
+  Play,
+  Plus,
   Square,
   X,
 } from 'lucide-react';
@@ -22,22 +23,20 @@ import type {
 import { CompositeStatusTrigger } from './CompositeStatusTrigger';
 import { ContextUsageRing } from './ContextUsageRing';
 import { FloatingTodoBar } from './FloatingTodoBar';
-import {
-  BrandFolderIcon,
-  BrandShieldFullIcon,
-  BrandShieldReviewIcon,
-} from './BrandIcons';
+import { BrandShieldFullIcon, BrandShieldReviewIcon } from './BrandIcons';
+import type { LightboxMediaItem } from './MediaLightbox';
 
 export interface ComposerDraftOverride {
   seq: number;
   text: string;
+  attachments?: AttachmentMeta[];
 }
 
 interface PromptComposerProps {
   centered: boolean;
   running: boolean;
-  workspacePath: string | null;
   permissionPreset: PermissionPreset;
+  permissionNotice?: string | null;
   tokenMeter?: TokenMeterState | null;
   todos?: TodoItem[];
   draftOverride?: ComposerDraftOverride | null;
@@ -54,8 +53,9 @@ interface PromptComposerProps {
   onSubmit: (text: string, attachments: AttachmentMeta[], mode: 'auto' | 'followup' | 'steer') => void;
   onCancel: () => void;
   onCancelQueued: (id: string) => void;
+  onImportLocalFiles: (filePaths: string[]) => Promise<AttachmentMeta[]>;
   onUploadAttachment: (file: File) => Promise<AttachmentMeta>;
-  onSelectWorkspace: (path: string | null) => void;
+  onOpenMediaLightbox: (item: LightboxMediaItem) => void;
   onSelectPermissionPreset: (preset: 'review' | 'full') => void;
   onSelectModel: (providerId: ProviderId, modelId: string, nextEffort: ReasoningEffort) => void;
   onSelectEffort: (effort: ReasoningEffort) => void;
@@ -64,11 +64,91 @@ interface PromptComposerProps {
   onOpenModelSettings: () => void;
 }
 
+const FILE_ACCEPT_ATTR = [
+  'image/*',
+  'video/*',
+  '.doc', '.docx', '.ppt', '.pptx', '.pdf',
+  '.md', '.markdown', '.txt', '.json', '.yaml', '.yml', '.toml', '.xml', '.csv', '.log',
+  '.ts', '.tsx', '.js', '.jsx', '.py', '.go', '.rs', '.java', '.c', '.cpp', '.h', '.cs', '.html', '.css', '.sql', '.sh', '.ps1',
+].join(',');
+
+export function isMediaAttachment(att: AttachmentMeta): boolean {
+  if (att.kind === 'image' || att.kind === 'video') return true;
+  if (att.mimeType?.startsWith('image/') || att.mimeType?.startsWith('video/')) return true;
+  return /\.(?:png|jpe?g|webp|gif|bmp|svg|ico|mp4|webm|mov|mkv|avi|m4v)$/i.test(att.name);
+}
+
+function getMediaKind(att: AttachmentMeta): 'image' | 'video' {
+  if (att.kind === 'video' || att.mimeType?.startsWith('video/')) return 'video';
+  if (/\.(?:mp4|webm|mov|mkv|avi|m4v)$/i.test(att.name)) return 'video';
+  return 'image';
+}
+
+function getInlineDocSvgInner(filename: string): string {
+  const lower = filename.toLowerCase();
+  if (lower.endsWith('.md') || lower.endsWith('.markdown')) {
+    return (
+      '<rect x="3.25" y="5.25" width="17.5" height="13.5" rx="2.6" />' +
+      '<path d="M6.75 15V9.25L9.5 12.35L12.25 9.25V15" />' +
+      '<path d="M16.5 9.25V14.75M14.5 12.85L16.5 14.9L18.5 12.85" />'
+    );
+  }
+  if (/\.(?:ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|kt|c|cpp|h|hpp|cs|html|htm|css|scss|json|sql|sh|ps1)$/i.test(lower)) {
+    return (
+      '<path d="M6.5 3.75H14.1L18.5 8.15V18.75C18.5 19.58 17.83 20.25 17 20.25H7C6.17 20.25 5.5 19.58 5.5 18.75V4.75C5.5 4.2 5.95 3.75 6.5 3.75Z" />' +
+      '<path d="M13.9 3.9V8.3H18.3" />' +
+      '<path d="M10.4 11.75L8.4 13.75L10.4 15.75M13.6 11.75L15.6 13.75L13.6 15.75" />'
+    );
+  }
+  return (
+    '<path d="M6.5 3.75H14.1L18.5 8.15V18.75C18.5 19.58 17.83 20.25 17 20.25H7C6.17 20.25 5.5 19.58 5.5 18.75V4.75C5.5 4.2 5.95 3.75 6.5 3.75Z" />' +
+    '<path d="M13.9 3.9V8.3H18.3" />' +
+    '<path d="M8.75 12.2H15.25M8.75 15.6H13.4" />'
+  );
+}
+
+function createInlineDocTokenNode(att: AttachmentMeta): HTMLSpanElement {
+  const span = document.createElement('span');
+  span.className = 'inline-doc-token';
+  span.contentEditable = 'false';
+  span.setAttribute('data-doc-id', att.id);
+  span.setAttribute('title', att.localPath || att.name);
+
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('class', 'inline-doc-token-icon');
+  svg.setAttribute('width', '13.5');
+  svg.setAttribute('height', '13.5');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '1.75');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.innerHTML = getInlineDocSvgInner(att.name);
+
+  const nameSpan = document.createElement('span');
+  nameSpan.className = 'inline-doc-token-name';
+  nameSpan.textContent = att.name;
+
+  span.appendChild(svg);
+  span.appendChild(nameSpan);
+  return span;
+}
+
+function isDocTokenEl(node: Node | null): node is HTMLElement {
+  return (
+    node !== null &&
+    node.nodeType === Node.ELEMENT_NODE &&
+    (node as HTMLElement).classList.contains('inline-doc-token')
+  );
+}
+
 export const PromptComposer: React.FC<PromptComposerProps> = ({
   centered,
   running,
-  workspacePath,
   permissionPreset,
+  permissionNotice,
   tokenMeter,
   todos,
   draftOverride,
@@ -85,8 +165,9 @@ export const PromptComposer: React.FC<PromptComposerProps> = ({
   onSubmit,
   onCancel,
   onCancelQueued,
+  onImportLocalFiles,
   onUploadAttachment,
-  onSelectWorkspace,
+  onOpenMediaLightbox,
   onSelectPermissionPreset,
   onSelectModel,
   onSelectEffort,
@@ -95,43 +176,232 @@ export const PromptComposer: React.FC<PromptComposerProps> = ({
   onOpenModelSettings,
 }) => {
   const { t } = useI18n();
-  const [text, setText] = useState('');
-  const [attachments, setAttachments] = useState<AttachmentMeta[]>([]);
+  const [mediaAttachments, setMediaAttachments] = useState<AttachmentMeta[]>([]);
+  const [hasEditorContent, setHasEditorContent] = useState(false);
   const [permMenuOpen, setPermMenuOpen] = useState(false);
-  const [wsPopoverOpen, setWsPopoverOpen] = useState(false);
-  const [wsInput, setWsInput] = useState(workspacePath ?? '');
   const [dragActive, setDragActive] = useState(false);
   const permRef = useRef<HTMLDivElement>(null);
-  const wsRef = useRef<HTMLDivElement>(null);
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const editorRef = useRef<HTMLDivElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const docMapRef = useRef<Map<string, AttachmentMeta>>(new Map());
+  const savedRangeRef = useRef<Range | null>(null);
 
-  useEffect(() => {
-    setWsInput(workspacePath ?? '');
-  }, [workspacePath]);
+  const saveSelectionRange = useCallback(() => {
+    const editor = editorRef.current;
+    if (!editor) return;
+    const sel = window.getSelection();
+    if (!sel || sel.rangeCount === 0) return;
+    const range = sel.getRangeAt(0);
+    if (editor.contains(range.commonAncestorContainer)) {
+      savedRangeRef.current = range.cloneRange();
+    }
+  }, []);
 
-  // Item 6: Support refilling the composer when the user clicks "Edit" on a past user bubble
+  const syncEditorState = useCallback(() => {
+    const editor = editorRef.current;
+    if (!editor) return;
+
+    const liveDocIds = new Set<string>();
+    editor.querySelectorAll<HTMLElement>('.inline-doc-token[data-doc-id]').forEach((el) => {
+      const id = el.getAttribute('data-doc-id');
+      if (id) liveDocIds.add(id);
+    });
+    for (const id of Array.from(docMapRef.current.keys())) {
+      if (!liveDocIds.has(id)) {
+        docMapRef.current.delete(id);
+      }
+    }
+
+    const rawText = (editor.textContent ?? '').replace(/\u00A0/g, ' ');
+    const hasDocs = liveDocIds.size > 0;
+    const hasText = rawText.trim().length > 0;
+
+    // Clear Chromium's residual <br> when empty so CSS :empty placeholder renders cleanly
+    if (!hasDocs && !rawText) {
+      if (editor.innerHTML !== '') {
+        editor.innerHTML = '';
+      }
+    }
+    setHasEditorContent(hasText || hasDocs);
+  }, []);
+
+  const insertDocTokensAtCursor = useCallback(
+    (docs: AttachmentMeta[]) => {
+      const editor = editorRef.current;
+      if (!editor || docs.length === 0) return;
+      editor.focus();
+
+      const sel = window.getSelection();
+      let range: Range;
+      if (
+        savedRangeRef.current &&
+        editor.contains(savedRangeRef.current.commonAncestorContainer)
+      ) {
+        range = savedRangeRef.current.cloneRange();
+      } else if (sel && sel.rangeCount > 0 && editor.contains(sel.getRangeAt(0).commonAncestorContainer)) {
+        range = sel.getRangeAt(0).cloneRange();
+      } else {
+        range = document.createRange();
+        range.selectNodeContents(editor);
+        range.collapse(false);
+      }
+
+      range.deleteContents();
+
+      let lastInserted: Node | null = null;
+      for (const att of docs) {
+        docMapRef.current.set(att.id, att);
+        const tokenEl = createInlineDocTokenNode(att);
+        const spacer = document.createTextNode('\u00A0');
+        range.insertNode(spacer);
+        range.insertNode(tokenEl);
+        range.setStartAfter(spacer);
+        range.collapse(true);
+        lastInserted = spacer;
+      }
+
+      if (sel && lastInserted) {
+        sel.removeAllRanges();
+        sel.addRange(range);
+        savedRangeRef.current = range.cloneRange();
+      }
+      if (guardError) onDismissGuardError();
+      syncEditorState();
+    },
+    [guardError, onDismissGuardError, syncEditorState]
+  );
+
+  const routeImportedAttachments = useCallback(
+    (items: AttachmentMeta[]) => {
+      if (!items || items.length === 0) return;
+      const incomingMedia: AttachmentMeta[] = [];
+      const incomingDocs: AttachmentMeta[] = [];
+      for (const att of items) {
+        if (isMediaAttachment(att)) incomingMedia.push(att);
+        else incomingDocs.push(att);
+      }
+      if (incomingMedia.length > 0) {
+        setMediaAttachments((prev) => {
+          const existingIds = new Set(prev.map((a) => a.id));
+          const unique = incomingMedia.filter((a) => !existingIds.has(a.id));
+          return unique.length > 0 ? [...prev, ...unique] : prev;
+        });
+        if (guardError) onDismissGuardError();
+      }
+      if (incomingDocs.length > 0) {
+        insertDocTokensAtCursor(incomingDocs);
+      }
+    },
+    [guardError, insertDocTokensAtCursor, onDismissGuardError]
+  );
+
+  // Refill composer when user clicks "Edit & Resend" on a past user bubble
   useEffect(() => {
     if (!draftOverride) return;
-    setText(draftOverride.text);
+    const editor = editorRef.current;
+    if (editor) {
+      editor.innerHTML = '';
+      docMapRef.current.clear();
+      const restoredMedia: AttachmentMeta[] = [];
+      const restoredDocs: AttachmentMeta[] = [];
+      for (const att of draftOverride.attachments ?? []) {
+        if (isMediaAttachment(att)) restoredMedia.push(att);
+        else restoredDocs.push(att);
+      }
+      setMediaAttachments(restoredMedia);
+
+      if (draftOverride.text) {
+        editor.appendChild(document.createTextNode(draftOverride.text));
+      }
+      if (restoredDocs.length > 0) {
+        for (const doc of restoredDocs) {
+          if (!draftOverride.text.includes(doc.name)) {
+            docMapRef.current.set(doc.id, doc);
+            if (editor.childNodes.length > 0) editor.appendChild(document.createTextNode(' '));
+            editor.appendChild(createInlineDocTokenNode(doc));
+            editor.appendChild(document.createTextNode('\u00A0'));
+          } else {
+            docMapRef.current.set(doc.id, doc);
+          }
+        }
+      }
+      syncEditorState();
+    }
     onConsumeDraftOverride?.();
     requestAnimationFrame(() => {
-      const el = textareaRef.current;
+      const el = editorRef.current;
       if (!el) return;
       el.focus();
-      el.style.height = 'auto';
-      el.style.height = `${Math.min(220, el.scrollHeight)}px`;
-      const end = el.value.length;
-      el.setSelectionRange(end, end);
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      range.collapse(false);
+      const sel = window.getSelection();
+      sel?.removeAllRanges();
+      sel?.addRange(range);
+      savedRangeRef.current = range.cloneRange();
     });
-  }, [draftOverride, onConsumeDraftOverride]);
+  }, [draftOverride, onConsumeDraftOverride, syncEditorState]);
 
   useEffect(() => {
     const onDocClick = (e: MouseEvent) => {
       if (permRef.current && !permRef.current.contains(e.target as Node)) setPermMenuOpen(false);
-      if (wsRef.current && !wsRef.current.contains(e.target as Node)) setWsPopoverOpen(false);
     };
     document.addEventListener('mousedown', onDocClick);
     return () => document.removeEventListener('mousedown', onDocClick);
+  }, []);
+
+  const extractEditorPayload = useCallback((): { text: string; docAttachments: AttachmentMeta[] } => {
+    const editor = editorRef.current;
+    if (!editor) return { text: '', docAttachments: [] };
+
+    const parts: string[] = [];
+    const docs: AttachmentMeta[] = [];
+    const seenDocIds = new Set<string>();
+
+    const walk = (node: Node) => {
+      if (node.nodeType === Node.TEXT_NODE) {
+        parts.push((node.textContent ?? '').replace(/\u00A0/g, ' '));
+        return;
+      }
+      if (node.nodeType !== Node.ELEMENT_NODE) return;
+      const el = node as HTMLElement;
+      if (el.classList.contains('inline-doc-token')) {
+        const docId = el.getAttribute('data-doc-id');
+        if (docId) {
+          const att = docMapRef.current.get(docId);
+          if (att) {
+            if (!seenDocIds.has(att.id)) {
+              seenDocIds.add(att.id);
+              docs.push(att);
+            }
+            const prevChunk = parts[parts.length - 1] ?? '';
+            if (prevChunk && !/[\s\n]$/.test(prevChunk)) {
+              parts.push(' ');
+            }
+            parts.push(att.name);
+          }
+        }
+        return;
+      }
+      if (el.tagName === 'BR') {
+        parts.push('\n');
+        return;
+      }
+      const isBlock = el.tagName === 'DIV' || el.tagName === 'P';
+      if (isBlock && parts.length > 0 && !parts[parts.length - 1]!.endsWith('\n')) {
+        parts.push('\n');
+      }
+      for (const child of Array.from(el.childNodes)) {
+        walk(child);
+      }
+    };
+
+    for (const child of Array.from(editor.childNodes)) {
+      walk(child);
+    }
+
+    const cleanText = parts.join('').replace(/[ \t]+\n/g, '\n').trim();
+    return { text: cleanText, docAttachments: docs };
   }, []);
 
   const hasValidModel = Boolean(
@@ -141,54 +411,172 @@ export const PromptComposer: React.FC<PromptComposerProps> = ({
   );
 
   const handleSend = (mode: 'auto' | 'followup' | 'steer' = 'auto') => {
-    const trimmed = text.trim();
-    if (!trimmed && attachments.length === 0) return;
+    const { text, docAttachments } = extractEditorPayload();
+    const allAttachments = [...docAttachments, ...mediaAttachments];
+    if (!text && allAttachments.length === 0) return;
+
     if (!hasValidModel) {
-      onSubmit(trimmed, attachments, mode);
+      onSubmit(text, allAttachments, mode);
       return;
     }
-    onSubmit(trimmed, attachments, mode);
-    setText('');
-    setAttachments([]);
-    if (textareaRef.current) {
-      textareaRef.current.style.height = 'auto';
+
+    onSubmit(text, allAttachments, mode);
+    if (editorRef.current) {
+      editorRef.current.innerHTML = '';
     }
+    docMapRef.current.clear();
+    savedRangeRef.current = null;
+    setMediaAttachments([]);
+    setHasEditorContent(false);
   };
 
-  const handleUploadFiles = async (files: FileList | File[] | null) => {
+  const handleImportFilesFromList = async (files: FileList | File[] | null) => {
     if (!files || files.length === 0) return;
+    const localPaths: string[] = [];
+    const fallbackFiles: File[] = [];
+
     for (const file of Array.from(files)) {
+      const electronPath = (file as File & { path?: string }).path;
+      if (electronPath && typeof electronPath === 'string' && electronPath.trim()) {
+        localPaths.push(electronPath);
+      } else {
+        fallbackFiles.push(file);
+      }
+    }
+
+    if (localPaths.length > 0) {
+      try {
+        const metas = await onImportLocalFiles(localPaths);
+        routeImportedAttachments(metas);
+      } catch {
+        // ignore import errors
+      }
+    }
+
+    for (const file of fallbackFiles) {
       try {
         const meta = await onUploadAttachment(file);
-        setAttachments((prev) => [...prev, meta]);
+        routeImportedAttachments([meta]);
       } catch {
-        // ignore upload error
+        // ignore upload errors
       }
     }
   };
 
-  const handleChooseWorkspaceFolder = async () => {
-    if (window.liteAgentElectron) {
-      const picked = await window.liteAgentElectron.selectFolder();
-      if (picked) {
-        onSelectWorkspace(picked);
-        setWsPopoverOpen(false);
+  const handleClickImportButton = async () => {
+    saveSelectionRange();
+    if (window.liteAgentElectron?.selectFiles) {
+      const pickedPaths = await window.liteAgentElectron.selectFiles();
+      if (Array.isArray(pickedPaths) && pickedPaths.length > 0) {
+        try {
+          const metas = await onImportLocalFiles(pickedPaths);
+          routeImportedAttachments(metas);
+        } catch {
+          // ignore
+        }
       }
       return;
     }
-    setWsPopoverOpen((v) => !v);
+    fileInputRef.current?.click();
   };
 
-  const folderLabel = workspacePath
-    ? workspacePath.split(/[\\/]/).filter(Boolean).pop() ?? workspacePath
-    : t('noFolder');
+  const handleEditorKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    // Guard IME composition so pressing Enter while picking CJK characters never submits prematurely
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      handleSend(running && e.altKey ? 'steer' : 'auto');
+      return;
+    }
+
+    // Crisp 1-keystroke Backspace deletion for atomic Electric Purple inline file tokens
+    if (e.key === 'Backspace') {
+      const sel = window.getSelection();
+      const editor = editorRef.current;
+      if (sel && sel.isCollapsed && sel.rangeCount > 0 && editor) {
+        const range = sel.getRangeAt(0);
+        const { startContainer, startOffset } = range;
+
+        if (startContainer === editor && startOffset > 0) {
+          const prev = editor.childNodes[startOffset - 1] ?? null;
+          if (isDocTokenEl(prev)) {
+            e.preventDefault();
+            prev.remove();
+            syncEditorState();
+            return;
+          }
+        } else if (startContainer.nodeType === Node.TEXT_NODE) {
+          const txt = startContainer.textContent ?? '';
+          const prevSib = startContainer.previousSibling;
+          if (startOffset === 0 && isDocTokenEl(prevSib)) {
+            e.preventDefault();
+            prevSib.remove();
+            syncEditorState();
+            return;
+          }
+          // If cursor sits right after the single trailing spacer following a token, delete both in one keystroke
+          if (startOffset === 1 && /^[\s\u00A0]$/.test(txt) && isDocTokenEl(prevSib)) {
+            e.preventDefault();
+            prevSib.remove();
+            startContainer.parentNode?.removeChild(startContainer);
+            syncEditorState();
+            return;
+          }
+        }
+      }
+    }
+
+    // Symmetric forward Delete key for atomic inline file tokens
+    if (e.key === 'Delete') {
+      const sel = window.getSelection();
+      const editor = editorRef.current;
+      if (sel && sel.isCollapsed && sel.rangeCount > 0 && editor) {
+        const range = sel.getRangeAt(0);
+        const { startContainer, startOffset } = range;
+        if (startContainer === editor && startOffset < editor.childNodes.length) {
+          const next = editor.childNodes[startOffset] ?? null;
+          if (isDocTokenEl(next)) {
+            e.preventDefault();
+            next.remove();
+            syncEditorState();
+            return;
+          }
+        } else if (
+          startContainer.nodeType === Node.TEXT_NODE &&
+          startOffset === (startContainer.textContent?.length ?? 0) &&
+          isDocTokenEl(startContainer.nextSibling)
+        ) {
+          e.preventDefault();
+          startContainer.nextSibling.remove();
+          syncEditorState();
+          return;
+        }
+      }
+    }
+  };
+
+  const handleEditorPaste = (e: React.ClipboardEvent<HTMLDivElement>) => {
+    const files = e.clipboardData?.files;
+    if (files && files.length > 0) {
+      e.preventDefault();
+      void handleImportFilesFromList(files);
+      return;
+    }
+    const plain = e.clipboardData?.getData('text/plain');
+    if (typeof plain === 'string') {
+      e.preventDefault();
+      document.execCommand('insertText', false, plain);
+      syncEditorState();
+    }
+  };
 
   const queuedItems = [
     ...inbox.steer.map((m) => ({ ...m, kind: 'steer' as const })),
     ...inbox.followup.map((m) => ({ ...m, kind: 'followup' as const })),
   ];
 
-  const canSubmit = text.trim().length > 0 || attachments.length > 0;
+  const canSubmit = hasEditorContent || mediaAttachments.length > 0;
 
   return (
     <div className={`composer-dock ${centered ? 'centered' : ''}`}>
@@ -242,10 +630,8 @@ export const PromptComposer: React.FC<PromptComposerProps> = ({
         </div>
       )}
 
-      {/* Round-5 Item 1: Floating Contextual Todo Bar directly above Prompt Composer */}
-      <FloatingTodoBar todos={todos ?? []} />
+      <FloatingTodoBar todos={todos ?? []} running={running} />
 
-      {/* Items 4 & 5: Sunken Unified Omni-Input Card — External toolbar eliminated; all controls cohesive inside */}
       <div
         className={`omni-input-card ${dragActive ? 'drag-active' : ''}`}
         onDragOver={(e) => {
@@ -259,120 +645,127 @@ export const PromptComposer: React.FC<PromptComposerProps> = ({
           e.preventDefault();
           setDragActive(false);
           if (e.dataTransfer?.files?.length) {
-            void handleUploadFiles(e.dataTransfer.files);
+            void handleImportFilesFromList(e.dataTransfer.files);
           }
         }}
       >
-        {attachments.length > 0 && (
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-            {attachments.map((att) => (
-              <span className="pill-chip" key={att.id}>
-                <Paperclip size={12} strokeWidth={1.5} />
-                <span>{att.name}</span>
-                <button
-                  type="button"
-                  onClick={() => setAttachments((prev) => prev.filter((a) => a.id !== att.id))}
-                >
-                  <X size={11} strokeWidth={1.7} />
-                </button>
-              </span>
-            ))}
-          </div>
-        )}
-
-        <textarea
-          ref={textareaRef}
-          className="omni-textarea"
-          rows={centered ? 2 : 1}
-          placeholder={running ? t('composerRunningPlaceholder') : t('composerPlaceholder')}
-          value={text}
+        {/* Hidden fallback file input for non-Electron browser preview */}
+        <input
+          ref={fileInputRef}
+          type="file"
+          multiple
+          accept={FILE_ACCEPT_ATTR}
+          style={{ display: 'none' }}
           onChange={(e) => {
-            setText(e.target.value);
-            if (guardError) onDismissGuardError();
-            e.target.style.height = 'auto';
-            e.target.style.height = `${Math.min(220, e.target.scrollHeight)}px`;
-          }}
-          onPaste={(e) => {
-            const files = e.clipboardData?.files;
-            if (files && files.length > 0) {
-              void handleUploadFiles(files);
+            if (e.target.files?.length) {
+              void handleImportFilesFromList(e.target.files);
             }
-          }}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' && !e.shiftKey) {
-              e.preventDefault();
-              handleSend(running && e.altKey ? 'steer' : 'auto');
-            }
+            e.target.value = '';
           }}
         />
 
-        {/* Round-5 Item 2: Cohesive Inner Footer Bar:
-            Left: Workspace Selector + Permission Pill
-            Right: Circular Context Ring + Model Selector + Steer / Stop / Submit */}
+        {/* Round-10 Morph 2: Top Media Attachment Preview Strip (48x48px thumbnails + 1px bottom divider) */}
+        {mediaAttachments.length > 0 && (
+          <div className="composer-media-tray" role="list" aria-label={t('importFiles')}>
+            {mediaAttachments.map((att) => {
+              const kind = getMediaKind(att);
+              const src = att.previewDataUrl || att.mediaUrl || '';
+              return (
+                <div className="media-thumb-tile" key={att.id} role="listitem">
+                  <button
+                    type="button"
+                    className="media-thumb-preview-btn"
+                    title={att.name}
+                    aria-label={att.name}
+                    onClick={() => {
+                      if (!src) return;
+                      onOpenMediaLightbox({
+                        id: att.id,
+                        name: att.name,
+                        kind,
+                        src,
+                        mimeType: att.mimeType,
+                        localPath: att.localPath,
+                        dataUrl: att.previewDataUrl,
+                        mediaUrl: att.mediaUrl,
+                      });
+                    }}
+                  >
+                    {kind === 'image' ? (
+                      <img src={src} alt={att.name} className="media-thumb-img" />
+                    ) : (
+                      <>
+                        <video
+                          src={src}
+                          muted
+                          playsInline
+                          preload="metadata"
+                          className="media-thumb-video"
+                        />
+                        <span className="media-thumb-play-badge" aria-hidden="true">
+                          <Play size={11} fill="currentColor" strokeWidth={0} />
+                        </span>
+                      </>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    className="media-thumb-remove-btn"
+                    title={t('removeAttachment')}
+                    aria-label={t('removeAttachment')}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setMediaAttachments((prev) => prev.filter((a) => a.id !== att.id));
+                    }}
+                  >
+                    <X size={10} strokeWidth={2.4} />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {/* Round-10 Morph 1: Rich inline editor supporting Electric Purple atomic doc tokens at cursor */}
+        <div
+          ref={editorRef}
+          className={`omni-rich-editor ${centered ? 'centered' : ''}`}
+          contentEditable
+          suppressContentEditableWarning
+          role="textbox"
+          aria-multiline="true"
+          aria-label={t('composerPlaceholder')}
+          data-placeholder={running ? t('composerRunningPlaceholder') : t('composerPlaceholder')}
+          onInput={() => {
+            if (guardError) onDismissGuardError();
+            syncEditorState();
+            saveSelectionRange();
+          }}
+          onKeyUp={saveSelectionRange}
+          onMouseUp={saveSelectionRange}
+          onFocus={saveSelectionRange}
+          onKeyDown={handleEditorKeyDown}
+          onPaste={handleEditorPaste}
+        />
+
+        {/* Round-10 Item 3: Bottom-left `+` File Import Trigger replaces legacy `无文件夹 v` */}
         <div className="omni-footer-row">
           <div className="omni-footer-left">
-            {/* Workspace Selector migrated into inner left */}
-            <div style={{ position: 'relative' }} ref={wsRef}>
-              <button
-                type="button"
-                className={`ghost-dropdown-btn inner-control ${wsPopoverOpen ? 'open' : ''}`}
-                onClick={() => void handleChooseWorkspaceFolder()}
-                title={workspacePath ?? t('workspaceTitle')}
-              >
-                <BrandFolderIcon size={15} />
-                <span className="inner-control-label">{folderLabel}</span>
-                <ChevronDown size={13} strokeWidth={1.5} />
-              </button>
+            <button
+              type="button"
+              className="composer-import-btn"
+              title={t('importFilesTooltip')}
+              aria-label={t('importFiles')}
+              onMouseDown={(e) => {
+                // Preserve editor cursor range before opening native file dialog
+                e.preventDefault();
+                saveSelectionRange();
+              }}
+              onClick={() => void handleClickImportButton()}
+            >
+              <Plus size={16} strokeWidth={1.9} />
+            </button>
 
-              {wsPopoverOpen && (
-                <div className="cascading-root-popover" style={{ minWidth: 300, padding: 10 }}>
-                  <div className="muted-note" style={{ marginBottom: 6 }}>
-                    {t('workspaceTitle')}
-                  </div>
-                  <div style={{ display: 'flex', gap: 6 }}>
-                    <input
-                      type="text"
-                      className="soft-filled-input"
-                      style={{ width: '100%', height: 30 }}
-                      placeholder={t('workspacePlaceholder')}
-                      value={wsInput}
-                      onChange={(e) => setWsInput(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') {
-                          onSelectWorkspace(wsInput.trim() || null);
-                          setWsPopoverOpen(false);
-                        }
-                      }}
-                    />
-                    <button
-                      type="button"
-                      className="btn-pill-primary"
-                      onClick={() => {
-                        onSelectWorkspace(wsInput.trim() || null);
-                        setWsPopoverOpen(false);
-                      }}
-                    >
-                      {t('confirm')}
-                    </button>
-                  </div>
-                  {workspacePath && (
-                    <button
-                      type="button"
-                      className="popover-item"
-                      style={{ marginTop: 6 }}
-                      onClick={() => {
-                        onSelectWorkspace(null);
-                        setWsPopoverOpen(false);
-                      }}
-                    >
-                      <span>{t('clearWorkspace')}</span>
-                    </button>
-                  )}
-                </div>
-              )}
-            </div>
-
-            {/* Permission Mode Capsule migrated directly to the right of Workspace Selector */}
             <div className="mode-chip-wrap" ref={permRef}>
               <button
                 type="button"
@@ -425,6 +818,12 @@ export const PromptComposer: React.FC<PromptComposerProps> = ({
                 </div>
               )}
             </div>
+
+            {permissionNotice && (
+              <span className="perm-deferred-hint" role="status" aria-live="polite">
+                {permissionNotice}
+              </span>
+            )}
           </div>
 
           <div className="omni-footer-right">

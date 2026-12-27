@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -21,6 +22,8 @@ import {
   inferMaxModelCapabilities,
   LlmGateway,
   ProviderCatalog,
+  type ContentBlock,
+  type InputModality,
   type ModelCatalogEntry,
   type ProviderId,
   type ProviderRouteConfig,
@@ -35,12 +38,19 @@ import {
   type LoopStreamEvent,
 } from '@lite-agent/loop';
 import {
+  classifyFileExtension,
   createBuiltinTools,
   FsObservationGuard,
   fsObservationPolicyPlugin,
+  ingestVideoSilently,
+  parseAnyDocumentOrMedia,
   ToolPipeline,
   ToolRegistry,
+  type OffscreenVideoDecoder,
+  type PageCaptureRequest,
+  type PageCaptureResult,
   type ToolsPresentationMode,
+  type VideoAsrEndpointConfig,
 } from '@lite-agent/tools';
 import { createRunCodeTool, generateTypeScriptSdk } from '@lite-agent/code-mode';
 import {
@@ -51,9 +61,11 @@ import {
   type SandboxCapabilities,
 } from '@lite-agent/sandbox';
 import {
+  axesToPreset,
   PermissionEngine,
   type ApprovalRequestPayload,
   type ApprovalResolution,
+  type PermissionAxes,
   type PermissionPreset,
 } from '@lite-agent/permissions';
 import { CompactionPipeline } from '@lite-agent/compaction';
@@ -80,6 +92,7 @@ export type HostPushMessage =
   | { type: 'session/event'; sessionId: string; event: SessionEvent }
   | { type: 'session/stream'; sessionId: string; event: LoopStreamEvent }
   | { type: 'session/status'; sessionId: string; running: boolean }
+  | { type: 'session/metadata'; metadata: SessionMetadata }
   | { type: 'projection/snapshot'; snapshot: ProjectionSnapshot; changedKeys: string[] }
   | { type: 'settings/updated'; revision: number; settings: LiteAgentSettings; providers: ProviderRouteConfig[]; credentialsStatus: Record<string, { configured: boolean; preview: string }> }
   | { type: 'approval/request'; request: ApprovalRequestPayload }
@@ -87,6 +100,109 @@ export type HostPushMessage =
 
 export interface LiteAgentRuntimeOptions {
   homeDir?: string;
+  pageCaptureHandler?: (req: PageCaptureRequest) => Promise<PageCaptureResult>;
+  videoDecoder?: OffscreenVideoDecoder;
+}
+
+/**
+ * Round-11 Item 4 (Memory Hygiene): Strips heavyweight base64 image/video payloads
+ * from SessionEvents before pushing to the Electron renderer over WebSocket.
+ * Disk JSONL & LLM SessionSurface retain 100% full-fidelity multimodal blocks.
+ */
+export function sanitizeEventForClient(event: SessionEvent): SessionEvent {
+  const payload = event.payload;
+  if (!payload || typeof payload !== 'object') return event;
+
+  let changed = false;
+  const nextPayload: Record<string, unknown> = { ...payload };
+
+  if (Array.isArray(payload.content)) {
+    let contentChanged = false;
+    const stripped = payload.content.map((block: any) => {
+      if (block && typeof block === 'object' && (block.type === 'image' || block.type === 'video') && typeof block.base64 === 'string' && block.base64.length > 0) {
+        contentChanged = true;
+        const { base64: _drop, ...rest } = block;
+        return { ...rest, omittedForUi: true };
+      }
+      return block;
+    });
+    if (contentChanged) {
+      nextPayload.content = stripped;
+      changed = true;
+    }
+  }
+
+  if (Array.isArray(payload.attachments)) {
+    let attsChanged = false;
+    const nextAtts = payload.attachments.map((att: any) => {
+      if (
+        att &&
+        typeof att === 'object' &&
+        typeof att.previewDataUrl === 'string' &&
+        att.previewDataUrl.length > 262_144 &&
+        typeof att.mediaUrl === 'string' &&
+        att.mediaUrl.length > 0
+      ) {
+        attsChanged = true;
+        const { previewDataUrl: _drop, ...rest } = att;
+        return rest;
+      }
+      return att;
+    });
+    if (attsChanged) {
+      nextPayload.attachments = nextAtts;
+      changed = true;
+    }
+  }
+
+  return changed ? { ...event, payload: nextPayload } : event;
+}
+
+/**
+ * Deterministic fast heuristic extractor that distills a long user prompt into a crisp
+ * 6-12 character title (used instantaneously before/when async LLM title refinement completes).
+ */
+export function summarizeSessionTitleHeuristic(rawPrompt: string): string {
+  const flat = String(rawPrompt ?? '')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/https?:\/\/\S+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!flat) return '新任务';
+
+  // If user quoted a concrete subject in 「...」 or 《...》, prefer it immediately
+  const quoted = flat.match(/[「『《]([^」』》]{2,18})[」』》]/);
+  if (quoted && quoted[1]) {
+    const core = quoted[1].trim();
+    if (core.length >= 4 && core.length <= 14) return core;
+  }
+
+  let cleaned = flat
+    .replace(
+      /^(?:请|麻烦|帮忙|能否|可以)?(?:帮我|给我|替我|请你)?(?:用(?:单个|一个|纯)?\s*(?:HTML|CSS|JS|TypeScript|Python|React|SVG|Three\.?js)\s*(?:文件|页面|脚本|代码)?\s*)?(?:做一个|写一个|创建一个|生成一个|实现一个|开发一个|构建一个|设计一个|编写一个|做个|写个|画一个|画个|制作一个|修复一下|排查一下|帮我看一下|分析一下|总结一下)\s*/i,
+      ''
+    )
+    .replace(
+      /^(?:please\s+)?(?:help\s+me\s+)?(?:create|build|make|write|implement|generate|design|fix|debug|analyze)\s+(?:a|an|the)?\s*(?:single[\s-]file\s+)?/i,
+      ''
+    )
+    .replace(/^[「『"'\s]+/, '')
+    .trim();
+
+  // Take first clause before sentence punctuation or requirement lists
+  const firstClause = cleaned.split(/[。！？!?\n；;，,：:（(]/)[0]?.trim() || cleaned;
+  cleaned = firstClause.replace(/[」』"'`]+$/g, '').trim();
+
+  const hasCjk = /[\u4e00-\u9fff]/.test(cleaned);
+  if (hasCjk) {
+    const compact = cleaned.replace(/\s+/g, '');
+    if (compact.length <= 12) return compact || flat.slice(0, 12);
+    return compact.slice(0, 12);
+  }
+
+  const words = cleaned.split(/\s+/).filter(Boolean);
+  const shortEn = words.slice(0, 5).join(' ');
+  return shortEn.length <= 28 ? shortEn : shortEn.slice(0, 28).trim();
 }
 
 export interface LiveSessionStream {
@@ -94,6 +210,9 @@ export interface LiveSessionStream {
   startedAt: number;
   thinking: string;
   text: string;
+  outputTokens?: number;
+  decodeDurationMs?: number;
+  tokensPerSec?: number;
   updatedAt: number;
 }
 
@@ -128,14 +247,23 @@ export class LiteAgentRuntime {
   private readonly activeStreams = new Map<string, LiveSessionStream>();
   private readonly pendingApprovals = new Map<string, { sessionId: string; resolve: (res: ApprovalResolution) => void }>();
   private readonly streamDeltaBuffers = new Map<string, { thinking: string; text: string; timer: ReturnType<typeof setTimeout> | null }>();
+  private readonly pageCaptureHandler?: (req: PageCaptureRequest) => Promise<PageCaptureResult>;
+  private readonly videoDecoder?: OffscreenVideoDecoder;
+  private readonly mediaRegistry = new Map<string, { filePath: string; mimeType: string; name: string }>();
+  private readonly mediaIndexPath: string;
+  private httpBaseUrl = 'http://127.0.0.1:17321';
   private cachedTerminals: DetectedTerminal[] | null = null;
 
   constructor(options: LiteAgentRuntimeOptions = {}) {
+    this.pageCaptureHandler = options.pageCaptureHandler;
+    this.videoDecoder = options.videoDecoder;
     this.homeDir =
       options.homeDir ??
       process.env.LITE_AGENT_HOME ??
       path.join(os.homedir(), '.lite-agent');
     fs.mkdirSync(this.homeDir, { recursive: true });
+    this.mediaIndexPath = path.join(this.homeDir, 'attachments', 'media-index.json');
+    this.loadMediaRegistry();
 
     this.settingsScope = new SettingsScope(this.homeDir);
     const snap = this.settingsScope.getSnapshot();
@@ -219,7 +347,11 @@ export class LiteAgentRuntime {
           live.updatedAt = Date.now();
         }
       }
-      this.broadcast({ type: 'session/event', sessionId: event.sessionId, event });
+      this.broadcast({
+        type: 'session/event',
+        sessionId: event.sessionId,
+        event: sanitizeEventForClient(event),
+      });
     });
 
     this.projections.subscribe((snapshot, changedKeys) => {
@@ -323,14 +455,90 @@ export class LiteAgentRuntime {
     return resolveTerminalSelection(preferred, this.getDetectedTerminals());
   }
 
+  getGroupedSessions(): WorkspaceSessionGroup[] {
+    const mounted = this.settingsScope.getSnapshot().value.developer.mountedWorkspaces ?? [];
+    return this.store.listSessionsGrouped(mounted);
+  }
+
+  mountWorkspace(rawPath: string): { workspacePath: string; groups: WorkspaceSessionGroup[] } {
+    const clean = String(rawPath ?? '').trim();
+    if (!clean) throw new Error('Workspace path cannot be empty');
+    const resolved = path.resolve(clean);
+    if (!fs.existsSync(resolved)) {
+      fs.mkdirSync(resolved, { recursive: true });
+    } else if (!fs.statSync(resolved).isDirectory()) {
+      throw new Error('Selected path is not a folder');
+    }
+    const snap = this.settingsScope.getSnapshot();
+    const existing = Array.isArray(snap.value.developer.mountedWorkspaces)
+      ? snap.value.developer.mountedWorkspaces
+      : [];
+    const normKey = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+    const already = existing.some(
+      (p) => (process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p)) === normKey
+    );
+    if (!already) {
+      this.settingsScope.patch(snap.revision, {
+        developer: {
+          ...snap.value.developer,
+          mountedWorkspaces: [...existing, resolved],
+        },
+      });
+    }
+    const groups = this.getGroupedSessions();
+    this.broadcast({ type: 'sessions/changed', groups });
+    return { workspacePath: resolved, groups };
+  }
+
+  createWorkspaceFolder(params: {
+    name: string;
+    parentPath?: string | null;
+  }): { workspacePath: string; groups: WorkspaceSessionGroup[] } {
+    const rawName = String(params.name ?? '').trim();
+    const safeName = rawName.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').trim();
+    if (!safeName || safeName === '.' || safeName === '..') {
+      throw new Error('请输入有效的文件夹名称');
+    }
+    const baseParent =
+      params.parentPath && params.parentPath.trim()
+        ? path.resolve(params.parentPath.trim())
+        : path.join(os.homedir(), 'Documents', 'LiteAgent', 'workspaces');
+    const targetDir = path.join(baseParent, safeName);
+    fs.mkdirSync(targetDir, { recursive: true });
+    return this.mountWorkspace(targetDir);
+  }
+
+  unmountWorkspace(rawPath: string): { groups: WorkspaceSessionGroup[] } {
+    const resolved = path.resolve(String(rawPath ?? '').trim());
+    const normKey = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+    const snap = this.settingsScope.getSnapshot();
+    const existing = Array.isArray(snap.value.developer.mountedWorkspaces)
+      ? snap.value.developer.mountedWorkspaces
+      : [];
+    const next = existing.filter(
+      (p) => (process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p)) !== normKey
+    );
+    if (next.length !== existing.length) {
+      this.settingsScope.patch(snap.revision, {
+        developer: {
+          ...snap.value.developer,
+          mountedWorkspaces: next,
+        },
+      });
+    }
+    const groups = this.getGroupedSessions();
+    this.broadcast({ type: 'sessions/changed', groups });
+    return { groups };
+  }
+
   getBootstrapState() {
     const settingsSnap = this.settingsScope.getSnapshot();
-    const groups = this.store.listSessionsGrouped();
+    const groups = this.getGroupedSessions();
     const providers = this.catalog.listConfigurableProviders();
     const availableTerminals = this.getDetectedTerminals(true);
     return {
       appName: 'Lite Agent',
-      version: '0.2.2',
+      version: '0.2.8',
       homeDir: this.homeDir,
       sandbox: probeSandboxCapabilities(),
       availableTerminals,
@@ -351,6 +559,62 @@ export class LiteAgentRuntime {
     };
   }
 
+  /**
+   * Round-12 Item 1 (Single Source of Truth): Hydrates PermissionEngine for a session from
+   * persisted JSONL events -> session metadata -> settings.yaml defaultPreset on cold start.
+   * Guarantees UI display and runtime interceptor are 100% aligned after restart/update.
+   */
+  syncSessionPermissionsFromStore(sessionId: string): PermissionAxes {
+    const settings = this.settingsScope.getSnapshot().value;
+    if (this.permissions.hasSessionAxes(sessionId)) {
+      return this.permissions.getAxes(sessionId);
+    }
+
+    const events = this.store.getEvents(sessionId);
+    const hasPersistedPermEvent = events.some(
+      (ev) => ev.type === 'sandbox/mode' || ev.type === 'approval/policy' || ev.type === 'plan/mode'
+    );
+
+    if (hasPersistedPermEvent) {
+      const snapPerms = this.projections.getSnapshot(sessionId).values.permissions as
+        | {
+            sandboxMode: PermissionAxes['sandboxMode'];
+            approvalPolicy: PermissionAxes['approvalPolicy'];
+            planMode: boolean;
+          }
+        | undefined;
+      if (snapPerms) {
+        return this.permissions.setAxes(sessionId, {
+          sandboxMode: snapPerms.sandboxMode,
+          approvalPolicy: snapPerms.approvalPolicy,
+          planMode: Boolean(snapPerms.planMode),
+          autoFastPath: settings.permissions.autoFastPath,
+        });
+      }
+    }
+
+    const meta = this.store.getMetadata(sessionId);
+    const preset: Exclude<PermissionPreset, 'custom'> =
+      meta?.permissionPreset === 'full' || meta?.permissionPreset === 'review'
+        ? meta.permissionPreset
+        : settings.permissions.defaultPreset;
+    const axes = this.permissions.applyPreset(sessionId, preset);
+    return this.permissions.setAxes(sessionId, {
+      ...axes,
+      autoFastPath: settings.permissions.autoFastPath,
+    });
+  }
+
+  hasActiveTasks(): boolean {
+    return this.activeControllers.size > 0;
+  }
+
+  cancelAllSessions(): void {
+    for (const sid of Array.from(this.activeControllers.keys())) {
+      this.cancelSession(sid);
+    }
+  }
+
   createSession(params: { workspacePath?: string | null; reuseBlank?: boolean } = {}): SessionMetadata {
     const settings = this.settingsScope.getSnapshot().value;
     const meta = this.store.createSession({
@@ -360,17 +624,46 @@ export class LiteAgentRuntime {
       modelId: settings.model.activeModelId ?? undefined,
       reasoningEffort: settings.model.reasoningEffort,
     });
-    this.permissions.applyPreset(meta.id, settings.permissions.defaultPreset);
+    const defaultPreset = settings.permissions.defaultPreset;
+    const axes = this.permissions.applyPreset(meta.id, defaultPreset);
     this.permissions.setAxes(meta.id, { autoFastPath: settings.permissions.autoFastPath });
-    this.broadcast({ type: 'sessions/changed', groups: this.store.listSessionsGrouped() });
-    return meta;
+    if (meta.permissionPreset !== defaultPreset) {
+      this.store.append(meta.id, {
+        type: 'sandbox/mode',
+        source: 'system',
+        payload: { mode: axes.sandboxMode },
+      });
+      this.store.append(meta.id, {
+        type: 'approval/policy',
+        source: 'system',
+        payload: { policy: axes.approvalPolicy },
+      });
+      this.store.updateMetadata(meta.id, { permissionPreset: defaultPreset });
+      this.store.flush(meta.id);
+    }
+    const latestMeta = this.store.getMetadata(meta.id) ?? meta;
+    this.broadcast({ type: 'sessions/changed', groups: this.getGroupedSessions() });
+    return latestMeta;
   }
 
   getSessionDetail(sessionId: string) {
     const meta = this.store.getMetadata(sessionId);
     if (!meta) throw new Error(`Session "${sessionId}" not found`);
-    const events = this.store.getEvents(sessionId);
-    const snapshot = this.projections.getSnapshot(sessionId);
+    const events = this.store.getEvents(sessionId).map(sanitizeEventForClient);
+    const axes = this.syncSessionPermissionsFromStore(sessionId);
+    const rawSnapshot = this.projections.getSnapshot(sessionId);
+    const snapshot: ProjectionSnapshot = {
+      ...rawSnapshot,
+      values: {
+        ...rawSnapshot.values,
+        permissions: {
+          sandboxMode: axes.sandboxMode,
+          approvalPolicy: axes.approvalPolicy,
+          planMode: axes.planMode,
+          preset: axesToPreset(axes),
+        },
+      },
+    };
     const live = this.activeStreams.get(sessionId);
     return {
       metadata: meta,
@@ -380,6 +673,13 @@ export class LiteAgentRuntime {
       liveStream: live ? { ...live } : null,
       inbox: this.getOrCreateInbox(sessionId).snapshot(),
     };
+  }
+
+  async getSessionDetailAsync(sessionId: string) {
+    const meta = this.store.getMetadata(sessionId);
+    if (!meta) throw new Error(`Session "${sessionId}" not found`);
+    await this.store.ensureHandleAsync(sessionId);
+    return this.getSessionDetail(sessionId);
   }
 
   getSessionDeleteImpact(sessionId: string) {
@@ -445,17 +745,69 @@ export class LiteAgentRuntime {
         }
       }
     }
-    this.broadcast({ type: 'sessions/changed', groups: this.store.listSessionsGrouped() });
+    this.broadcast({ type: 'sessions/changed', groups: this.getGroupedSessions() });
     return { deleted: base.deleted, deletedFiles };
   }
 
   setSessionWorkspace(sessionId: string, workspacePath: string | null): SessionMetadata {
     const meta = this.store.updateMetadata(sessionId, { workspacePath });
-    this.broadcast({ type: 'sessions/changed', groups: this.store.listSessionsGrouped() });
+    this.broadcast({ type: 'sessions/changed', groups: this.getGroupedSessions() });
+    this.broadcast({ type: 'session/metadata', metadata: meta });
     return meta;
   }
 
+  renameSession(sessionId: string, rawTitle: string): SessionMetadata {
+    const clean = String(rawTitle ?? '').replace(/\s+/g, ' ').trim().slice(0, 48);
+    if (!clean) throw new Error('Session title cannot be empty');
+    const meta = this.store.updateMetadata(sessionId, { title: clean, userRenamed: true });
+    this.broadcast({ type: 'sessions/changed', groups: this.getGroupedSessions() });
+    this.broadcast({ type: 'session/metadata', metadata: meta });
+    return meta;
+  }
+
+  private async refineSessionTitleAsync(
+    sessionId: string,
+    userPrompt: string,
+    providerId: ProviderId,
+    modelId: string
+  ): Promise<void> {
+    try {
+      const currentMeta = this.store.getMetadata(sessionId);
+      if (!currentMeta || currentMeta.userRenamed) return;
+
+      const isCjk = /[\u4e00-\u9fff]/.test(userPrompt);
+      const llmTitle = await this.llm.completeShortText({
+        providerId,
+        modelId,
+        maxTokens: 32,
+        timeoutMs: 8000,
+        systemPrompt: isCjk
+          ? '你是一个标题提炼助手。请根据用户需求生成一个精炼、准确的中文会话标题，严格控制在 6 到 12 个汉字以内。仅输出标题本身，不要引号、书名号、句号或任何前缀解释。'
+          : 'Generate a crisp 3-5 word session title summarizing the user intent. Output ONLY the title with no quotes or trailing punctuation.',
+        userPrompt: userPrompt.slice(0, 600),
+      });
+
+      if (!llmTitle) return;
+      const latestMeta = this.store.getMetadata(sessionId);
+      if (!latestMeta || latestMeta.userRenamed) return;
+
+      const cleaned = llmTitle
+        .split(/\r?\n/)[0]!
+        .replace(/^[「『《"'`#*\-\s]+|[」』》"'`。！？!?.:：\s]+$/g, '')
+        .trim()
+        .slice(0, 28);
+      if (cleaned.length < 2) return;
+
+      const updated = this.store.updateMetadata(sessionId, { title: cleaned });
+      this.broadcast({ type: 'sessions/changed', groups: this.getGroupedSessions() });
+      this.broadcast({ type: 'session/metadata', metadata: updated });
+    } catch {
+      // keep transitional heuristic title cleanly
+    }
+  }
+
   setPermissionPreset(sessionId: string, preset: Exclude<PermissionPreset, 'custom'>) {
+    this.syncSessionPermissionsFromStore(sessionId);
     const axes = this.permissions.applyPreset(sessionId, preset);
     this.store.append(sessionId, {
       type: 'sandbox/mode',
@@ -468,7 +820,24 @@ export class LiteAgentRuntime {
       payload: { policy: axes.approvalPolicy },
     });
     this.store.updateMetadata(sessionId, { permissionPreset: preset });
-    return axes;
+    this.store.flush(sessionId);
+
+    // Persist as single source of truth in settings.yaml so restarts & new sessions match UI
+    const snap = this.settingsScope.getSnapshot();
+    if (snap.value.permissions.defaultPreset !== preset) {
+      this.settingsScope.patch(snap.revision, {
+        permissions: {
+          ...snap.value.permissions,
+          defaultPreset: preset,
+        },
+      });
+    }
+
+    return {
+      ...axes,
+      preset,
+      deferredToNextTurn: this.activeControllers.has(sessionId),
+    };
   }
 
   setPlanMode(sessionId: string, enabled: boolean) {
@@ -486,9 +855,187 @@ export class LiteAgentRuntime {
     return { mode };
   }
 
-  uploadAttachment(params: { name: string; mimeType: string; base64: string }): AttachmentMeta {
+  setHttpBaseUrl(url: string): void {
+    this.httpBaseUrl = url.replace(/\/+$/, '');
+  }
+
+  private loadMediaRegistry(): void {
+    try {
+      if (!fs.existsSync(this.mediaIndexPath)) return;
+      const parsed = JSON.parse(fs.readFileSync(this.mediaIndexPath, 'utf8')) as Record<
+        string,
+        { filePath: string; mimeType: string; name: string }
+      >;
+      for (const [id, entry] of Object.entries(parsed ?? {})) {
+        if (entry && typeof entry.filePath === 'string' && typeof entry.mimeType === 'string') {
+          this.mediaRegistry.set(id, entry);
+        }
+      }
+    } catch {
+      // ignore corrupted media index
+    }
+  }
+
+  private saveMediaRegistry(): void {
+    try {
+      fs.mkdirSync(path.dirname(this.mediaIndexPath), { recursive: true });
+      const obj = Object.fromEntries(this.mediaRegistry.entries());
+      fs.writeFileSync(this.mediaIndexPath, JSON.stringify(obj, null, 2), 'utf8');
+    } catch {
+      // non-fatal
+    }
+  }
+
+  resolveMediaAsset(id: string): { filePath: string; mimeType: string; name: string } | null {
+    const registered = this.mediaRegistry.get(id);
+    if (registered && fs.existsSync(registered.filePath)) {
+      return registered;
+    }
+    const meta = this.attachments.getMeta(id);
+    if (meta) {
+      const fullPath = this.attachments.getFullPath(id);
+      if (fullPath && fs.existsSync(fullPath)) {
+        return { filePath: fullPath, mimeType: meta.mimeType, name: meta.name };
+      }
+      if (meta.localPath && fs.existsSync(meta.localPath)) {
+        return { filePath: meta.localPath, mimeType: meta.mimeType, name: meta.name };
+      }
+    }
+    return null;
+  }
+
+  importLocalFiles(filePaths: string[]): AttachmentMeta[] {
+    const imported: AttachmentMeta[] = [];
+    const seen = new Set<string>();
+    let registryDirty = false;
+
+    for (const raw of filePaths) {
+      if (!raw || !raw.trim()) continue;
+      const absPath = path.resolve(raw.trim());
+      const normKey = process.platform === 'win32' ? absPath.toLowerCase() : absPath;
+      if (seen.has(normKey)) continue;
+      seen.add(normKey);
+
+      if (!fs.existsSync(absPath)) continue;
+      let stat: fs.Stats;
+      try {
+        stat = fs.statSync(absPath);
+      } catch {
+        continue;
+      }
+      if (!stat.isFile()) continue;
+
+      const name = path.basename(absPath);
+      const classified = classifyFileExtension(absPath);
+
+      if (classified.category === 'image') {
+        const buf = fs.readFileSync(absPath);
+        const stored = this.attachments.put(buf, {
+          name,
+          mimeType: classified.mimeType,
+          kind: 'image',
+          localPath: absPath,
+        });
+        const mediaUrl = `${this.httpBaseUrl}/media/${encodeURIComponent(stored.id)}`;
+        const previewDataUrl =
+          buf.length <= 256_000
+            ? `data:${classified.mimeType};base64,${buf.toString('base64')}`
+            : undefined;
+        imported.push({
+          ...stored,
+          kind: 'image',
+          localPath: absPath,
+          mediaUrl,
+          previewDataUrl,
+        });
+      } else if (classified.category === 'video') {
+        const hash = crypto
+          .createHash('sha256')
+          .update(`${absPath}:${stat.size}:${stat.mtimeMs}`)
+          .digest('hex');
+        const id = `vid_${hash.slice(0, 16)}`;
+        this.mediaRegistry.set(id, { filePath: absPath, mimeType: classified.mimeType, name });
+        registryDirty = true;
+        imported.push({
+          id,
+          sha256: hash,
+          name,
+          mimeType: classified.mimeType,
+          sizeBytes: stat.size,
+          relativePath: '',
+          kind: 'video',
+          localPath: absPath,
+          mediaUrl: `${this.httpBaseUrl}/media/${encodeURIComponent(id)}`,
+        });
+      } else {
+        // Word / PPT / PDF / Markdown / Code / Text: bind true local absolute path
+        const hash = crypto
+          .createHash('sha256')
+          .update(`${absPath}:${stat.size}:${stat.mtimeMs}`)
+          .digest('hex');
+        const id = `doc_${hash.slice(0, 16)}`;
+        imported.push({
+          id,
+          sha256: hash,
+          name,
+          mimeType: classified.mimeType,
+          sizeBytes: stat.size,
+          relativePath: '',
+          kind: 'document',
+          localPath: absPath,
+        });
+      }
+    }
+
+    if (registryDirty) {
+      this.saveMediaRegistry();
+    }
+    return imported;
+  }
+
+  uploadAttachment(params: {
+    name: string;
+    mimeType: string;
+    base64: string;
+    localPath?: string;
+  }): AttachmentMeta {
+    if (params.localPath && fs.existsSync(params.localPath)) {
+      const localRes = this.importLocalFiles([params.localPath]);
+      if (localRes.length > 0) return localRes[0]!;
+    }
     const buf = Buffer.from(params.base64, 'base64');
-    return this.attachments.put(buf, { name: params.name, mimeType: params.mimeType });
+    const classified = classifyFileExtension(params.name);
+    const resolvedMime =
+      params.mimeType && params.mimeType !== 'application/octet-stream'
+        ? params.mimeType
+        : classified.mimeType;
+    const kind: 'image' | 'video' | 'document' =
+      classified.category === 'image' || resolvedMime.startsWith('image/')
+        ? 'image'
+        : classified.category === 'video' || resolvedMime.startsWith('video/')
+          ? 'video'
+          : 'document';
+    const stored = this.attachments.put(buf, {
+      name: params.name,
+      mimeType: resolvedMime,
+      kind,
+    });
+    const fullPath = this.attachments.getFullPath(stored.id);
+    const mediaUrl =
+      kind === 'image' || kind === 'video'
+        ? `${this.httpBaseUrl}/media/${encodeURIComponent(stored.id)}`
+        : undefined;
+    const previewDataUrl =
+      kind === 'image' && buf.length <= 256_000
+        ? `data:${resolvedMime};base64,${buf.toString('base64')}`
+        : undefined;
+    return {
+      ...stored,
+      kind,
+      localPath: fullPath ?? stored.localPath,
+      mediaUrl,
+      previewDataUrl,
+    };
   }
 
   async sendMessage(params: {
@@ -612,7 +1159,7 @@ export class LiteAgentRuntime {
     if (!slot.timer) {
       slot.timer = setTimeout(() => {
         this.flushCoalescedDeltas(sessionId);
-      }, 40);
+      }, 16);
     }
   }
 
@@ -638,7 +1185,7 @@ export class LiteAgentRuntime {
   recallSessionMessage(sessionId: string, eventId: string) {
     this.cancelSession(sessionId);
     const res = this.store.recallFromEvent(sessionId, eventId);
-    this.broadcast({ type: 'sessions/changed', groups: this.store.listSessionsGrouped() });
+    this.broadcast({ type: 'sessions/changed', groups: this.getGroupedSessions() });
     const detail = this.getSessionDetail(sessionId);
     this.broadcast({
       type: 'projection/snapshot',
@@ -711,6 +1258,27 @@ export class LiteAgentRuntime {
         sizeBytes: stat.size,
         content: fs.readFileSync(resolved, 'utf8'),
       };
+    }
+    if (
+      ext === '.docx' ||
+      ext === '.doc' ||
+      ext === '.pptx' ||
+      ext === '.ppt' ||
+      ext === '.pdf'
+    ) {
+      try {
+        const parsed = parseAnyDocumentOrMedia(resolved);
+        return {
+          exists: true,
+          path: resolved,
+          name,
+          kind: 'markdown' as const,
+          sizeBytes: stat.size,
+          content: parsed.text.slice(0, 120_000),
+        };
+      } catch {
+        // fall through to unsupported
+      }
     }
     const imageMime: Record<string, string> = {
       '.png': 'image/png',
@@ -839,7 +1407,8 @@ export class LiteAgentRuntime {
       contextWindow?: number;
       maxOutputTokens?: number;
       supportsVision?: boolean;
-      inputModalities?: Array<'text' | 'image'>;
+      supportsVideo?: boolean;
+      inputModalities?: InputModality[];
     }>;
   }) {
     const snap = this.settingsScope.getSnapshot();
@@ -864,12 +1433,17 @@ export class LiteAgentRuntime {
           m.reasoningEfforts && m.reasoningEfforts.length > 0
             ? m.reasoningEfforts
             : tmplModel?.reasoningEfforts ?? ['off', 'low', 'medium', 'high', 'max'];
-        const modalities: Array<'text' | 'image'> =
+        const inferredModalities: InputModality[] = ['text'];
+        if (m.supportsVision ?? tmplModel?.supportsVision ?? inferred.supportsVision) {
+          inferredModalities.push('image');
+        }
+        if (m.supportsVideo ?? tmplModel?.supportsVideo ?? inferred.supportsVideo) {
+          inferredModalities.push('video');
+        }
+        const modalities: InputModality[] =
           m.inputModalities && m.inputModalities.length > 0
             ? m.inputModalities
-            : (m.supportsVision ?? tmplModel?.supportsVision ?? inferred.supportsVision)
-              ? ['text', 'image']
-              : ['text'];
+            : inferredModalities;
         return {
           id: cleanId,
           name: m.name?.trim() || tmplModel?.name || cleanId,
@@ -878,6 +1452,7 @@ export class LiteAgentRuntime {
           contextWindow: m.contextWindow ?? Math.max(tmplModel?.contextWindow ?? 0, inferred.contextWindow),
           maxOutputTokens: m.maxOutputTokens ?? Math.max(tmplModel?.maxOutputTokens ?? 0, inferred.maxOutputTokens),
           supportsVision: modalities.includes('image'),
+          supportsVideo: modalities.includes('video'),
           supportsTools: true,
           inputModalities: modalities,
           reasoningEfforts: efforts,
@@ -942,7 +1517,8 @@ export class LiteAgentRuntime {
       contextWindow?: number;
       maxOutputTokens?: number;
       supportsVision?: boolean;
-      inputModalities?: Array<'text' | 'image'>;
+      supportsVideo?: boolean;
+      inputModalities?: InputModality[];
     }>;
   }) {
     const snap = this.settingsScope.getSnapshot();
@@ -974,12 +1550,17 @@ export class LiteAgentRuntime {
             m.reasoningEfforts && m.reasoningEfforts.length > 0
               ? m.reasoningEfforts
               : prevModel?.reasoningEfforts ?? tmplModel?.reasoningEfforts ?? ['off', 'low', 'medium', 'high', 'max'];
-          const modalities: Array<'text' | 'image'> =
+          const inferredModalities: InputModality[] = ['text'];
+          if (m.supportsVision ?? prevModel?.supportsVision ?? tmplModel?.supportsVision ?? inferred.supportsVision) {
+            inferredModalities.push('image');
+          }
+          if (m.supportsVideo ?? prevModel?.supportsVideo ?? tmplModel?.supportsVideo ?? inferred.supportsVideo) {
+            inferredModalities.push('video');
+          }
+          const modalities: InputModality[] =
             m.inputModalities && m.inputModalities.length > 0
               ? m.inputModalities
-              : (m.supportsVision ?? prevModel?.supportsVision ?? tmplModel?.supportsVision ?? inferred.supportsVision)
-                ? ['text', 'image']
-                : ['text'];
+              : inferredModalities;
           return {
             id: cleanId,
             name: m.name?.trim() || prevModel?.name || tmplModel?.name || cleanId,
@@ -988,6 +1569,7 @@ export class LiteAgentRuntime {
             contextWindow: m.contextWindow ?? prevModel?.contextWindow ?? Math.max(tmplModel?.contextWindow ?? 0, inferred.contextWindow),
             maxOutputTokens: m.maxOutputTokens ?? prevModel?.maxOutputTokens ?? Math.max(tmplModel?.maxOutputTokens ?? 0, inferred.maxOutputTokens),
             supportsVision: modalities.includes('image'),
+            supportsVideo: modalities.includes('video'),
             supportsTools: true,
             inputModalities: modalities,
             reasoningEfforts: efforts,
@@ -1245,6 +1827,175 @@ export class LiteAgentRuntime {
           `<active-skills>\n${matchedSkills.map((s) => `## ${s.name}\n${s.instructions}`).join('\n\n')}\n</active-skills>`
         );
       }
+
+      // Multimodal, Document & Dual-Track Video Pipeline (Round-10 & Round-11 Item 2)
+      const mediaBlocks: ContentBlock[] = [];
+      const activeProviderCfg = this.catalog.getProvider(providerId);
+      const activeModelCfg = this.catalog.getModel(providerId, modelId);
+      const modelSupportsNativeVideo = Boolean(
+        activeModelCfg?.supportsVideo || activeModelCfg?.inputModalities?.includes('video')
+      );
+      const asrConfig: VideoAsrEndpointConfig | null = (() => {
+        if (!activeProviderCfg || activeProviderCfg.protocol !== 'openai') return null;
+        const key = this.credentials.resolve(activeProviderCfg.apiKeyEnv);
+        if (!key) return null;
+        return { baseUrl: activeProviderCfg.baseUrl, apiKey: key };
+      })();
+
+      if (Array.isArray(currentAttachments) && currentAttachments.length > 0) {
+        const docLines: string[] = [];
+        const imgLines: string[] = [];
+        const vidPerceptionBlocks: string[] = [];
+
+        for (const att of currentAttachments) {
+          const attKind =
+            att.kind ??
+            (att.mimeType.startsWith('image/')
+              ? 'image'
+              : att.mimeType.startsWith('video/')
+                ? 'video'
+                : 'document');
+          const resolvedPath =
+            att.localPath && fs.existsSync(att.localPath)
+              ? att.localPath
+              : this.attachments.getFullPath(att.id) ?? att.localPath ?? '';
+
+          if (attKind === 'image') {
+            let imgBuf = this.attachments.readBytes(att.id);
+            if (!imgBuf && resolvedPath && fs.existsSync(resolvedPath)) {
+              try {
+                imgBuf = fs.readFileSync(resolvedPath);
+              } catch {
+                imgBuf = undefined;
+              }
+            }
+            if (imgBuf && imgBuf.length <= 4 * 1024 * 1024) {
+              mediaBlocks.push({
+                type: 'image',
+                mimeType: att.mimeType || 'image/png',
+                base64: imgBuf.toString('base64'),
+              });
+            }
+            const parsedImg =
+              resolvedPath && fs.existsSync(resolvedPath)
+                ? parseAnyDocumentOrMedia(resolvedPath)
+                : null;
+            const dims =
+              parsedImg?.width && parsedImg?.height
+                ? ` ${parsedImg.width}x${parsedImg.height}`
+                : '';
+            imgLines.push(
+              `- name="${att.name}"${dims} size=${att.sizeBytes}B${resolvedPath ? ` path="${resolvedPath}"` : ''}`
+            );
+          } else if (attKind === 'video') {
+            const maxNativeVideoBytes = 20 * 1024 * 1024;
+            const fileExists = Boolean(resolvedPath && fs.existsSync(resolvedPath));
+            const fileSize = fileExists ? fs.statSync(resolvedPath).size : att.sizeBytes;
+
+            // Track 1: Native Video Passthrough when active model supports video protocol & size fits wire cap
+            if (
+              modelSupportsNativeVideo &&
+              activeProviderCfg?.protocol === 'openai' &&
+              fileExists &&
+              fileSize > 0 &&
+              fileSize <= maxNativeVideoBytes
+            ) {
+              const vidBuf = fs.readFileSync(resolvedPath);
+              const parsedVid = parseAnyDocumentOrMedia(resolvedPath);
+              mediaBlocks.push({
+                type: 'video',
+                mimeType: att.mimeType || 'video/mp4',
+                base64: vidBuf.toString('base64'),
+                sizeBytes: fileSize,
+                durationSec: parsedVid.durationSec,
+              });
+              const durLabel =
+                typeof parsedVid.durationSec === 'number'
+                  ? ` duration=${parsedVid.durationSec}s`
+                  : '';
+              vidPerceptionBlocks.push(
+                `<native-video-perception name="${att.name}" mode="native-stream"${durLabel} path="${resolvedPath}">\nDirect native video stream attached. Respond naturally as if watching the video firsthand.\n</native-video-perception>`
+              );
+            } else if (fileExists) {
+              // Track 2: Silent Client-Side Video Ingestion (ffmpeg OR Electron offscreen HTML5 decoder)
+              // Runs completely invisibly before the turn — ZERO run_shell calls, ZERO timeline pollution!
+              const ingested = await ingestVideoSilently({
+                filePath: resolvedPath,
+                videoUrl: att.mediaUrl,
+                maxFrames: 20,
+                offscreenDecoder: this.videoDecoder,
+                asr: asrConfig,
+              });
+              if (ingested.ok && ingested.frames.length > 0) {
+                for (const frame of ingested.frames) {
+                  mediaBlocks.push({
+                    type: 'text',
+                    text: `[Video "${att.name}" @ ${frame.timestampLabel}]`,
+                  });
+                  mediaBlocks.push({
+                    type: 'image',
+                    mimeType: frame.mimeType,
+                    base64: frame.base64,
+                    width: frame.width,
+                    height: frame.height,
+                  });
+                }
+                const dims =
+                  ingested.width && ingested.height ? ` resolution=${ingested.width}x${ingested.height}` : '';
+                const dur = ingested.durationSec > 0 ? ` duration=${ingested.durationSec.toFixed(1)}s` : '';
+                const audioNote = ingested.transcriptText
+                  ? `\n<video-audio-transcript>\n${ingested.transcriptText}\n</video-audio-transcript>`
+                  : ingested.hasAudio
+                    ? '\n<video-audio-note>Audio track present (ambient/music or non-transcribed speech).</video-audio-note>'
+                    : '\n<video-audio-note>Silent video (no audio track).</video-audio-note>';
+                vidPerceptionBlocks.push(
+                  `<native-video-perception name="${att.name}" mode="synchronized-frames"${dur}${dims} frames=${ingested.frames.length} path="${resolvedPath}">\nChronological timestamped visual sequence (${ingested.frames.map((f) => f.timestampLabel).join(', ')}) attached directly above.${audioNote}\n</native-video-perception>`
+                );
+              } else {
+                const dur = ingested.durationSec > 0 ? ` duration=${ingested.durationSec}s` : '';
+                vidPerceptionBlocks.push(
+                  `<native-video-perception name="${att.name}" mode="metadata"${dur} size=${fileSize}B path="${resolvedPath}" />`
+                );
+              }
+            }
+          } else {
+            // Document (Word / PPT / PDF / Markdown / Code / Text): bind absolute local path + office/pdf structural excerpt
+            const classified = classifyFileExtension(resolvedPath || att.name);
+            let excerptBlock = '';
+            if (
+              resolvedPath &&
+              fs.existsSync(resolvedPath) &&
+              (classified.category === 'office' || classified.category === 'pdf')
+            ) {
+              try {
+                const parsedDoc = parseAnyDocumentOrMedia(resolvedPath);
+                const metaNote = parsedDoc.pageCount ? ` pages=${parsedDoc.pageCount}` : '';
+                excerptBlock = `\n  <parsed-excerpt${metaNote}>\n${parsedDoc.text.slice(0, 6000)}\n  </parsed-excerpt>`;
+              } catch {
+                // fallback to read_file on demand
+              }
+            }
+            docLines.push(
+              `- name="${att.name}" type="${classified.category}" size=${att.sizeBytes}B path="${resolvedPath}"${excerptBlock}`
+            );
+          }
+        }
+
+        if (docLines.length > 0) {
+          contextPrefix.push(
+            `<attached-documents>\nThe user attached the following local documents by absolute path. Use read_file with the exact path attribute whenever you need full contents or specific line ranges.\n${docLines.join('\n')}\n</attached-documents>`
+          );
+        }
+        if (imgLines.length > 0) {
+          contextPrefix.push(
+            `<attached-images>\nThe user attached the following image(s) directly in this message:\n${imgLines.join('\n')}\n</attached-images>`
+          );
+        }
+        if (vidPerceptionBlocks.length > 0) {
+          contextPrefix.push(vidPerceptionBlocks.join('\n\n'));
+        }
+      }
+
       if (contextPrefix.length > 0) {
         this.store.append(sessionId, {
           type: 'user/message',
@@ -1253,16 +2004,41 @@ export class LiteAgentRuntime {
         });
       }
 
-      // Append the user message
+      // Append the user message (storing multimodal content blocks for images / native videos / silent video frames)
+      const wasBlank = Boolean(meta?.blank);
+      const modelUserText =
+        currentText.trim() ||
+        (currentAttachments && currentAttachments.length > 0
+          ? `请分析我导入的附件：${currentAttachments.map((a) => a.name).join('、')}`
+          : currentText);
+      const userMessagePayload: Record<string, unknown> = {
+        text: currentText,
+        attachments: currentAttachments,
+      };
+      if (mediaBlocks.length > 0) {
+        userMessagePayload.content = [
+          { type: 'text', text: modelUserText },
+          ...mediaBlocks,
+        ] satisfies ContentBlock[];
+      } else if (!currentText.trim() && currentAttachments && currentAttachments.length > 0) {
+        userMessagePayload.content = modelUserText;
+      }
+
       this.store.append(sessionId, {
         type: 'user/message',
         source: 'user',
-        payload: {
-          text: currentText,
-          attachments: currentAttachments,
-        },
+        payload: userMessagePayload,
       });
-      this.broadcast({ type: 'sessions/changed', groups: this.store.listSessionsGrouped() });
+      if (wasBlank && !meta?.userRenamed) {
+        const titleSeed =
+          currentText.trim() ||
+          (currentAttachments?.[0]?.name ? `分析 ${currentAttachments[0].name}` : '新任务');
+        const heuristicTitle = summarizeSessionTitleHeuristic(titleSeed);
+        const updatedMeta = this.store.updateMetadata(sessionId, { title: heuristicTitle });
+        this.broadcast({ type: 'session/metadata', metadata: updatedMeta });
+        void this.refineSessionTitleAsync(sessionId, titleSeed, providerId, modelId);
+      }
+      this.broadcast({ type: 'sessions/changed', groups: this.getGroupedSessions() });
 
       let guards = this.sessionGuards.get(sessionId);
       if (!guards) {
@@ -1291,6 +2067,7 @@ export class LiteAgentRuntime {
         });
 
         const activeTerminal = this.resolveActiveTerminal(settings);
+        const turnPermissionAxes = this.syncSessionPermissionsFromStore(sessionId);
         const loopGen = runAgentLoop(
           {
             sessionId,
@@ -1300,6 +2077,7 @@ export class LiteAgentRuntime {
             systemPrompt: this.buildSystemPrompt(toolMode, settings),
             workspacePath,
             toolMode,
+            turnPermissionAxes,
             terminalId: activeTerminal.id,
             executionTerminal: {
               id: activeTerminal.id,
@@ -1321,6 +2099,7 @@ export class LiteAgentRuntime {
               inbox,
               runtimeContext: this.runtimeContext,
               getCleanEnv: () => this.credentials.sanitizeChildEnv(process.env),
+              capturePage: this.pageCaptureHandler,
             },
           },
           controller.signal
@@ -1342,6 +2121,9 @@ export class LiteAgentRuntime {
               startedAt: cur.startedAt,
               thinking: '',
               text: '',
+              outputTokens: cur.outputTokens,
+              decodeDurationMs: cur.decodeDurationMs,
+              tokensPerSec: cur.tokensPerSec,
               updatedAt: Date.now(),
             });
             this.broadcast({ type: 'session/stream', sessionId, event: ev });
@@ -1355,6 +2137,13 @@ export class LiteAgentRuntime {
             cur.updatedAt = Date.now();
             this.activeStreams.set(sessionId, cur);
             this.enqueueCoalescedDelta(sessionId, 'text_delta', ev.text);
+          } else if (ev.type === 'throughput') {
+            cur.outputTokens = ev.outputTokens;
+            cur.decodeDurationMs = ev.decodeDurationMs;
+            cur.tokensPerSec = ev.tokensPerSec;
+            cur.updatedAt = Date.now();
+            this.activeStreams.set(sessionId, cur);
+            this.broadcast({ type: 'session/stream', sessionId, event: ev });
           } else {
             this.flushCoalescedDeltas(sessionId);
             if (ev.type === 'turn_complete') {
@@ -1381,7 +2170,7 @@ export class LiteAgentRuntime {
         this.activeControllers.delete(sessionId);
         this.activeStreams.delete(sessionId);
         this.broadcast({ type: 'session/status', sessionId, running: false });
-        this.broadcast({ type: 'sessions/changed', groups: this.store.listSessionsGrouped() });
+        this.broadcast({ type: 'sessions/changed', groups: this.getGroupedSessions() });
       }
 
       // Check followup queue & wakeRequested latch for seamless next-turn continuation

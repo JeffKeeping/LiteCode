@@ -7,7 +7,6 @@ import {
   X,
 } from 'lucide-react';
 import {
-  BrandAccountIcon,
   BrandAppearanceIcon,
   BrandMemorySkillsIcon,
   BrandModelCoreIcon,
@@ -18,13 +17,13 @@ import {
 import { useI18n, type I18nKey } from '../i18n';
 import type {
   DetectedTerminal,
+  InputModality,
   LiteAgentSettings,
   ProviderRouteConfig,
 } from '../types';
 import { slotRegistry } from '../slot-registry';
 
 export type SettingsSectionId =
-  | 'account'
   | 'appearance'
   | 'models'
   | 'tools'
@@ -61,7 +60,8 @@ interface SettingsModalProps {
       contextWindow?: number;
       maxOutputTokens?: number;
       supportsVision?: boolean;
-      inputModalities?: Array<'text' | 'image'>;
+      supportsVideo?: boolean;
+      inputModalities?: InputModality[];
     }>;
   }) => Promise<void>;
   onRemoveProvider: (providerId: string) => Promise<void>;
@@ -76,6 +76,7 @@ interface SettingsModalProps {
       contextWindow?: number;
       maxOutputTokens?: number;
       supportsVision?: boolean;
+      supportsVideo?: boolean;
     }>;
     error?: string;
   }>;
@@ -85,7 +86,6 @@ const RAIL_GROUPS: Array<
   Array<{ id: SettingsSectionId; labelKey: I18nKey; icon: React.ComponentType<any> }>
 > = [
   [
-    { id: 'account', labelKey: 'settingsAccount', icon: BrandAccountIcon },
     { id: 'appearance', labelKey: 'settingsAppearance', icon: BrandAppearanceIcon },
   ],
   [
@@ -218,7 +218,7 @@ interface EditableModelRow {
   name: string;
   contextWindowInput: string;
   maxOutputInput: string;
-  inputModalities: Array<'text' | 'image'>;
+  inputModalities: InputModality[];
 }
 
 function parseTokenCountInput(raw: string, fallback: number): number {
@@ -266,9 +266,11 @@ const ProviderAccordionCard: React.FC<{
       inputModalities:
         m.inputModalities && m.inputModalities.length > 0
           ? [...m.inputModalities]
-          : m.supportsVision
-            ? ['text', 'image']
-            : ['text'],
+          : [
+              'text',
+              ...(m.supportsVision ? (['image'] as InputModality[]) : []),
+              ...(m.supportsVideo ? (['video'] as InputModality[]) : []),
+            ],
     }))
   );
   const [expandedModelUids, setExpandedModelUids] = useState<Record<string, boolean>>({});
@@ -289,9 +291,11 @@ const ProviderAccordionCard: React.FC<{
           inputModalities:
             m.inputModalities && m.inputModalities.length > 0
               ? [...m.inputModalities]
-              : m.supportsVision
-                ? ['text', 'image']
-                : ['text'],
+              : [
+                  'text',
+                  ...(m.supportsVision ? (['image'] as InputModality[]) : []),
+                  ...(m.supportsVideo ? (['video'] as InputModality[]) : []),
+                ],
         }))
       );
       setExpandedModelUids({});
@@ -304,7 +308,7 @@ const ProviderAccordionCard: React.FC<{
     setModelRows((prev) => prev.map((r) => (r.uid === uid ? { ...r, ...patch } : r)));
   };
 
-  const toggleModality = (uid: string, mod: 'text' | 'image') => {
+  const toggleModality = (uid: string, mod: InputModality) => {
     setModelRows((prev) =>
       prev.map((r) => {
         if (r.uid !== uid) return r;
@@ -355,7 +359,11 @@ const ProviderAccordionCard: React.FC<{
               name: m.name || m.id,
               contextWindowInput: String(m.contextWindow ?? 262_144),
               maxOutputInput: formatTokenCountCompact(m.maxOutputTokens ?? 65_536),
-              inputModalities: m.supportsVision ? ['text', 'image'] : ['text'],
+              inputModalities: [
+                'text',
+                ...(m.supportsVision ? (['image'] as InputModality[]) : []),
+                ...(m.supportsVideo ? (['video'] as InputModality[]) : []),
+              ],
             }));
           return [...prev, ...additions];
         });
@@ -385,6 +393,7 @@ const ProviderAccordionCard: React.FC<{
           contextWindow: parseTokenCountInput(r.contextWindowInput, 262_144),
           maxOutputTokens: parseTokenCountInput(r.maxOutputInput, 65_536),
           supportsVision: r.inputModalities.includes('image'),
+          supportsVideo: r.inputModalities.includes('video'),
           inputModalities: r.inputModalities,
         })),
       });
@@ -612,6 +621,14 @@ const ProviderAccordionCard: React.FC<{
                               />
                               <span>{t('modalityImage')}</span>
                             </label>
+                            <label className="modality-check-item">
+                              <input
+                                type="checkbox"
+                                checked={row.inputModalities.includes('video')}
+                                onChange={() => toggleModality(row.uid, 'video')}
+                              />
+                              <span>{t('modalityVideo')}</span>
+                            </label>
                           </div>
                         </div>
                       </div>
@@ -670,7 +687,7 @@ const ProviderAccordionCard: React.FC<{
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   open,
-  initialSection = 'account',
+  initialSection = 'appearance',
   onClose,
   settings,
   providers,
@@ -801,30 +818,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const allRows: SettingRowSpec[] = useMemo(
     () => [
       {
-        id: 'account-avatar',
-        section: 'account',
-        label: t('settingAvatar'),
-        keywords: `${t('settingAvatar')} avatar initials`,
-        help: t('settingAvatarHelp'),
-        control: settings.account.signedIn ? (
-          <span className="initials-avatar lg">
-            {(
-              settings.account.avatarInitials ||
-              settings.account.displayName.slice(0, 1) ||
-              'U'
-            ).toUpperCase()}
-          </span>
-        ) : (
-          <span className="initials-avatar lg guest">
-            <BrandAccountIcon size={16} strokeWidth={1.65} />
-          </span>
-        ),
-      },
-      {
-        id: 'account-call-as',
-        section: 'account',
+        id: 'general-call-as',
+        section: 'appearance',
         label: t('settingCallAs'),
-        keywords: `${t('settingCallAs')} name nickname`,
+        keywords: `${t('settingCallAs')} name nickname call user`,
         control: (
           <input
             type="text"
@@ -836,8 +833,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 account: {
                   ...settings.account,
                   callUserAs: e.target.value,
-                  displayName: e.target.value || settings.account.displayName,
-                  avatarInitials: (e.target.value.trim().slice(0, 1) || '').toUpperCase(),
                 },
               })
             }
@@ -845,41 +840,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         ),
       },
       {
-        id: 'account-email',
-        section: 'account',
-        label: t('settingEmail'),
-        keywords: `${t('settingEmail')} email`,
-        control: (
-          <input
-            type="text"
-            className="soft-filled-input"
-            value={settings.account.email}
-            onChange={(e) =>
-              onPatchSettings({
-                account: { ...settings.account, email: e.target.value },
-              })
-            }
-          />
-        ),
-      },
-      {
-        id: 'account-notifications',
-        section: 'account',
-        label: t('settingNotifications'),
-        keywords: `${t('settingNotifications')} notifications`,
-        control: (
-          <ToggleControl
-            checked={settings.account.desktopNotifications}
-            label={t('settingNotifications')}
-            onChange={(v) =>
-              onPatchSettings({ account: { ...settings.account, desktopNotifications: v } })
-            }
-          />
-        ),
-      },
-      {
-        id: 'account-language',
-        section: 'account',
+        id: 'general-language',
+        section: 'appearance',
         label: t('settingLanguage'),
         keywords: `${t('settingLanguage')} language 中文 english`,
         control: (
@@ -893,6 +855,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               onPatchSettings({
                 account: { ...settings.account, language: v as 'zh-CN' | 'en-US' },
               })
+            }
+          />
+        ),
+      },
+      {
+        id: 'general-notifications',
+        section: 'appearance',
+        label: t('settingNotifications'),
+        keywords: `${t('settingNotifications')} notifications`,
+        control: (
+          <ToggleControl
+            checked={settings.account.desktopNotifications}
+            label={t('settingNotifications')}
+            onChange={(v) =>
+              onPatchSettings({ account: { ...settings.account, desktopNotifications: v } })
             }
           />
         ),
@@ -1092,7 +1069,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const pluginSections = slotRegistry.getSlot('settings.section');
 
   const sectionTitleKey: Record<SettingsSectionId, I18nKey> = {
-    account: 'settingsAccount',
     appearance: 'settingsAppearance',
     models: 'settingsModels',
     tools: 'settingsTools',

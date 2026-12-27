@@ -1,4 +1,5 @@
 import type { JsonValue, LiteContext } from '@lite-agent/kernel';
+import type { PermissionAxes } from '@lite-agent/permissions';
 import type { SandboxMode } from '@lite-agent/sandbox';
 
 export type JsonSchemaNode = {
@@ -53,12 +54,35 @@ export type ToolContentBlock =
   | { type: 'text'; text: string }
   | { type: 'image'; mimeType: string; base64: string; attachmentId?: string; sourceTool?: string };
 
+export interface PageCaptureRequest {
+  target: string;
+  workspacePath: string;
+  width?: number;
+  height?: number;
+  waitMs?: number;
+}
+
+export interface PageCaptureResult {
+  ok: boolean;
+  url: string;
+  title?: string;
+  viewport: { width: number; height: number };
+  imageBase64?: string;
+  mimeType?: string;
+  consoleErrors: string[];
+  pageErrors: string[];
+  consoleWarnings: string[];
+  domSummary?: string;
+  error?: string;
+}
+
 export interface ToolRunContext {
   sessionId: string;
   toolCallId: string;
   workspacePath: string;
   sessionTempDir: string;
   sandboxMode: SandboxMode;
+  permissionAxesSnapshot?: PermissionAxes;
   terminalId?: string | null;
   signal: AbortSignal;
   kernel: LiteContext;
@@ -67,6 +91,7 @@ export interface ToolRunContext {
   sourceSubagentId?: string;
   sourceSubagentRole?: string;
   emitSessionEvent?: (type: string, payload: Record<string, unknown>) => void;
+  capturePage?: (req: PageCaptureRequest) => Promise<PageCaptureResult>;
 }
 
 export interface LiteToolDefinition<

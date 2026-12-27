@@ -1,5 +1,11 @@
+import fs from 'node:fs';
 import http from 'node:http';
 import { WebSocketServer, WebSocket } from 'ws';
+import type {
+  OffscreenVideoDecoder,
+  PageCaptureRequest,
+  PageCaptureResult,
+} from '@lite-agent/tools';
 import { LiteAgentRuntime, type HostPushMessage } from './runtime.js';
 
 export interface RpcRequestEnvelope {
@@ -24,8 +30,21 @@ export class HostRpcServer {
   private readonly clients = new Set<WebSocket>();
   private unsubscribeRuntime: (() => void) | null = null;
 
-  constructor(options: { runtime?: LiteAgentRuntime; host?: string; port?: number } = {}) {
-    this.runtime = options.runtime ?? new LiteAgentRuntime();
+  constructor(
+    options: {
+      runtime?: LiteAgentRuntime;
+      host?: string;
+      port?: number;
+      pageCaptureHandler?: (req: PageCaptureRequest) => Promise<PageCaptureResult>;
+      videoDecoder?: OffscreenVideoDecoder;
+    } = {}
+  ) {
+    this.runtime =
+      options.runtime ??
+      new LiteAgentRuntime({
+        pageCaptureHandler: options.pageCaptureHandler,
+        videoDecoder: options.videoDecoder,
+      });
     this.host = options.host ?? '127.0.0.1';
     this.port = options.port ?? this.runtime.settingsScope.getSnapshot().value.developer.rpcPort ?? 17321;
   }
@@ -39,10 +58,13 @@ export class HostRpcServer {
       return { host: this.host, port: this.port, wsUrl: this.url };
     }
 
+    this.runtime.setHttpBaseUrl(`http://${this.host}:${this.port}`);
+
     this.httpServer = http.createServer((req, res) => {
       res.setHeader('Access-Control-Allow-Origin', '*');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Range');
+      res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Accept-Ranges, Content-Length');
       if (req.method === 'OPTIONS') {
         res.writeHead(204);
         res.end();
@@ -52,6 +74,53 @@ export class HostRpcServer {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: true, app: 'Lite Agent Host RPC', port: this.port }));
         return;
+      }
+      const parsedUrl = new URL(req.url || '/', `http://${this.host}:${this.port}`);
+      if (req.method === 'GET' && parsedUrl.pathname.startsWith('/media/')) {
+        const assetId = decodeURIComponent(parsedUrl.pathname.slice('/media/'.length));
+        const asset = this.runtime.resolveMediaAsset(assetId);
+        if (!asset || !fs.existsSync(asset.filePath)) {
+          res.writeHead(404);
+          res.end('Media Not Found');
+          return;
+        }
+        try {
+          const stat = fs.statSync(asset.filePath);
+          const total = stat.size;
+          const rangeHeader = req.headers.range;
+          if (rangeHeader && /^bytes=/i.test(rangeHeader)) {
+            const match = rangeHeader.replace(/^bytes=/i, '').split('-');
+            const start = match[0] ? Math.max(0, parseInt(match[0], 10)) : 0;
+            const end = match[1] ? Math.min(total - 1, parseInt(match[1], 10)) : total - 1;
+            if (Number.isNaN(start) || Number.isNaN(end) || start > end || start >= total) {
+              res.writeHead(416, { 'Content-Range': `bytes */${total}` });
+              res.end();
+              return;
+            }
+            const chunkSize = end - start + 1;
+            res.writeHead(206, {
+              'Content-Range': `bytes ${start}-${end}/${total}`,
+              'Accept-Ranges': 'bytes',
+              'Content-Length': chunkSize,
+              'Content-Type': asset.mimeType,
+              'Cache-Control': 'private, max-age=3600',
+            });
+            fs.createReadStream(asset.filePath, { start, end }).pipe(res);
+            return;
+          }
+          res.writeHead(200, {
+            'Content-Length': total,
+            'Accept-Ranges': 'bytes',
+            'Content-Type': asset.mimeType,
+            'Cache-Control': 'private, max-age=3600',
+          });
+          fs.createReadStream(asset.filePath).pipe(res);
+          return;
+        } catch {
+          res.writeHead(500);
+          res.end('Media Stream Error');
+          return;
+        }
       }
       res.writeHead(404);
       res.end('Not Found');
@@ -113,9 +182,18 @@ export class HostRpcServer {
       case 'session.create':
         return rt.createSession(params);
       case 'session.listGrouped':
-        return rt.store.listSessionsGrouped();
+        return rt.getGroupedSessions();
+      case 'workspace.mount':
+        return rt.mountWorkspace(String(params.workspacePath ?? ''));
+      case 'workspace.createFolder':
+        return rt.createWorkspaceFolder({
+          name: String(params.name ?? ''),
+          parentPath: params.parentPath ?? null,
+        });
+      case 'workspace.unmount':
+        return rt.unmountWorkspace(String(params.workspacePath ?? ''));
       case 'session.get':
-        return rt.getSessionDetail(String(params.sessionId));
+        return rt.getSessionDetailAsync(String(params.sessionId));
       case 'session.deleteImpact':
         return rt.getSessionDeleteImpact(String(params.sessionId));
       case 'session.delete':
@@ -124,6 +202,8 @@ export class HostRpcServer {
         return rt.recallSessionMessage(String(params.sessionId), String(params.eventId));
       case 'session.setWorkspace':
         return rt.setSessionWorkspace(String(params.sessionId), params.workspacePath ?? null);
+      case 'session.rename':
+        return rt.renameSession(String(params.sessionId), String(params.title ?? ''));
       case 'session.sendMessage':
         return rt.sendMessage(params as any);
       case 'session.editQueued':
@@ -136,6 +216,8 @@ export class HostRpcServer {
         return rt.searchSessions(String(params.query ?? ''), params.activeSessionId);
       case 'session.uploadAttachment':
         return rt.uploadAttachment(params as any);
+      case 'attachment.importLocal':
+        return rt.importLocalFiles(Array.isArray(params.filePaths) ? params.filePaths.map(String) : []);
       case 'permissions.setPreset':
         return rt.setPermissionPreset(String(params.sessionId), params.preset);
       case 'permissions.setPlanMode':

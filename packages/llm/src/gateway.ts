@@ -47,6 +47,86 @@ export class LlmGateway {
     return this.catalog.getModel(providerId, modelId)?.contextWindow ?? 262_144;
   }
 
+  /**
+   * Lightweight non-streaming short completion helper used for background tasks
+   * like async 6-12 char session title summarization. Returns null when offline or on error.
+   */
+  async completeShortText(params: {
+    providerId: LlmRequest['providerId'];
+    modelId: string;
+    systemPrompt: string;
+    userPrompt: string;
+    maxTokens?: number;
+    timeoutMs?: number;
+  }): Promise<string | null> {
+    const provider = this.catalog.getProvider(params.providerId);
+    const model = this.catalog.getModel(params.providerId, params.modelId) ?? provider?.models[0];
+    if (!provider || !model) return null;
+    const apiKey = this.credentials.resolve(provider.apiKeyEnv);
+    if (!apiKey) return null;
+
+    const timeoutMs = params.timeoutMs ?? 8000;
+    const maxTokens = params.maxTokens ?? 48;
+
+    try {
+      if (provider.protocol === 'anthropic') {
+        const url = `${provider.baseUrl.replace(/\/+$/, '')}/messages`;
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-api-key': apiKey,
+            'anthropic-version': '2023-06-01',
+          },
+          body: JSON.stringify({
+            model: model.id,
+            max_tokens: maxTokens,
+            system: params.systemPrompt,
+            messages: [{ role: 'user', content: params.userPrompt }],
+          }),
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+        if (!res.ok) return null;
+        const json = (await res.json()) as { content?: Array<{ type: string; text?: string }> };
+        const txt = (json.content ?? [])
+          .filter((b) => b.type === 'text' && typeof b.text === 'string')
+          .map((b) => b.text)
+          .join('')
+          .trim();
+        return txt || null;
+      }
+
+      const compat = resolveCompat(model, provider);
+      const url = `${provider.baseUrl.replace(/\/+$/, '')}/chat/completions`;
+      const body: Record<string, unknown> = {
+        model: model.id,
+        stream: false,
+        [compat.maxTokensField]: maxTokens,
+        messages: [
+          { role: compat.supportsDeveloperRole ? 'developer' : 'system', content: params.systemPrompt },
+          { role: 'user', content: params.userPrompt },
+        ],
+      };
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (!res.ok) return null;
+      const json = (await res.json()) as {
+        choices?: Array<{ message?: { content?: string | null } }>;
+      };
+      const txt = json.choices?.[0]?.message?.content?.trim();
+      return txt || null;
+    } catch {
+      return null;
+    }
+  }
+
   async *stream(request: LlmRequest): AsyncGenerator<LlmStreamChunk> {
     const provider = this.catalog.getProvider(request.providerId);
     const model = this.catalog.getModel(request.providerId, request.modelId) ?? provider?.models[0];
@@ -110,7 +190,11 @@ export class LlmGateway {
     apiKey: string
   ): AsyncGenerator<LlmStreamChunk> {
     const compat = resolveCompat(model, provider);
-    const wireMessages = buildOpenAICompatWireMessages(request, compat);
+    const wireMessages = buildOpenAICompatWireMessages(request, {
+      ...compat,
+      supportsVision: model.supportsVision,
+      supportsVideo: Boolean(model.supportsVideo || model.inputModalities?.includes('video')),
+    });
     const body = buildOpenAICompatRequestBody({
       request,
       provider,
@@ -251,13 +335,32 @@ export class LlmGateway {
     for (const msg of request.messages) {
       if (msg.role === 'tool') {
         if (!msg.toolCallId) continue;
+        let toolResultContent: string | Array<Record<string, unknown>>;
+        if (Array.isArray(msg.content)) {
+          const blocks: Array<Record<string, unknown>> = [];
+          for (const b of msg.content) {
+            if (b.type === 'image' && b.base64 && model.supportsVision) {
+              blocks.push({
+                type: 'image',
+                source: { type: 'base64', media_type: b.mimeType, data: b.base64 },
+              });
+            } else if (b.type === 'text') {
+              blocks.push({ type: 'text', text: b.text });
+            } else {
+              blocks.push({ type: 'text', text: flattenBlocksToText([b]) });
+            }
+          }
+          toolResultContent = blocks.length > 0 ? blocks : '(empty output)';
+        } else {
+          toolResultContent = msg.content || '(empty output)';
+        }
         wireMessages.push({
           role: 'user',
           content: [
             {
               type: 'tool_result',
               tool_use_id: msg.toolCallId,
-              content: typeof msg.content === 'string' ? msg.content : flattenBlocksToText(msg.content),
+              content: toolResultContent,
             },
           ],
         });
@@ -269,11 +372,46 @@ export class LlmGateway {
           content: msg.content,
         });
       } else {
-        if (typeof msg.content === 'string' && !msg.content.trim()) continue;
-        wireMessages.push({
-          role: 'user',
-          content: msg.content,
-        });
+        if (typeof msg.content === 'string') {
+          if (!msg.content.trim()) continue;
+          wireMessages.push({
+            role: 'user',
+            content: msg.content,
+          });
+        } else if (Array.isArray(msg.content)) {
+          const blocks: Array<Record<string, unknown>> = [];
+          for (const b of msg.content) {
+            if (b.type === 'image' && b.base64) {
+              if (model.supportsVision) {
+                blocks.push({
+                  type: 'image',
+                  source: { type: 'base64', media_type: b.mimeType, data: b.base64 },
+                });
+              } else {
+                blocks.push({
+                  type: 'text',
+                  text: `[Attached image (${b.mimeType}) omitted because current model does not support vision input]`,
+                });
+              }
+            } else if (b.type === 'video') {
+              // Anthropic Messages API does not accept raw video blobs directly; Track 2 frames handle visual perception
+              blocks.push({
+                type: 'text',
+                text: `[Video stream metadata: ${b.mimeType}${b.durationSec ? `, ${b.durationSec}s` : ''}]`,
+              });
+            } else if (b.type === 'text') {
+              if (b.text.trim()) blocks.push({ type: 'text', text: b.text });
+            } else {
+              const flat = flattenBlocksToText([b]);
+              if (flat.trim()) blocks.push({ type: 'text', text: flat });
+            }
+          }
+          if (blocks.length === 0) continue;
+          wireMessages.push({
+            role: 'user',
+            content: blocks,
+          });
+        }
       }
     }
 
@@ -745,7 +883,10 @@ export function buildOpenAICompatRequestBody(params: {
 
 export function buildOpenAICompatWireMessages(
   request: Pick<LlmRequest, 'systemPrompt' | 'messages'>,
-  compat: Pick<ReturnType<typeof resolveCompat>, 'supportsDeveloperRole' | 'thinkingFormat'>
+  compat: Pick<ReturnType<typeof resolveCompat>, 'supportsDeveloperRole' | 'thinkingFormat'> & {
+    supportsVision?: boolean;
+    supportsVideo?: boolean;
+  }
 ): Array<Record<string, unknown>> {
   const systemRole = compat.supportsDeveloperRole ? 'developer' : 'system';
   const cleanSystemPrompt = splitSystemPromptSegments(request.systemPrompt).join('\n\n') || request.systemPrompt;
@@ -755,6 +896,29 @@ export function buildOpenAICompatWireMessages(
 
   // Track active tool_call_ids from the immediately preceding assistant message so orphan tool rows are never emitted
   let pendingToolCallIds = new Set<string>();
+  let pendingToolImages: Array<{ mimeType: string; base64: string }> = [];
+  const allowVision = compat.supportsVision !== false;
+  const allowVideo = Boolean(compat.supportsVideo);
+
+  const flushPendingToolImages = () => {
+    if (pendingToolImages.length === 0) return;
+    if (allowVision) {
+      wireMessages.push({
+        role: 'user',
+        content: [
+          {
+            type: 'text',
+            text: '[Headless visual capture attached from preview_page_capture for visual inspection]',
+          },
+          ...pendingToolImages.map((img) => ({
+            type: 'image_url',
+            image_url: { url: `data:${img.mimeType};base64,${img.base64}` },
+          })),
+        ],
+      });
+    }
+    pendingToolImages = [];
+  };
 
   for (const msg of request.messages) {
     if (msg.role === 'tool') {
@@ -763,17 +927,35 @@ export function buildOpenAICompatWireMessages(
         continue;
       }
       pendingToolCallIds.delete(id);
-      const rawContent =
-        typeof msg.content === 'string' ? msg.content : flattenBlocksToText(msg.content);
+      let rawContent = '';
+      if (Array.isArray(msg.content)) {
+        const textSegments: string[] = [];
+        for (const b of msg.content) {
+          if (b.type === 'image' && b.base64) {
+            pendingToolImages.push({ mimeType: b.mimeType || 'image/jpeg', base64: b.base64 });
+          } else if (b.type === 'text') {
+            textSegments.push(b.text);
+          } else {
+            textSegments.push(flattenBlocksToText([b]));
+          }
+        }
+        rawContent = textSegments.join('\n');
+      } else {
+        rawContent = typeof msg.content === 'string' ? msg.content : '';
+      }
       wireMessages.push({
         role: 'tool',
         tool_call_id: id,
         content: rawContent || '(empty output)',
       });
+      if (pendingToolCallIds.size === 0) {
+        flushPendingToolImages();
+      }
       continue;
     }
 
     // Non-tool message closes any pending tool call block
+    flushPendingToolImages();
     pendingToolCallIds = new Set<string>();
 
     if (msg.role === 'assistant') {
@@ -837,15 +1019,26 @@ export function buildOpenAICompatWireMessages(
     }
 
     if (Array.isArray(msg.content)) {
-      const parts = msg.content.map((b) => {
+      const parts: Array<Record<string, unknown>> = [];
+      for (const b of msg.content) {
         if (b.type === 'image' && b.base64) {
-          return { type: 'image_url', image_url: { url: `data:${b.mimeType};base64,${b.base64}` } };
+          if (allowVision) {
+            parts.push({ type: 'image_url', image_url: { url: `data:${b.mimeType};base64,${b.base64}` } });
+          } else {
+            parts.push({ type: 'text', text: `[Attached image (${b.mimeType})]` });
+          }
+        } else if (b.type === 'video' && b.base64) {
+          if (allowVideo) {
+            parts.push({ type: 'video_url', video_url: { url: `data:${b.mimeType};base64,${b.base64}` } });
+          } else {
+            parts.push({ type: 'text', text: `[Attached video (${b.mimeType})]` });
+          }
+        } else if (b.type === 'text') {
+          parts.push({ type: 'text', text: b.text });
+        } else {
+          parts.push({ type: 'text', text: JSON.stringify(b) });
         }
-        if (b.type === 'text') {
-          return { type: 'text', text: b.text };
-        }
-        return { type: 'text', text: JSON.stringify(b) };
-      });
+      }
       if (parts.length === 0) continue;
       wireMessages.push({ role: msg.role, content: parts });
     } else {
@@ -855,6 +1048,7 @@ export function buildOpenAICompatWireMessages(
     }
   }
 
+  flushPendingToolImages();
   return wireMessages;
 }
 
@@ -884,6 +1078,7 @@ export function flattenBlocksToText(blocks: ContentBlock[]): string {
       if (b.type === 'tool_result') {
         return typeof b.content === 'string' ? b.content : flattenBlocksToText(b.content);
       }
+      if (b.type === 'video') return `[video:${b.mimeType}]`;
       return `[image:${b.mimeType}]`;
     })
     .join('\n');
@@ -912,6 +1107,7 @@ export function estimateMessagesTokens(messages: readonly LlmMessage[]): number 
         if (b.type === 'text') total += estimateTokens(b.text);
         else if (b.type === 'thinking') total += estimateTokens(b.thinking);
         else if (b.type === 'image') total += 1024;
+        else if (b.type === 'video') total += 4096;
         else total += estimateTokens(JSON.stringify(b));
       }
     }

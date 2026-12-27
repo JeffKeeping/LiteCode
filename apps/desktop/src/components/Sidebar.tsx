@@ -1,29 +1,25 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
-  Check,
   ChevronDown,
   ChevronRight,
-  Globe,
-  Monitor,
-  Moon,
+  FolderOpen,
+  FolderPlus,
   PanelLeftClose,
+  Pencil,
   Plus,
-  Sun,
   Trash2,
+  X,
 } from 'lucide-react';
 import { useI18n } from '../i18n';
 import {
-  BrandAccountIcon,
   BrandFolderIcon,
+  BrandFolderPlusIcon,
   BrandMemorySkillsIcon,
   BrandSettingsIcon,
-  BrandSignInIcon,
-  BrandSignOutIcon,
   BrandStepSearchIcon,
   BrandTasksIcon,
 } from './BrandIcons';
 import type {
-  LiteAgentSettings,
   SearchHit,
   WorkspaceSessionGroup,
 } from '../types';
@@ -35,15 +31,15 @@ interface SidebarProps {
   onChangeView: (v: 'tasks' | 'memory') => void;
   sessionGroups: WorkspaceSessionGroup[];
   activeSessionId: string | null;
-  onNewTask: () => void;
+  onNewTask: (workspacePath?: string | null) => void;
   onSelectSession: (id: string) => void;
+  onRenameSession: (id: string, title: string) => void;
   onRequestDeleteSession: (id: string) => void;
+  onMountWorkspace: (workspacePath: string) => Promise<void>;
+  onCreateWorkspaceFolder: (name: string) => Promise<void>;
+  onUnmountWorkspace: (workspacePath: string) => Promise<void>;
   onSearchSessions: (q: string) => Promise<SearchHit[]>;
-  settings: LiteAgentSettings;
-  onPatchSettings: (patch: Partial<LiteAgentSettings>) => void;
   onOpenSettings: () => void;
-  onOpenSignIn: () => void;
-  onSignOut: () => void;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -55,13 +51,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
   activeSessionId,
   onNewTask,
   onSelectSession,
+  onRenameSession,
   onRequestDeleteSession,
+  onMountWorkspace,
+  onCreateWorkspaceFolder,
+  onUnmountWorkspace,
   onSearchSessions,
-  settings,
-  onPatchSettings,
   onOpenSettings,
-  onOpenSignIn,
-  onSignOut,
 }) => {
   const { t } = useI18n();
   const [searchOpen, setSearchOpen] = useState(false);
@@ -70,20 +66,37 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({
     __no_folder__: true,
   });
-  const [accountOpen, setAccountOpen] = useState(false);
-  const [activeSubmenu, setActiveSubmenu] = useState<'theme' | 'lang' | null>(null);
-  const accountWrapRef = useRef<HTMLDivElement>(null);
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
+
+  // Round-11 Item 1: Workspace Add/Create Folder Popover
+  const [wsMenuOpen, setWsMenuOpen] = useState(false);
+  const [wsMenuMode, setWsMenuMode] = useState<'menu' | 'create' | 'manualPath'>('menu');
+  const [folderDraft, setFolderDraft] = useState('');
+  const [wsError, setWsError] = useState('');
+  const wsMenuRef = useRef<HTMLDivElement>(null);
+
+  const commitRename = (sessionId: string) => {
+    const clean = renameDraft.trim();
+    setRenamingId(null);
+    if (clean) {
+      onRenameSession(sessionId, clean);
+    }
+  };
 
   useEffect(() => {
-    const onDocClick = (e: MouseEvent) => {
-      if (accountWrapRef.current && !accountWrapRef.current.contains(e.target as Node)) {
-        setAccountOpen(false);
-        setActiveSubmenu(null);
+    if (!wsMenuOpen) return;
+    const onDocMouseDown = (e: MouseEvent) => {
+      if (wsMenuRef.current && !wsMenuRef.current.contains(e.target as Node)) {
+        setWsMenuOpen(false);
+        setWsMenuMode('menu');
+        setFolderDraft('');
+        setWsError('');
       }
     };
-    document.addEventListener('mousedown', onDocClick);
-    return () => document.removeEventListener('mousedown', onDocClick);
-  }, []);
+    document.addEventListener('mousedown', onDocMouseDown);
+    return () => document.removeEventListener('mousedown', onDocMouseDown);
+  }, [wsMenuOpen]);
 
   useEffect(() => {
     let cancelled = false;
@@ -108,28 +121,55 @@ export const Sidebar: React.FC<SidebarProps> = ({
     setExpandedGroups((prev) => ({ ...prev, [key]: !(prev[key] ?? true) }));
   };
 
+  const handleSelectExistingFolder = async () => {
+    setWsError('');
+    if (window.liteAgentElectron?.selectFolder) {
+      const picked = await window.liteAgentElectron.selectFolder();
+      if (picked) {
+        try {
+          await onMountWorkspace(picked);
+          setExpandedGroups((prev) => ({ ...prev, [picked.toLowerCase()]: true }));
+          setWsMenuOpen(false);
+          setWsMenuMode('menu');
+        } catch (err) {
+          setWsError(err instanceof Error ? err.message : String(err));
+        }
+      }
+      return;
+    }
+    setWsMenuMode('manualPath');
+    setFolderDraft('');
+  };
+
+  const handleSubmitFolderForm = async () => {
+    const clean = folderDraft.trim();
+    if (!clean) return;
+    setWsError('');
+    try {
+      if (wsMenuMode === 'create') {
+        await onCreateWorkspaceFolder(clean);
+      } else {
+        await onMountWorkspace(clean);
+      }
+      setFolderDraft('');
+      setWsMenuMode('menu');
+      setWsMenuOpen(false);
+    } catch (err) {
+      setWsError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const totalSessions = sessionGroups.reduce((acc, g) => acc + g.sessions.length, 0);
-  const signedIn = Boolean(settings.account.signedIn);
-  const displayLabel = signedIn
-    ? settings.account.displayName || settings.account.callUserAs || t('notSignedIn')
-    : t('notSignedIn');
-  const avatarChar = (
-    settings.account.avatarInitials ||
-    settings.account.displayName.slice(0, 1) ||
-    ''
-  ).toUpperCase();
 
   return (
-    <aside className="sidebar" aria-label={t('appName')}>
-      {/* Item 1 & 8: Flush-left unified brand emblem + Lite Agent title */}
+    <aside className="sidebar">
       <div className="sidebar-top-bar">
         <div className="sidebar-brand">
           <img
             src="./brand-icon.png"
-            alt=""
+            alt={t('appName')}
             className="sidebar-brand-mark"
-            width={20}
-            height={20}
+            draggable={false}
           />
           <span className="sidebar-brand-title">{t('appName')}</span>
         </div>
@@ -143,9 +183,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </button>
       </div>
 
-      {/* Secondary Emphasis "+ 新建" Button */}
+      {/* Round-8 Item 3: Ghost transparent resting state matching nav items */}
       <div className="sidebar-section">
-        <button className="new-task-btn" onClick={onNewTask}>
+        <button type="button" className="new-task-btn" onClick={() => onNewTask(null)}>
           <Plus size={16} strokeWidth={1.75} />
           <span>{t('newTask')}</span>
         </button>
@@ -154,6 +194,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       {/* Vertical Navigation List */}
       <nav className="sidebar-nav-list">
         <button
+          type="button"
           className={`sidebar-nav-item ${activeView === 'tasks' && !searchOpen ? 'active' : ''}`}
           onClick={() => {
             setSearchOpen(false);
@@ -164,6 +205,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <span>{t('tasks')}</span>
         </button>
         <button
+          type="button"
           className={`sidebar-nav-item ${searchOpen ? 'active' : ''}`}
           onClick={() => setSearchOpen((v) => !v)}
         >
@@ -171,6 +213,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <span>{t('historySearch')}</span>
         </button>
         <button
+          type="button"
           className={`sidebar-nav-item ${activeView === 'memory' ? 'active' : ''}`}
           onClick={() => {
             setSearchOpen(false);
@@ -182,7 +225,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </button>
       </nav>
 
-      {/* Sidebar Search Input with clean placeholder */}
+      {/* Sidebar Search Input */}
       {searchOpen && (
         <div className="sidebar-search-wrap">
           <div className="search-input-container">
@@ -202,6 +245,116 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
       <div className="sidebar-hairline" />
 
+      {/* Round-11 Item 1: Workspace Primary Section Header + Folder-Plus Trigger */}
+      {!(searchOpen && searchQuery.trim()) && (
+        <div className="sidebar-workspace-header" ref={wsMenuRef}>
+          <span className="sidebar-workspace-title">{t('workspaceSection')}</span>
+          <button
+            type="button"
+            className={`sidebar-workspace-add-btn ${wsMenuOpen ? 'active' : ''}`}
+            title={t('addWorkspaceTooltip')}
+            aria-label={t('addWorkspaceTooltip')}
+            aria-expanded={wsMenuOpen}
+            onClick={() => {
+              setWsMenuOpen((v) => !v);
+              setWsMenuMode('menu');
+              setFolderDraft('');
+              setWsError('');
+            }}
+          >
+            <BrandFolderPlusIcon size={15} strokeWidth={1.5} />
+          </button>
+
+          {wsMenuOpen && (
+            <div className="workspace-add-popover" role="menu">
+              {wsMenuMode === 'menu' ? (
+                <>
+                  <button
+                    type="button"
+                    className="popover-item"
+                    onClick={() => void handleSelectExistingFolder()}
+                  >
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                      <FolderOpen size={14} strokeWidth={1.55} />
+                      <span>{t('workspaceSelectExisting')}</span>
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="popover-item"
+                    onClick={() => {
+                      setWsMenuMode('create');
+                      setFolderDraft('');
+                      setWsError('');
+                    }}
+                  >
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                      <FolderPlus size={14} strokeWidth={1.55} />
+                      <span>{t('workspaceCreateNew')}</span>
+                    </span>
+                  </button>
+                </>
+              ) : (
+                <div className="workspace-create-form">
+                  <div className="muted-note" style={{ fontSize: 11.5 }}>
+                    {wsMenuMode === 'create'
+                      ? t('workspaceNewFolderPrompt')
+                      : t('workspaceTitle')}
+                  </div>
+                  <input
+                    type="text"
+                    className="soft-filled-input"
+                    style={{ width: '100%', height: 30, fontSize: 12.5 }}
+                    placeholder={
+                      wsMenuMode === 'create'
+                        ? t('workspaceNewFolderPlaceholder')
+                        : t('workspacePlaceholder')
+                    }
+                    value={folderDraft}
+                    autoFocus
+                    onChange={(e) => setFolderDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        void handleSubmitFolderForm();
+                      } else if (e.key === 'Escape') {
+                        setWsMenuMode('menu');
+                        setWsError('');
+                      }
+                    }}
+                  />
+                  {wsError && (
+                    <div style={{ fontSize: 11, color: 'var(--status-danger)' }}>{wsError}</div>
+                  )}
+                  <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
+                    <button
+                      type="button"
+                      className="btn-outline"
+                      style={{ height: 26, fontSize: 12, padding: '0 8px' }}
+                      onClick={() => {
+                        setWsMenuMode('menu');
+                        setWsError('');
+                      }}
+                    >
+                      {t('cancel')}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-pill-primary"
+                      style={{ height: 26, fontSize: 12, padding: '0 10px' }}
+                      disabled={!folderDraft.trim()}
+                      onClick={() => void handleSubmitFolderForm()}
+                    >
+                      {t('confirm')}
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Collapsible Tree Grouping & History List */}
       <div className="sidebar-history">
         {searchOpen && searchQuery.trim() ? (
@@ -214,6 +367,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             ) : (
               searchHits.map((hit) => (
                 <button
+                  type="button"
                   key={`${hit.sessionId}-${hit.seq}`}
                   className={`history-item ${hit.sessionId === activeSessionId ? 'active' : ''}`}
                   onClick={() => {
@@ -247,20 +401,61 @@ export const Sidebar: React.FC<SidebarProps> = ({
               const groupLabel = isNoFolder ? t('noFolder') : group.label;
               return (
                 <div className="tree-group" key={group.groupKey}>
-                  <button
+                  <div
                     className="tree-group-header"
+                    role="button"
+                    tabIndex={0}
+                    title={group.workspacePath ?? groupLabel}
                     onClick={() => toggleGroup(group.groupKey)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        toggleGroup(group.groupKey);
+                      }
+                    }}
                   >
                     <span className="tree-group-label">
                       <BrandFolderIcon open={isOpen} size={15} />
-                      <span>{groupLabel}</span>
+                      <span className="tree-group-name">{groupLabel}</span>
                     </span>
-                    {isOpen ? (
-                      <ChevronDown size={14} strokeWidth={1.5} />
-                    ) : (
-                      <ChevronRight size={14} strokeWidth={1.5} />
-                    )}
-                  </button>
+                    <span className="tree-group-right">
+                      {!isNoFolder && group.workspacePath && (
+                        <span className="tree-group-actions">
+                          <button
+                            type="button"
+                            className="history-item-del"
+                            title={t('newTaskInWorkspace')}
+                            aria-label={t('newTaskInWorkspace')}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onNewTask(group.workspacePath);
+                            }}
+                          >
+                            <Plus size={12.5} strokeWidth={1.8} />
+                          </button>
+                          {group.sessions.length === 0 && (
+                            <button
+                              type="button"
+                              className="history-item-del"
+                              title={t('unmountWorkspace')}
+                              aria-label={t('unmountWorkspace')}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void onUnmountWorkspace(group.workspacePath!);
+                              }}
+                            >
+                              <X size={12} strokeWidth={1.7} />
+                            </button>
+                          )}
+                        </span>
+                      )}
+                      {isOpen ? (
+                        <ChevronDown size={14} strokeWidth={1.5} />
+                      ) : (
+                        <ChevronRight size={14} strokeWidth={1.5} />
+                      )}
+                    </span>
+                  </div>
 
                   {isOpen && (
                     <div>
@@ -276,28 +471,76 @@ export const Sidebar: React.FC<SidebarProps> = ({
                             role="button"
                             tabIndex={0}
                             onClick={() => {
+                              if (renamingId === sess.id) return;
                               onSelectSession(sess.id);
                               onChangeView('tasks');
                             }}
+                            onDoubleClick={(e) => {
+                              e.stopPropagation();
+                              setRenamingId(sess.id);
+                              setRenameDraft(sess.title);
+                            }}
                             onKeyDown={(e) => {
+                              if (renamingId === sess.id) return;
                               if (e.key === 'Enter' || e.key === ' ') {
                                 onSelectSession(sess.id);
                                 onChangeView('tasks');
                               }
                             }}
                           >
-                            <span className="history-item-title">{sess.title}</span>
-                            <button
-                              className="history-item-del"
-                              title={t('deleteSessionTooltip')}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                onRequestDeleteSession(sess.id);
-                              }}
-                              aria-label={t('deleteSessionTooltip')}
-                            >
-                              <Trash2 size={13} strokeWidth={1.5} />
-                            </button>
+                            {renamingId === sess.id ? (
+                              <input
+                                type="text"
+                                className="history-rename-input"
+                                value={renameDraft}
+                                autoFocus
+                                onClick={(e) => e.stopPropagation()}
+                                onChange={(e) => setRenameDraft(e.target.value)}
+                                onBlur={() => commitRename(sess.id)}
+                                onKeyDown={(e) => {
+                                  e.stopPropagation();
+                                  if (e.key === 'Enter') {
+                                    e.preventDefault();
+                                    commitRename(sess.id);
+                                  } else if (e.key === 'Escape') {
+                                    setRenamingId(null);
+                                  }
+                                }}
+                              />
+                            ) : (
+                              <>
+                                <span className="history-item-title" title={sess.title}>
+                                  {sess.title}
+                                </span>
+                                <span className="history-item-actions">
+                                  <button
+                                    type="button"
+                                    className="history-item-del"
+                                    title={t('renameSessionTooltip')}
+                                    aria-label={t('renameSessionTooltip')}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setRenamingId(sess.id);
+                                      setRenameDraft(sess.title);
+                                    }}
+                                  >
+                                    <Pencil size={12} strokeWidth={1.55} />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="history-item-del"
+                                    title={t('deleteSessionTooltip')}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      onRequestDeleteSession(sess.id);
+                                    }}
+                                    aria-label={t('deleteSessionTooltip')}
+                                  >
+                                    <Trash2 size={13} strokeWidth={1.5} />
+                                  </button>
+                                </span>
+                              </>
+                            )}
                           </div>
                         ))
                       )}
@@ -310,193 +553,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
         )}
       </div>
 
-      {/* Item 2: Bottom Account Bar + State-Driven Drop-up Popover */}
-      <div className="sidebar-account-wrap" ref={accountWrapRef}>
-        {accountOpen && (
-          <div className="popover-menu drop-up-popover" role="menu">
-            {/* Show identity header & divider ONLY when signed in; remove completely when unauthenticated */}
-            {signedIn && (
-              <>
-                <div className="popover-header-muted">
-                  {settings.account.displayName}
-                  {settings.account.email ? ` · ${settings.account.email}` : ''}
-                </div>
-                <div className="popover-divider" />
-              </>
-            )}
-
-            <button
-              className="popover-item"
-              role="menuitem"
-              onMouseEnter={() => setActiveSubmenu(null)}
-              onClick={() => {
-                setAccountOpen(false);
-                onOpenSettings();
-              }}
-            >
-              <span className="popover-item-left">
-                <BrandSettingsIcon size={15} strokeWidth={1.65} />
-                <span>{t('settings')}</span>
-              </span>
-              <span className="shortcut-hint">Ctrl+,</span>
-            </button>
-
-            <div style={{ position: 'relative' }} onMouseEnter={() => setActiveSubmenu('theme')}>
-              <button className="popover-item" role="menuitem">
-                <span className="popover-item-left">
-                  {settings.appearance.theme === 'dark' ? (
-                    <Moon size={15} strokeWidth={1.5} />
-                  ) : (
-                    <Sun size={15} strokeWidth={1.5} />
-                  )}
-                  <span>{t('theme')}</span>
-                </span>
-                <span className="popover-item-right">
-                  <span>
-                    {settings.appearance.theme === 'light'
-                      ? t('themeLight')
-                      : settings.appearance.theme === 'dark'
-                        ? t('themeDark')
-                        : t('themeSystem')}
-                  </span>
-                  <ChevronRight size={14} strokeWidth={1.5} />
-                </span>
-              </button>
-
-              {activeSubmenu === 'theme' && (
-                <div className="submenu-flyout" role="menu">
-                  {(
-                    [
-                      { id: 'light', label: t('themeLightMode'), icon: Sun },
-                      { id: 'dark', label: t('themeDarkMode'), icon: Moon },
-                      { id: 'system', label: t('themeSystem'), icon: Monitor },
-                    ] as const
-                  ).map((opt) => {
-                    const Icon = opt.icon;
-                    return (
-                      <button
-                        key={opt.id}
-                        className="popover-item"
-                        onClick={() => {
-                          onPatchSettings({
-                            appearance: { ...settings.appearance, theme: opt.id },
-                          });
-                          setAccountOpen(false);
-                          setActiveSubmenu(null);
-                        }}
-                      >
-                        <span className="popover-item-left">
-                          <Icon size={14} strokeWidth={1.5} />
-                          <span>{opt.label}</span>
-                        </span>
-                        {settings.appearance.theme === opt.id && (
-                          <Check size={14} strokeWidth={1.8} />
-                        )}
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-
-            <div style={{ position: 'relative' }} onMouseEnter={() => setActiveSubmenu('lang')}>
-              <button className="popover-item" role="menuitem">
-                <span className="popover-item-left">
-                  <Globe size={15} strokeWidth={1.5} />
-                  <span>{t('language')}</span>
-                </span>
-                <span className="popover-item-right">
-                  <span>{settings.account.language === 'zh-CN' ? t('langZh') : t('langEn')}</span>
-                  <ChevronRight size={14} strokeWidth={1.5} />
-                </span>
-              </button>
-
-              {activeSubmenu === 'lang' && (
-                <div className="submenu-flyout" role="menu">
-                  {(
-                    [
-                      { id: 'zh-CN', label: t('langZh') },
-                      { id: 'en-US', label: t('langEn') },
-                    ] as const
-                  ).map((opt) => (
-                    <button
-                      key={opt.id}
-                      className="popover-item"
-                      onClick={() => {
-                        onPatchSettings({
-                          account: { ...settings.account, language: opt.id },
-                        });
-                        setAccountOpen(false);
-                        setActiveSubmenu(null);
-                      }}
-                    >
-                      <span>{opt.label}</span>
-                      {settings.account.language === opt.id && (
-                        <Check size={14} strokeWidth={1.8} />
-                      )}
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            <div className="popover-divider" />
-
-            {signedIn ? (
-              <button
-                className="popover-item danger"
-                role="menuitem"
-                onMouseEnter={() => setActiveSubmenu(null)}
-                onClick={() => {
-                  setAccountOpen(false);
-                  onSignOut();
-                }}
-              >
-                <span className="popover-item-left">
-                  <BrandSignOutIcon size={15} strokeWidth={1.65} />
-                  <span>{t('signOut')}</span>
-                </span>
-              </button>
-            ) : (
-              <button
-                className="popover-item"
-                role="menuitem"
-                onMouseEnter={() => setActiveSubmenu(null)}
-                onClick={() => {
-                  setAccountOpen(false);
-                  onOpenSignIn();
-                }}
-              >
-                <span className="popover-item-left">
-                  <BrandSignInIcon size={15} strokeWidth={1.65} />
-                  <span>{t('signIn')}</span>
-                </span>
-              </button>
-            )}
-          </div>
-        )}
-
+      {/* Direct Pinned Settings Footer */}
+      <div className="sidebar-footer-wrap">
         <button
-          className={`account-trigger ${accountOpen ? 'open' : ''}`}
-          aria-haspopup="menu"
-          aria-expanded={accountOpen}
-          onClick={() => setAccountOpen((v) => !v)}
+          type="button"
+          className="sidebar-settings-btn"
+          title={`${t('settings')} (Ctrl+,)`}
+          onClick={onOpenSettings}
         >
-          {signedIn ? (
-            <span className="initials-avatar">
-              {avatarChar || 'U'}
-            </span>
-          ) : (
-            <span className="initials-avatar guest">
-              <BrandAccountIcon size={14} strokeWidth={1.65} />
-            </span>
-          )}
-          <span className="account-name">{displayLabel}</span>
-          <ChevronDown
-            size={14}
-            strokeWidth={1.5}
-            className={`caret-rotate ${accountOpen ? 'inverted' : ''}`}
-          />
+          <BrandSettingsIcon size={16} strokeWidth={1.65} />
+          <span>{t('settings')}</span>
         </button>
       </div>
     </aside>

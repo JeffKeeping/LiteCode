@@ -39,7 +39,14 @@ export class ContentAddressedAttachmentStore {
 
   put(
     data: Buffer,
-    info: { name: string; mimeType: string; width?: number; height?: number }
+    info: {
+      name: string;
+      mimeType: string;
+      width?: number;
+      height?: number;
+      kind?: 'image' | 'video' | 'document';
+      localPath?: string;
+    }
   ): AttachmentMeta {
     const sha256 = crypto.createHash('sha256').update(data).digest('hex');
     const id = `att_${sha256.slice(0, 16)}`;
@@ -58,10 +65,20 @@ export class ContentAddressedAttachmentStore {
       width: info.width,
       height: info.height,
       relativePath: path.join(sha256.slice(0, 2), sha256),
+      kind: info.kind,
+      localPath: info.localPath,
     };
     this.metaMap.set(id, meta);
     this.saveIndex();
     return meta;
+  }
+
+  getFullPath(id: string): string | undefined {
+    const meta = this.metaMap.get(id);
+    if (!meta) return undefined;
+    if (meta.localPath && fs.existsSync(meta.localPath)) return meta.localPath;
+    const fullPath = path.join(this.rootDir, meta.relativePath);
+    return fs.existsSync(fullPath) ? fullPath : undefined;
   }
 
   getMeta(id: string): AttachmentMeta | undefined {

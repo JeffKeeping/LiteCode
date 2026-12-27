@@ -11,13 +11,54 @@ import type {
   SandboxMode,
 } from './types.js';
 
+/**
+ * Cross-platform existence check that properly handles Windows Store App Execution Aliases
+ * (0-byte IO_REPARSE_TAG_APPEXECLINK reparse points under %LOCALAPPDATA%\Microsoft\WindowsApps),
+ * where Node.js fs.existsSync() / fs.statSync() return false/ENOENT even though the alias executes cleanly.
+ */
+function executableExistsOnHost(filePath: string): boolean {
+  if (!filePath) return false;
+  if (fs.existsSync(filePath)) return true;
+  if (process.platform === 'win32') {
+    try {
+      fs.lstatSync(filePath);
+      return true;
+    } catch {
+      try {
+        const dir = path.dirname(filePath);
+        const base = path.basename(filePath).toLowerCase();
+        if (fs.existsSync(dir)) {
+          return fs.readdirSync(dir).some((entry) => entry.toLowerCase() === base);
+        }
+      } catch {
+        // ignore unreadable parent directory
+      }
+    }
+  }
+  return false;
+}
+
+function probeInEnvPath(binaryName: string): string | null {
+  const rawPath = process.env.PATH || process.env.Path || '';
+  const sep = process.platform === 'win32' ? ';' : ':';
+  for (const seg of rawPath.split(sep)) {
+    const dir = seg.trim().replace(/^"|"$/g, '');
+    if (!dir) continue;
+    const candidate = path.join(dir, binaryName);
+    if (executableExistsOnHost(candidate)) return candidate;
+  }
+  return null;
+}
+
 function probeExecutable(candidates: string[]): string | null {
   for (const candidate of candidates) {
     if (!candidate) continue;
     if (path.isAbsolute(candidate)) {
-      if (fs.existsSync(candidate)) return candidate;
+      if (executableExistsOnHost(candidate)) return candidate;
       continue;
     }
+    const fromEnvPath = probeInEnvPath(candidate);
+    if (fromEnvPath) return fromEnvPath;
     try {
       const cmd = process.platform === 'win32' ? 'where.exe' : 'which';
       const out = execFileSync(cmd, [candidate], {
@@ -27,12 +68,145 @@ function probeExecutable(candidates: string[]): string | null {
         timeout: 2000,
       }).trim();
       const firstLine = out.split(/\r?\n/).find((l) => l.trim().length > 0)?.trim();
-      if (firstLine && fs.existsSync(firstLine)) return firstLine;
+      if (firstLine && executableExistsOnHost(firstLine)) return firstLine;
     } catch {
       // candidate not found in PATH
     }
   }
   return null;
+}
+
+function scanPowerShellVersionDirs(parentDir: string): string[] {
+  const found: string[] = [];
+  if (!parentDir || !fs.existsSync(parentDir)) return found;
+  try {
+    const entries = fs
+      .readdirSync(parentDir, { withFileTypes: true })
+      .filter((d) => d.isDirectory())
+      .map((d) => d.name)
+      .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+    for (const sub of entries) {
+      const exe = path.join(parentDir, sub, 'pwsh.exe');
+      if (executableExistsOnHost(exe)) {
+        found.push(exe);
+      }
+    }
+  } catch {
+    // ignore permission errors
+  }
+  return found;
+}
+
+function probePwshFromWindowsRegistry(): string | null {
+  if (process.platform !== 'win32') return null;
+
+  // Strategy 3a: HKLM/HKCU PowerShellCore\InstalledVersions -> InstallDir
+  const regRoots = [
+    'HKLM\\SOFTWARE\\Microsoft\\PowerShellCore\\InstalledVersions',
+    'HKCU\\SOFTWARE\\Microsoft\\PowerShellCore\\InstalledVersions',
+  ];
+  for (const key of regRoots) {
+    try {
+      const out = execFileSync('reg.exe', ['query', key, '/s', '/v', 'InstallDir'], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        windowsHide: true,
+        timeout: 2000,
+      });
+      for (const line of out.split(/\r?\n/)) {
+        const m = line.match(/InstallDir\s+REG_(?:EXPAND_)?SZ\s+(.+)$/i);
+        if (!m) continue;
+        const dir = m[1]!.trim();
+        const exe = path.join(dir, 'pwsh.exe');
+        if (executableExistsOnHost(exe)) return exe;
+      }
+    } catch {
+      // registry key absent
+    }
+  }
+
+  // Strategy 3b: App Paths\pwsh.exe default value
+  try {
+    const out = execFileSync(
+      'reg.exe',
+      ['query', 'HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\pwsh.exe', '/ve'],
+      {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        windowsHide: true,
+        timeout: 2000,
+      }
+    );
+    for (const line of out.split(/\r?\n/)) {
+      const m = line.match(/REG_(?:EXPAND_)?SZ\s+(.+)$/i);
+      if (!m) continue;
+      const exe = m[1]!.trim().replace(/^"|"$/g, '');
+      if (executableExistsOnHost(exe)) return exe;
+    }
+  } catch {
+    // App Paths key absent
+  }
+
+  return null;
+}
+
+/**
+ * Multi-strategy PowerShell 7 (pwsh.exe) discovery on Windows:
+ * 1) Standard MSI 64-bit / 32-bit versioned directories (Program Files\PowerShell\7*)
+ * 2) Windows Registry InstallDir & App Paths fallback
+ * 3) PATH / where.exe lookup (including Store AppExecLink reparse points)
+ * 4) Microsoft Store WindowsApps alias + Scoop + Winget + .NET global tools fallback
+ */
+export function discoverWindowsPwsh(): string | null {
+  if (process.platform !== 'win32') return null;
+
+  const programFiles = process.env.ProgramFiles || 'C:\\Program Files';
+  const programFilesX86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
+  const localAppData = process.env.LOCALAPPDATA || '';
+  const userProfile = process.env.USERPROFILE || os.homedir();
+
+  const standardMsiCandidates = [
+    path.join(programFiles, 'PowerShell', '7', 'pwsh.exe'),
+    ...scanPowerShellVersionDirs(path.join(programFiles, 'PowerShell')),
+    path.join(programFilesX86, 'PowerShell', '7', 'pwsh.exe'),
+    ...scanPowerShellVersionDirs(path.join(programFilesX86, 'PowerShell')),
+  ];
+
+  const msiHit = probeExecutable(standardMsiCandidates);
+  if (msiHit) return msiHit;
+
+  const regHit = probePwshFromWindowsRegistry();
+  if (regHit) return regHit;
+
+  const storeAliasCandidates: string[] = [];
+  if (localAppData) {
+    const winAppsDir = path.join(localAppData, 'Microsoft', 'WindowsApps');
+    storeAliasCandidates.push(path.join(winAppsDir, 'pwsh.exe'));
+    try {
+      if (fs.existsSync(winAppsDir)) {
+        for (const entry of fs.readdirSync(winAppsDir, { withFileTypes: true })) {
+          if (entry.isDirectory() && /^Microsoft\.PowerShell/i.test(entry.name)) {
+            storeAliasCandidates.push(path.join(winAppsDir, entry.name, 'pwsh.exe'));
+          }
+        }
+      }
+    } catch {
+      // ignore unreadable WindowsApps
+    }
+  }
+
+  const fallbackCandidates = [
+    'pwsh.exe',
+    'pwsh',
+    ...storeAliasCandidates,
+    userProfile ? path.join(userProfile, 'scoop', 'shims', 'pwsh.exe') : '',
+    userProfile ? path.join(userProfile, 'scoop', 'apps', 'pwsh', 'current', 'pwsh.exe') : '',
+    userProfile ? path.join(userProfile, '.dotnet', 'tools', 'pwsh.exe') : '',
+    localAppData ? path.join(localAppData, 'Microsoft', 'WinGet', 'Links', 'pwsh.exe') : '',
+    localAppData ? path.join(localAppData, 'Programs', 'PowerShell', '7', 'pwsh.exe') : '',
+  ];
+
+  return probeExecutable(fallbackCandidates);
 }
 
 /**
@@ -46,15 +220,9 @@ export function detectAvailableTerminals(): DetectedTerminal[] {
   if (process.platform === 'win32') {
     const programFiles = process.env.ProgramFiles || 'C:\\Program Files';
     const programFilesX86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
-    const localAppData = process.env.LOCALAPPDATA || '';
     const systemRoot = process.env.SystemRoot || 'C:\\Windows';
 
-    const pwshExe = probeExecutable([
-      path.join(programFiles, 'PowerShell', '7', 'pwsh.exe'),
-      path.join(programFiles, 'PowerShell', '7-preview', 'pwsh.exe'),
-      localAppData ? path.join(localAppData, 'Microsoft', 'WindowsApps', 'pwsh.exe') : '',
-      'pwsh.exe',
-    ]);
+    const pwshExe = discoverWindowsPwsh();
     if (pwshExe) {
       results.push({
         id: 'pwsh',

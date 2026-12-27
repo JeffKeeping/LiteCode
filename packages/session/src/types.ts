@@ -37,6 +37,10 @@ export interface AttachmentMeta {
   width?: number;
   height?: number;
   relativePath: string;
+  kind?: 'image' | 'video' | 'document';
+  localPath?: string;
+  mediaUrl?: string;
+  previewDataUrl?: string;
 }
 
 export interface SessionEvent<TPayload extends Record<string, unknown> = Record<string, unknown>> {
@@ -59,6 +63,7 @@ export interface SessionMetadata {
   createdAt: number;
   updatedAt: number;
   blank: boolean;
+  userRenamed?: boolean;
   messageCount: number;
   lastPreview: string;
   providerId?: string;
