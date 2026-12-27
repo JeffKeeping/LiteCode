@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronDown, ChevronRight, ChevronUp } from 'lucide-react';
+import { ChevronDown, ChevronRight } from 'lucide-react';
 import {
   BrandCodeFileIcon,
   BrandDocFileIcon,
@@ -16,6 +16,7 @@ import {
 import { useI18n, type Locale } from '../i18n';
 import type { ToolCallCardView, ToolResultCardView } from '../types';
 import type { DiffDrawerTarget } from './DiffInspectorDrawer';
+import type { LightboxMediaItem } from './MediaLightbox';
 import { ErrorBoundary } from './ErrorBoundary';
 
 export type TimelineStepItem =
@@ -34,6 +35,11 @@ export type TimelineStepItem =
       callCard?: ToolCallCardView;
       resultCard?: ToolResultCardView;
       pending?: boolean;
+      /** Round-16 Item 3: Live streaming byte volume while file arguments are still arriving */
+      liveBytesWritten?: number;
+      liveAddedLines?: number;
+      liveRemovedLines?: number;
+      liveCreated?: boolean;
       timestamp?: number;
     };
 
@@ -84,9 +90,13 @@ function isImageReadStep(step: Extract<TimelineStepItem, { kind: 'tool' }>): boo
 }
 
 function isCreatedFileStep(step: Extract<TimelineStepItem, { kind: 'tool' }>): boolean {
+  if (step.toolName === 'create_file') return true;
   if (step.toolName !== 'write_file') return false;
   if (typeof step.resultCard?.meta?.created === 'boolean') {
     return step.resultCard.meta.created;
+  }
+  if (typeof step.liveCreated === 'boolean') {
+    return step.liveCreated;
   }
   const before = safeText(step.resultCard?.before);
   return !before;
@@ -190,10 +200,16 @@ function formatCompactDuration(ms: number): string {
   return `${mins}m ${String(secs).padStart(2, '0')}s`;
 }
 
+function formatStreamingSizeKb(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '';
+  const kb = bytes < 1024 ? 1 : Math.max(1, Math.round(bytes / 1024));
+  return `${kb} KB`;
+}
+
 function classifyMasterBucket(item: TimelineStepItem): MasterSummaryBucket {
   if (item.kind === 'thinking') return 'thinking';
   const kind = item.resultCard?.kind ?? item.callCard?.kind;
-  if (item.toolName === 'write_file') {
+  if (item.toolName === 'write_file' || item.toolName === 'create_file') {
     return isCreatedFileStep(item) ? 'create' : 'edit';
   }
   if (item.toolName === 'edit_file' || kind === 'diff') return 'edit';
@@ -328,6 +344,35 @@ const ThinkingDetailViewport: React.FC<{
 });
 
 /**
+ * Round-18 Section 3(1): Interruptible CSS Grid Nested Accordion (`0fr` <-> `1fr`, 220ms).
+ * Unmounts heavy inner DOM cleanly after collapse finishes so idle memory & DOM stay minimal.
+ */
+const SmoothAccordion: React.FC<{
+  open: boolean;
+  className?: string;
+  children: React.ReactNode;
+}> = ({ open, className, children }) => {
+  const [rendered, setRendered] = useState(open);
+
+  useEffect(() => {
+    if (open) {
+      setRendered(true);
+      return;
+    }
+    const timer = setTimeout(() => setRendered(false), 240);
+    return () => clearTimeout(timer);
+  }, [open]);
+
+  if (!rendered && !open) return null;
+
+  return (
+    <div className={`accordion-grid ${open ? 'open' : 'closed'} ${className ?? ''}`}>
+      <div className="accordion-grid-inner">{children}</div>
+    </div>
+  );
+};
+
+/**
  * Round-10 Item 1: Clean Verb-First Typed Action Row
  * Uniform inline layout: `[Semantic Verb] + [File-Type / Action Micro-Icon] + [Target] + [Metadata / >]`
  */
@@ -335,10 +380,24 @@ const TimelineRowInner: React.FC<{
   item: TimelineStepItem;
   onOpenFilePreview?: (filePath: string) => void;
   onOpenDiffDrawer?: (target: DiffDrawerTarget) => void;
-}> = React.memo(({ item, onOpenFilePreview, onOpenDiffDrawer }) => {
+  onOpenMediaLightbox?: (item: LightboxMediaItem) => void;
+}> = React.memo(({ item, onOpenFilePreview, onOpenDiffDrawer, onOpenMediaLightbox }) => {
   const { locale, t } = useI18n();
   const [expanded, setExpanded] = useState(false);
   const [cmdCopied, setCmdCopied] = useState(false);
+  const wasPendingRef = useRef<boolean>(item.kind === 'tool' ? Boolean(item.pending) : false);
+  const [justSettled, setJustSettled] = useState(false);
+
+  const isToolPending = item.kind === 'tool' ? Boolean(item.pending) : false;
+  useEffect(() => {
+    if (wasPendingRef.current && !isToolPending) {
+      setJustSettled(true);
+      const timer = setTimeout(() => setJustSettled(false), 320);
+      wasPendingRef.current = false;
+      return () => clearTimeout(timer);
+    }
+    wasPendingRef.current = isToolPending;
+  }, [isToolPending]);
 
   if (item.kind === 'thinking') {
     const body = safeText(item.text);
@@ -365,7 +424,9 @@ const TimelineRowInner: React.FC<{
             className={`timeline-row-chevron ${expanded ? 'open' : ''}`}
           />
         </button>
-        {expanded && <ThinkingDetailViewport text={body} streaming={Boolean(item.streaming)} />}
+        <SmoothAccordion open={expanded}>
+          <ThinkingDetailViewport text={body} streaming={Boolean(item.streaming)} />
+        </SmoothAccordion>
       </div>
     );
   }
@@ -375,7 +436,10 @@ const TimelineRowInner: React.FC<{
   const cardKind = item.resultCard?.kind ?? item.callCard?.kind;
 
   const isEditOrCreate =
-    item.toolName === 'edit_file' || item.toolName === 'write_file' || cardKind === 'diff';
+    item.toolName === 'edit_file' ||
+    item.toolName === 'write_file' ||
+    item.toolName === 'create_file' ||
+    cardKind === 'diff';
   const isCommand =
     item.toolName === 'run_shell' || item.toolName === 'run_code' || cardKind === 'terminal';
   const isImageAnalyze = isImageReadStep(item);
@@ -471,11 +535,11 @@ const TimelineRowInner: React.FC<{
             setExpanded((v) => !v);
           }}
         >
-          {expanded ? (
-            <ChevronUp size={13} strokeWidth={1.75} className="terminal-toggle-chevron" />
-          ) : (
-            <ChevronRight size={13} strokeWidth={1.75} className="terminal-toggle-chevron" />
-          )}
+          <ChevronRight
+            size={13}
+            strokeWidth={1.75}
+            className={`terminal-toggle-chevron timeline-row-chevron ${expanded ? 'open' : ''}`}
+          />
           <span className="timeline-verb">{t('verbRunCommandCard')}</span>
           <span className="terminal-header-sep">·</span>
           <span className="terminal-header-summary">{cmdSummary}</span>
@@ -489,8 +553,8 @@ const TimelineRowInner: React.FC<{
           </span>
         </button>
 
-        {/* Round-11 Item 3: Two-Zone Rounded Terminal Card with Conditional Hairline Divider */}
-        {expanded && (
+        {/* Round-11 Item 3 + Round-18 Section 3(1): Smooth Grid Accordion Terminal Card */}
+        <SmoothAccordion open={expanded}>
           <div className="terminal-exec-card">
             <div className="terminal-card-cmd-zone">
               <div className="terminal-card-top">
@@ -531,7 +595,7 @@ const TimelineRowInner: React.FC<{
               </div>
             )}
           </div>
-        )}
+        </SmoothAccordion>
       </div>
     );
   } else if (item.toolName.startsWith('mcp__')) {
@@ -541,7 +605,14 @@ const TimelineRowInner: React.FC<{
 
   let addedLines: number | undefined = item.resultCard?.addedLines;
   let removedLines: number | undefined = item.resultCard?.removedLines;
-  if (isEditOrCreate && item.resultCard && addedLines === undefined && removedLines === undefined) {
+  const isLiveStreamingEdit =
+    isEditOrCreate &&
+    Boolean(item.pending) &&
+    typeof item.liveBytesWritten === 'number';
+  const liveSizeLabel = isLiveStreamingEdit
+    ? formatStreamingSizeKb(item.liveBytesWritten ?? 0)
+    : '';
+  if (!isLiveStreamingEdit && isEditOrCreate && item.resultCard && addedLines === undefined && removedLines === undefined) {
     const est = estimateFallbackDiffLines(item.resultCard.before, item.resultCard.after);
     addedLines = est.added;
     removedLines = est.removed;
@@ -552,10 +623,32 @@ const TimelineRowInner: React.FC<{
   const stdoutText = safeText(item.resultCard?.stdout);
   const stderrText = safeText(item.resultCard?.stderr);
 
+  const captureMediaUrl =
+    typeof item.resultCard?.meta?.captureMediaUrl === 'string' &&
+    item.resultCard.meta.captureMediaUrl.length > 0
+      ? item.resultCard.meta.captureMediaUrl
+      : '';
+  const captureLocalPath =
+    typeof item.resultCard?.meta?.captureLocalPath === 'string'
+      ? item.resultCard.meta.captureLocalPath
+      : undefined;
+  const captureMimeType =
+    typeof item.resultCard?.meta?.captureMimeType === 'string'
+      ? item.resultCard.meta.captureMimeType
+      : 'image/jpeg';
+  const captureAttachmentId =
+    typeof item.resultCard?.meta?.captureAttachmentId === 'string'
+      ? item.resultCard.meta.captureAttachmentId
+      : item.id;
+
   const isFilePreviewClickable = Boolean(rawFilePath && onOpenFilePreview && (isFileRead || isImageAnalyze));
 
   const triggerDiffDrawer = () => {
-    if (!onOpenDiffDrawer) return;
+    if (!onOpenDiffDrawer || item.pending) return;
+    const deferredEventId =
+      typeof item.resultCard?.meta?.deferredDiffEventId === 'string'
+        ? item.resultCard.meta.deferredDiffEventId
+        : undefined;
     onOpenDiffDrawer({
       filePath: rawFilePath ?? targetText,
       displayName: targetText,
@@ -563,6 +656,7 @@ const TimelineRowInner: React.FC<{
       after: afterText,
       addedLines,
       removedLines,
+      deferredDiffEventId: deferredEventId,
     });
   };
 
@@ -621,8 +715,12 @@ const TimelineRowInner: React.FC<{
 
         {inlineMeta && <span className="timeline-inline-meta">{inlineMeta}</span>}
 
+        {isEditOrCreate && isLiveStreamingEdit && liveSizeLabel && (
+          <span className="streaming-size-badge">{liveSizeLabel}</span>
+        )}
+
         {isEditOrCreate && !item.pending && status === 'ok' && (
-          <span className="diff-delta-group inline-diff-delta">
+          <span className={`diff-delta-group inline-diff-delta ${justSettled ? 'settled' : ''}`}>
             <span className="diff-delta-add">+{addedLines ?? 0}</span>
             <span className="diff-delta-del">-{removedLines ?? 0}</span>
           </span>
@@ -645,43 +743,79 @@ const TimelineRowInner: React.FC<{
         </span>
       </div>
 
-      {!isEditOrCreate && expanded && (
-        <div className="timeline-detail">
-          {!item.resultCard ? (
-            <div className="muted-note">{t('toolRunning')}...</div>
-          ) : isCommand ? (
-            <div className="timeline-code">
-              {item.callCard?.command && (
-                <div style={{ color: 'var(--text-muted)', marginBottom: 4 }}>
-                  $ {safeText(item.callCard.command)}
-                </div>
-              )}
-              {stdoutText && <PaginatedLogBlock text={stdoutText} />}
-              {stderrText && <PaginatedLogBlock text={stderrText} danger />}
-              {!stdoutText && !stderrText && <div className="muted-note">({t('noOutput')})</div>}
-            </div>
-          ) : Array.isArray(item.resultCard.matches) && item.resultCard.matches.length > 0 ? (
-            <div className="timeline-code">
-              {item.resultCard.matches.slice(0, 60).map((m, i) => (
-                <div key={i}>
-                  {safeText(m.path)}
-                  {m.line ? `:${m.line}` : ''} — {safeText(m.preview)}
-                </div>
-              ))}
-            </div>
-          ) : (
-            <div className="timeline-code">
-              {item.args && Object.keys(item.args).length > 0 && !isFileRead && !isImageAnalyze && (
-                <div style={{ color: 'var(--text-muted)', marginBottom: 6 }}>
-                  {safeText(item.args)}
-                </div>
-              )}
-              <PaginatedLogBlock
-                text={safeText(item.resultCard.content || item.resultCard.summary || t('toolDone'))}
-              />
-            </div>
-          )}
-        </div>
+      {!isEditOrCreate && (
+        <SmoothAccordion open={expanded}>
+          <div className="timeline-detail">
+            {!item.resultCard ? (
+              <div className="muted-note">{t('toolRunning')}...</div>
+            ) : isCommand ? (
+              <div className="timeline-code">
+                {item.callCard?.command && (
+                  <div style={{ color: 'var(--text-muted)', marginBottom: 4 }}>
+                    $ {safeText(item.callCard.command)}
+                  </div>
+                )}
+                {stdoutText && <PaginatedLogBlock text={stdoutText} />}
+                {stderrText && <PaginatedLogBlock text={stderrText} danger />}
+                {!stdoutText && !stderrText && <div className="muted-note">({t('noOutput')})</div>}
+              </div>
+            ) : Array.isArray(item.resultCard.matches) && item.resultCard.matches.length > 0 ? (
+              <div className="timeline-code">
+                {item.resultCard.matches.slice(0, 60).map((m, i) => (
+                  <div key={i}>
+                    {safeText(m.path)}
+                    {m.line ? `:${m.line}` : ''} — {safeText(m.preview)}
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="timeline-code">
+                {item.args &&
+                  Object.keys(item.args).length > 0 &&
+                  !isFileRead &&
+                  !isImageAnalyze &&
+                  !isVisualInspect && (
+                    <div style={{ color: 'var(--text-muted)', marginBottom: 6 }}>
+                      {safeText(item.args)}
+                    </div>
+                  )}
+                <PaginatedLogBlock
+                  text={safeText(item.resultCard.content || item.resultCard.summary || t('toolDone'))}
+                />
+                {/* Round-15 Item 2: Embedded clickable screenshot thumbnail for preview_page_capture */}
+                {isVisualInspect && captureMediaUrl && (
+                  <div className="capture-preview-wrap">
+                    <button
+                      type="button"
+                      className="capture-preview-thumb-btn"
+                      title={t('captureZoomHint')}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onOpenMediaLightbox?.({
+                          id: captureAttachmentId,
+                          name: `${targetText} (${item.resultCard?.meta?.width ?? 1280}x${item.resultCard?.meta?.height ?? 800})`,
+                          kind: 'image',
+                          src: captureMediaUrl,
+                          mimeType: captureMimeType,
+                          localPath: captureLocalPath,
+                          mediaUrl: captureMediaUrl,
+                        });
+                      }}
+                    >
+                      <img
+                        src={captureMediaUrl}
+                        alt={targetText}
+                        loading="lazy"
+                        className="capture-preview-thumb-img"
+                      />
+                      <span className="capture-preview-zoom-pill">{t('captureZoomHint')}</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </SmoothAccordion>
       )}
     </div>
   );
@@ -697,9 +831,11 @@ export const ExecutionTimeline: React.FC<{
   items: TimelineStepItem[];
   durationMs?: number | null;
   turnRunning?: boolean;
+  freshReply?: boolean;
   onOpenFilePreview?: (filePath: string) => void;
   onOpenDiffDrawer?: (target: DiffDrawerTarget) => void;
-}> = React.memo(({ items, durationMs, turnRunning, onOpenFilePreview, onOpenDiffDrawer }) => {
+  onOpenMediaLightbox?: (item: LightboxMediaItem) => void;
+}> = React.memo(({ items, durationMs, turnRunning, freshReply, onOpenFilePreview, onOpenDiffDrawer, onOpenMediaLightbox }) => {
   const { locale, t } = useI18n();
 
   const nonEmpty = useMemo(
@@ -726,11 +862,12 @@ export const ExecutionTimeline: React.FC<{
       } else {
         if (item.pending) hasLiveStep = true;
         const kind = item.resultCard?.kind ?? item.callCard?.kind;
-        if (
-          (item.toolName === 'edit_file' || item.toolName === 'write_file' || kind === 'diff') &&
-          item.resultCard &&
-          item.resultCard.status === 'ok'
-        ) {
+        const isEditTool =
+          item.toolName === 'edit_file' ||
+          item.toolName === 'write_file' ||
+          item.toolName === 'create_file' ||
+          kind === 'diff';
+        if (isEditTool && item.resultCard && item.resultCard.status === 'ok') {
           hasEdits = true;
           if (item.resultCard.addedLines !== undefined || item.resultCard.removedLines !== undefined) {
             totalAdded += item.resultCard.addedLines ?? 0;
@@ -803,7 +940,9 @@ export const ExecutionTimeline: React.FC<{
     : `${t('masterDonePrefix')}${joinedVerbs}`;
 
   return (
-    <div className={`master-timeline-group ${masterExpanded ? 'expanded' : 'collapsed'}`}>
+    <div
+      className={`master-timeline-group ${masterExpanded ? 'expanded' : 'collapsed'} ${freshReply ? 'fresh-reply' : ''}`}
+    >
       <button
         type="button"
         className="master-timeline-header verb-first-master"
@@ -840,7 +979,7 @@ export const ExecutionTimeline: React.FC<{
         </span>
       </button>
 
-      {masterExpanded && (
+      <SmoothAccordion open={masterExpanded}>
         <div className="master-timeline-body">
           <div className="execution-timeline">
             {nonEmpty.map((item) => (
@@ -849,12 +988,13 @@ export const ExecutionTimeline: React.FC<{
                   item={item}
                   onOpenFilePreview={onOpenFilePreview}
                   onOpenDiffDrawer={onOpenDiffDrawer}
+                  onOpenMediaLightbox={onOpenMediaLightbox}
                 />
               </ErrorBoundary>
             ))}
           </div>
         </div>
-      )}
+      </SmoothAccordion>
     </div>
   );
 });

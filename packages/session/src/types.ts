@@ -69,7 +69,7 @@ export interface SessionMetadata {
   providerId?: string;
   modelId?: string;
   reasoningEffort?: string;
-  permissionPreset?: 'review' | 'full' | 'custom';
+  permissionPreset?: 'strict' | 'review' | 'full' | 'custom';
   toolMode?: 'native' | 'code' | 'both';
 }
 
@@ -103,4 +103,12 @@ export interface WorkspaceSessionGroup {
   label: string;
   workspacePath: string | null;
   sessions: SessionMetadata[];
+}
+
+export interface TurnOutlineItem {
+  id: string;
+  seq: number;
+  index: number;
+  summary: string;
+  timestamp: number;
 }

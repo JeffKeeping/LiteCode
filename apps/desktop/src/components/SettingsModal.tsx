@@ -1,5 +1,6 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  BarChart3,
   ChevronDown,
   Plus,
   RefreshCw,
@@ -8,18 +9,20 @@ import {
 } from 'lucide-react';
 import {
   BrandAppearanceIcon,
-  BrandMemorySkillsIcon,
   BrandModelCoreIcon,
   BrandSettingsIcon,
   BrandStepSearchIcon,
   BrandToolsOrchestrationIcon,
 } from './BrandIcons';
+import { CustomSelect } from './CustomSelect';
+import { UsageAnalyticsPanel } from './UsageAnalyticsPanel';
 import { useI18n, type I18nKey } from '../i18n';
 import type {
   DetectedTerminal,
   InputModality,
   LiteAgentSettings,
   ProviderRouteConfig,
+  UsageAnalyticsSummary,
 } from '../types';
 import { slotRegistry } from '../slot-registry';
 
@@ -27,7 +30,7 @@ export type SettingsSectionId =
   | 'appearance'
   | 'models'
   | 'tools'
-  | 'memory';
+  | 'usage';
 
 interface SettingsModalProps {
   open: boolean;
@@ -80,6 +83,7 @@ interface SettingsModalProps {
     }>;
     error?: string;
   }>;
+  onFetchUsageAnalytics?: () => Promise<UsageAnalyticsSummary>;
 }
 
 const RAIL_GROUPS: Array<
@@ -91,7 +95,7 @@ const RAIL_GROUPS: Array<
   [
     { id: 'models', labelKey: 'settingsModels', icon: BrandModelCoreIcon },
     { id: 'tools', labelKey: 'settingsTools', icon: BrandToolsOrchestrationIcon },
-    { id: 'memory', labelKey: 'settingsMemory', icon: BrandMemorySkillsIcon },
+    { id: 'usage', labelKey: 'settingsUsage', icon: BarChart3 },
   ],
 ];
 
@@ -182,16 +186,7 @@ const GhostSelectControl: React.FC<{
   options: Array<{ value: string; label: string }>;
   onChange: (val: string) => void;
 }> = ({ value, options, onChange }) => (
-  <span className="ghost-select-wrap">
-    <select className="ghost-select" value={value} onChange={(e) => onChange(e.target.value)}>
-      {options.map((opt) => (
-        <option key={opt.value} value={opt.value}>
-          {opt.label}
-        </option>
-      ))}
-    </select>
-    <ChevronDown size={13} strokeWidth={1.5} className="ghost-select-chevron" />
-  </span>
+  <CustomSelect value={value} options={options} onChange={onChange} />
 );
 
 const HelpTrigger: React.FC<{ text: string }> = ({ text }) => (
@@ -205,7 +200,7 @@ const HelpTrigger: React.FC<{ text: string }> = ({ text }) => (
 
 interface SettingRowSpec {
   id: string;
-  section: Exclude<SettingsSectionId, 'models'>;
+  section: Exclude<SettingsSectionId, 'models' | 'usage'>;
   label: string;
   keywords: string;
   help?: string;
@@ -698,10 +693,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onUpdateProvider,
   onRemoveProvider,
   onProbeEndpoint,
+  onFetchUsageAnalytics,
 }) => {
   const { t } = useI18n();
+  const [rendered, setRendered] = useState(open);
+  const [closing, setClosing] = useState(false);
+  const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [activeSection, setActiveSection] = useState<SettingsSectionId>(initialSection);
   const [filterQuery, setFilterQuery] = useState('');
+  const [analyticsData, setAnalyticsData] = useState<UsageAnalyticsSummary | null>(null);
+  const [analyticsLoading, setAnalyticsLoading] = useState(false);
 
   const [addPanelOpen, setAddPanelOpen] = useState(false);
   const [addMode, setAddMode] = useState<'third-party' | 'custom'>('third-party');
@@ -717,10 +718,47 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   useEffect(() => {
     if (open) {
+      if (closeTimerRef.current) {
+        clearTimeout(closeTimerRef.current);
+        closeTimerRef.current = null;
+      }
+      setClosing(false);
+      setRendered(true);
       setActiveSection(initialSection);
       setFilterQuery('');
+    } else if (rendered) {
+      setClosing(true);
+      if (closeTimerRef.current) clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = setTimeout(() => {
+        closeTimerRef.current = null;
+        setRendered(false);
+        setClosing(false);
+      }, 145);
     }
-  }, [open, initialSection]);
+  }, [open, initialSection, rendered]);
+
+  useEffect(() => {
+    return () => {
+      if (closeTimerRef.current) clearTimeout(closeTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!open || activeSection !== 'usage' || !onFetchUsageAnalytics) return;
+    let cancelled = false;
+    setAnalyticsLoading(true);
+    void onFetchUsageAnalytics()
+      .then((res) => {
+        if (!cancelled) setAnalyticsData(res);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setAnalyticsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, activeSection, onFetchUsageAnalytics]);
 
   useEffect(() => {
     if (!open) return;
@@ -932,6 +970,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         ),
       },
       {
+        id: 'appearance-reduce-motion',
+        section: 'appearance',
+        label: t('settingReduceMotion'),
+        keywords: `${t('settingReduceMotion')} motion animation reduce`,
+        control: (
+          <ToggleControl
+            checked={Boolean(settings.appearance.reduceMotion)}
+            label={t('settingReduceMotion')}
+            onChange={(v) =>
+              onPatchSettings({ appearance: { ...settings.appearance, reduceMotion: v } })
+            }
+          />
+        ),
+      },
+      {
         id: 'tools-default-terminal',
         section: 'tools',
         label: t('settingDefaultTerminal'),
@@ -969,21 +1022,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         })(),
       },
       {
-        id: 'tools-multiagent',
-        section: 'tools',
-        label: t('settingMultiAgent'),
-        keywords: `${t('settingMultiAgent')} multi agent subagent`,
-        control: (
-          <ToggleControl
-            checked={settings.model.multiAgentEnabled}
-            label={t('settingMultiAgent')}
-            onChange={(v) =>
-              onPatchSettings({ model: { ...settings.model, multiAgentEnabled: v } })
-            }
-          />
-        ),
-      },
-      {
         id: 'tools-parallel-limit',
         section: 'tools',
         label: t('settingParallelLimit'),
@@ -1004,56 +1042,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           />
         ),
       },
-      {
-        id: 'mem-auto-extract',
-        section: 'memory',
-        label: t('settingAutoExtractMem'),
-        keywords: `${t('settingAutoExtractMem')} memory`,
-        control: (
-          <ToggleControl
-            checked={settings.memory.autoExtractMemories}
-            label={t('settingAutoExtractMem')}
-            onChange={(v) =>
-              onPatchSettings({ memory: { ...settings.memory, autoExtractMemories: v } })
-            }
-          />
-        ),
-      },
-      {
-        id: 'mem-autodream',
-        section: 'memory',
-        label: t('settingAutoDream'),
-        keywords: `${t('settingAutoDream')} memory distill`,
-        control: (
-          <ToggleControl
-            checked={settings.memory.autoDreamEnabled}
-            label={t('settingAutoDream')}
-            onChange={(v) =>
-              onPatchSettings({ memory: { ...settings.memory, autoDreamEnabled: v } })
-            }
-          />
-        ),
-      },
-      {
-        id: 'mem-fast-prefetch',
-        section: 'memory',
-        label: t('settingFastPrefetch'),
-        keywords: `${t('settingFastPrefetch')} prefetch`,
-        control: (
-          <ToggleControl
-            checked={settings.memory.fastModelPrefetch}
-            label={t('settingFastPrefetch')}
-            onChange={(v) =>
-              onPatchSettings({ memory: { ...settings.memory, fastModelPrefetch: v } })
-            }
-          />
-        ),
-      },
     ],
     [settings, availableTerminals, onPatchSettings, t]
   );
 
-  if (!open) return null;
+  if (!rendered) return null;
 
   const trimmedQuery = filterQuery.trim().toLowerCase();
   const visibleRows = trimmedQuery
@@ -1062,7 +1055,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           r.label.toLowerCase().includes(trimmedQuery) ||
           r.keywords.toLowerCase().includes(trimmedQuery)
       )
-    : activeSection === 'models'
+    : activeSection === 'models' || activeSection === 'usage'
       ? []
       : allRows.filter((r) => r.section === activeSection);
 
@@ -1072,12 +1065,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     appearance: 'settingsAppearance',
     models: 'settingsModels',
     tools: 'settingsTools',
-    memory: 'settingsMemory',
+    usage: 'settingsUsage',
   };
 
   return (
     <div
       className="modal-scrim"
+      data-state={closing ? 'closing' : 'open'}
       role="dialog"
       aria-modal="true"
       aria-label={t('settings')}
@@ -1138,13 +1132,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </nav>
 
           <div className="settings-detail">
+            <div key={trimmedQuery ? 'search' : activeSection} className="viewport-enter">
             <h3 className="settings-section-title">
               {trimmedQuery
                 ? `${t('settingsFilterResults')} (${visibleRows.length})`
                 : t(sectionTitleKey[activeSection])}
             </h3>
 
-            {!trimmedQuery && activeSection === 'models' ? (
+            {!trimmedQuery && activeSection === 'usage' ? (
+              <UsageAnalyticsPanel data={analyticsData} loading={analyticsLoading} />
+            ) : !trimmedQuery && activeSection === 'models' ? (
               <div>
                 {providers.length === 0 ? (
                   <div className="local-empty-state" style={{ marginBottom: 14 }}>
@@ -1201,17 +1198,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     {addMode === 'third-party' ? (
                       <div className="well-field">
                         <label className="well-field-label">{t('providerSelectLabel')}</label>
-                        <select
-                          className="well-input"
+                        <CustomSelect
+                          fullWidth
                           value={presetKey}
-                          onChange={(e) => selectThirdPartyPreset(e.target.value)}
-                        >
-                          {THIRD_PARTY_PLATFORMS.map((opt) => (
-                            <option key={opt.id} value={opt.id}>
-                              {opt.label}
-                            </option>
-                          ))}
-                        </select>
+                          options={THIRD_PARTY_PLATFORMS.map((opt) => ({
+                            value: opt.id,
+                            label: opt.label,
+                          }))}
+                          onChange={(val) => selectThirdPartyPreset(val)}
+                        />
                       </div>
                     ) : (
                       <>
@@ -1227,16 +1222,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         </div>
                         <div className="well-field">
                           <label className="well-field-label">{t('providerProtocolLabel')}</label>
-                          <select
-                            className="well-input"
+                          <CustomSelect
+                            fullWidth
                             value={customProtocol}
-                            onChange={(e) =>
-                              setCustomProtocol(e.target.value as 'openai' | 'anthropic')
+                            options={[
+                              { value: 'openai', label: t('protocolOpenAI') },
+                              { value: 'anthropic', label: t('protocolAnthropic') },
+                            ]}
+                            onChange={(val) =>
+                              setCustomProtocol(val as 'openai' | 'anthropic')
                             }
-                          >
-                            <option value="openai">{t('protocolOpenAI')}</option>
-                            <option value="anthropic">{t('protocolAnthropic')}</option>
-                          </select>
+                          />
                         </div>
                       </>
                     )}
@@ -1343,6 +1339,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   {slot.render({ settings, onPatchSettings })}
                 </div>
               ))}
+            </div>
           </div>
         </div>
       </div>

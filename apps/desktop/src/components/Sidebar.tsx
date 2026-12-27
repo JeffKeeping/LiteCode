@@ -1,12 +1,15 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  ArrowDown,
   ChevronDown,
   ChevronRight,
   FolderOpen,
   FolderPlus,
+  Loader2,
   PanelLeftClose,
   Pencil,
   Plus,
+  RotateCw,
   Trash2,
   X,
 } from 'lucide-react';
@@ -14,12 +17,11 @@ import { useI18n } from '../i18n';
 import {
   BrandFolderIcon,
   BrandFolderPlusIcon,
-  BrandMemorySkillsIcon,
   BrandSettingsIcon,
   BrandStepSearchIcon,
-  BrandTasksIcon,
 } from './BrandIcons';
 import type {
+  AppUpdateState,
   SearchHit,
   WorkspaceSessionGroup,
 } from '../types';
@@ -27,8 +29,6 @@ import type {
 interface SidebarProps {
   collapsed: boolean;
   onToggleCollapse: () => void;
-  activeView: 'tasks' | 'memory';
-  onChangeView: (v: 'tasks' | 'memory') => void;
   sessionGroups: WorkspaceSessionGroup[];
   activeSessionId: string | null;
   onNewTask: (workspacePath?: string | null) => void;
@@ -40,13 +40,14 @@ interface SidebarProps {
   onUnmountWorkspace: (workspacePath: string) => Promise<void>;
   onSearchSessions: (q: string) => Promise<SearchHit[]>;
   onOpenSettings: () => void;
+  updateState?: AppUpdateState | null;
+  onDownloadUpdate?: () => void;
+  onInstallUpdate?: () => void;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
   collapsed,
   onToggleCollapse,
-  activeView,
-  onChangeView,
   sessionGroups,
   activeSessionId,
   onNewTask,
@@ -58,9 +59,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onUnmountWorkspace,
   onSearchSessions,
   onOpenSettings,
+  updateState,
+  onDownloadUpdate,
+  onInstallUpdate,
 }) => {
   const { t } = useI18n();
-  const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [searchHits, setSearchHits] = useState<SearchHit[]>([]);
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({
@@ -183,70 +186,53 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </button>
       </div>
 
-      {/* Round-8 Item 3: Ghost transparent resting state matching nav items */}
-      <div className="sidebar-section">
-        <button type="button" className="new-task-btn" onClick={() => onNewTask(null)}>
-          <Plus size={16} strokeWidth={1.75} />
+      {/* Unified Top Actions: + 新建任务 + Always-Visible 搜索 Input */}
+      <div className="sidebar-top-actions">
+        <button
+          type="button"
+          className="new-task-btn"
+          onClick={() => {
+            setSearchQuery('');
+            onNewTask(null);
+          }}
+        >
+          <Plus size={15.5} strokeWidth={1.75} />
           <span>{t('newTask')}</span>
         </button>
-      </div>
 
-      {/* Vertical Navigation List */}
-      <nav className="sidebar-nav-list">
-        <button
-          type="button"
-          className={`sidebar-nav-item ${activeView === 'tasks' && !searchOpen ? 'active' : ''}`}
-          onClick={() => {
-            setSearchOpen(false);
-            onChangeView('tasks');
-          }}
-        >
-          <BrandTasksIcon size={16} strokeWidth={1.65} />
-          <span>{t('tasks')}</span>
-        </button>
-        <button
-          type="button"
-          className={`sidebar-nav-item ${searchOpen ? 'active' : ''}`}
-          onClick={() => setSearchOpen((v) => !v)}
-        >
-          <BrandStepSearchIcon size={16} strokeWidth={1.65} />
-          <span>{t('historySearch')}</span>
-        </button>
-        <button
-          type="button"
-          className={`sidebar-nav-item ${activeView === 'memory' ? 'active' : ''}`}
-          onClick={() => {
-            setSearchOpen(false);
-            onChangeView('memory');
-          }}
-        >
-          <BrandMemorySkillsIcon size={16} strokeWidth={1.65} />
-          <span>{t('memoryAndSkills')}</span>
-        </button>
-      </nav>
-
-      {/* Sidebar Search Input */}
-      {searchOpen && (
-        <div className="sidebar-search-wrap">
-          <div className="search-input-container">
-            <BrandStepSearchIcon size={14} strokeWidth={1.65} className="search-input-icon" />
-            <input
-              type="text"
-              className="soft-search-input"
-              aria-label={t('historySearch')}
-              placeholder={t('searchPlaceholder')}
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              autoFocus
-            />
-          </div>
+        <div className="sidebar-search-box">
+          <BrandStepSearchIcon size={14.5} strokeWidth={1.65} className="sidebar-search-icon" />
+          <input
+            type="text"
+            className="sidebar-search-input"
+            aria-label={t('searchPlaceholder')}
+            placeholder={t('searchPlaceholder')}
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape' && searchQuery) {
+                setSearchQuery('');
+              }
+            }}
+          />
+          {searchQuery && (
+            <button
+              type="button"
+              className="sidebar-search-clear"
+              aria-label={t('close')}
+              title={t('close')}
+              onClick={() => setSearchQuery('')}
+            >
+              <X size={13} strokeWidth={1.8} />
+            </button>
+          )}
         </div>
-      )}
+      </div>
 
       <div className="sidebar-hairline" />
 
       {/* Round-11 Item 1: Workspace Primary Section Header + Folder-Plus Trigger */}
-      {!(searchOpen && searchQuery.trim()) && (
+      {!searchQuery.trim() && (
         <div className="sidebar-workspace-header" ref={wsMenuRef}>
           <span className="sidebar-workspace-title">{t('workspaceSection')}</span>
           <button
@@ -357,7 +343,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
       {/* Collapsible Tree Grouping & History List */}
       <div className="sidebar-history">
-        {searchOpen && searchQuery.trim() ? (
+        {searchQuery.trim() ? (
           <div>
             <div className="muted-note" style={{ padding: '0 6px 8px' }}>
               {t('searchResults')} ({searchHits.length})
@@ -368,15 +354,21 @@ export const Sidebar: React.FC<SidebarProps> = ({
               searchHits.map((hit) => (
                 <button
                   type="button"
-                  key={`${hit.sessionId}-${hit.seq}`}
+                  key={hit.sessionId}
                   className={`history-item ${hit.sessionId === activeSessionId ? 'active' : ''}`}
                   onClick={() => {
                     onSelectSession(hit.sessionId);
-                    onChangeView('tasks');
                   }}
                 >
                   <div style={{ minWidth: 0, flex: 1 }}>
-                    <div className="history-item-title">{hit.sessionTitle}</div>
+                    <div className="search-hit-head">
+                      <div className="history-item-title">{hit.sessionTitle}</div>
+                      {(hit.matchCount ?? 0) > 1 && (
+                        <span className="search-hit-count">
+                          {t('searchMatchCount').replace('{count}', String(hit.matchCount))}
+                        </span>
+                      )}
+                    </div>
                     <div
                       className="muted-note"
                       style={{
@@ -467,13 +459,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
                         group.sessions.map((sess) => (
                           <div
                             key={sess.id}
-                            className={`history-item ${sess.id === activeSessionId && activeView === 'tasks' ? 'active' : ''}`}
+                            className={`history-item ${sess.id === activeSessionId ? 'active' : ''}`}
                             role="button"
                             tabIndex={0}
                             onClick={() => {
                               if (renamingId === sess.id) return;
                               onSelectSession(sess.id);
-                              onChangeView('tasks');
                             }}
                             onDoubleClick={(e) => {
                               e.stopPropagation();
@@ -484,7 +475,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
                               if (renamingId === sess.id) return;
                               if (e.key === 'Enter' || e.key === ' ') {
                                 onSelectSession(sess.id);
-                                onChangeView('tasks');
                               }
                             }}
                           >
@@ -553,17 +543,73 @@ export const Sidebar: React.FC<SidebarProps> = ({
         )}
       </div>
 
-      {/* Direct Pinned Settings Footer */}
+      {/* Direct Pinned Settings Footer + Round-13 Conditional Right-Side Update Pill */}
       <div className="sidebar-footer-wrap">
-        <button
-          type="button"
-          className="sidebar-settings-btn"
-          title={`${t('settings')} (Ctrl+,)`}
-          onClick={onOpenSettings}
-        >
-          <BrandSettingsIcon size={16} strokeWidth={1.65} />
-          <span>{t('settings')}</span>
-        </button>
+        <div className="sidebar-footer-row">
+          <button
+            type="button"
+            className="sidebar-settings-btn"
+            title={`${t('settings')} (Ctrl+,)`}
+            onClick={onOpenSettings}
+          >
+            <BrandSettingsIcon size={16} strokeWidth={1.65} />
+            <span>{t('settings')}</span>
+          </button>
+
+          {updateState &&
+            (updateState.status === 'available' ||
+              updateState.status === 'downloading' ||
+              updateState.status === 'ready') && (
+              <button
+                type="button"
+                className={`sidebar-update-pill ${updateState.status}`}
+                disabled={updateState.status === 'downloading'}
+                title={
+                  updateState.status === 'ready'
+                    ? t('updateReadyTooltip').replace('{version}', updateState.latestVersion ?? '')
+                    : updateState.status === 'downloading'
+                      ? t('updateDownloadingTooltip').replace(
+                          '{pct}',
+                          String(updateState.progressPercent ?? 0)
+                        )
+                      : t('updateAvailableTooltip').replace(
+                          '{version}',
+                          updateState.latestVersion ?? ''
+                        )
+                }
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (updateState.status === 'available') {
+                    onDownloadUpdate?.();
+                  } else if (updateState.status === 'ready') {
+                    onInstallUpdate?.();
+                  }
+                }}
+              >
+                {updateState.status === 'downloading' ? (
+                  <>
+                    <Loader2 size={12} strokeWidth={1.9} className="sidebar-update-spin" />
+                    <span>
+                      {t('updateDownloading').replace(
+                        '{pct}',
+                        String(updateState.progressPercent ?? 0)
+                      )}
+                    </span>
+                  </>
+                ) : updateState.status === 'ready' ? (
+                  <>
+                    <RotateCw size={12} strokeWidth={1.85} />
+                    <span>{t('updateRestartNow')}</span>
+                  </>
+                ) : (
+                  <>
+                    <ArrowDown size={12} strokeWidth={1.95} />
+                    <span>{t('updateNewVersion')}</span>
+                  </>
+                )}
+              </button>
+            )}
+        </div>
       </div>
     </aside>
   );

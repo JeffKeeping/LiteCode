@@ -10,6 +10,8 @@ export interface SearchHit {
   snippet: string;
   timestamp: number;
   score: number;
+  /** Round-17 Item 9: Total matching messages aggregated into this deduplicated session card */
+  matchCount?: number;
 }
 
 export interface SearchOptions {
@@ -141,13 +143,14 @@ export class LazyFts5SearchIndex {
           const seen = new Set<string>();
 
           // 1. Active session TEMP table overlay first (priority boost)
+          const rawLimit = Math.max(limit * 8, 120);
           if (options.activeSessionId) {
             const activeRows = this.db
               .prepare(
                 `SELECT session_id, seq, layer, ts, title, snippet(active_session_fts, 5, '[', ']', '...', 18) AS snip, bm25(active_session_fts) AS rank
                  FROM active_session_fts WHERE active_session_fts MATCH ? ORDER BY rank LIMIT ?`
               )
-              .all(ftsQuery, limit) as any[];
+              .all(ftsQuery, rawLimit) as any[];
             for (const row of activeRows) {
               if (!allowedLayers.has(row.layer)) continue;
               const key = `${row.session_id}:${row.seq}`;
@@ -170,7 +173,7 @@ export class LazyFts5SearchIndex {
               `SELECT session_id, seq, layer, ts, title, snippet(session_fts, 5, '[', ']', '...', 18) AS snip, bm25(session_fts) AS rank
                FROM session_fts WHERE session_fts MATCH ? ORDER BY rank LIMIT ?`
             )
-            .all(ftsQuery, limit * 2) as any[];
+            .all(ftsQuery, rawLimit) as any[];
           for (const row of rows) {
             if (!allowedLayers.has(row.layer)) continue;
             const key = `${row.session_id}:${row.seq}`;
@@ -185,10 +188,9 @@ export class LazyFts5SearchIndex {
               timestamp: Number(row.ts),
               score: 50 - Number(row.rank ?? 0),
             });
-            if (hits.length >= limit) break;
           }
 
-          if (hits.length > 0) return hits.slice(0, limit);
+          if (hits.length > 0) return deduplicateHitsBySession(hits, limit);
         } catch {
           // Fall through to substring search for CJK / punctuation queries
         }
@@ -228,7 +230,7 @@ export class LazyFts5SearchIndex {
         });
       }
     }
-    return hits.sort((a, b) => b.score - a.score || b.timestamp - a.timestamp).slice(0, limit);
+    return deduplicateHitsBySession(hits, limit);
   }
 
   close(): void {
@@ -239,6 +241,32 @@ export class LazyFts5SearchIndex {
     }
     this.db = null;
   }
+}
+
+/**
+ * Round-17 Item 9 (P0): Strictly deduplicates search results by `sessionId` so each matching
+ * session appears at most once with its most relevant snippet and aggregated `matchCount`.
+ */
+function deduplicateHitsBySession(rawHits: readonly SearchHit[], limit: number): SearchHit[] {
+  const bySession = new Map<string, { best: SearchHit; count: number }>();
+  for (const hit of rawHits) {
+    const existing = bySession.get(hit.sessionId);
+    if (!existing) {
+      bySession.set(hit.sessionId, { best: { ...hit }, count: 1 });
+    } else {
+      existing.count += 1;
+      if (
+        hit.score > existing.best.score ||
+        (hit.score === existing.best.score && hit.timestamp > existing.best.timestamp)
+      ) {
+        existing.best = { ...hit };
+      }
+    }
+  }
+  return Array.from(bySession.values())
+    .map(({ best, count }) => ({ ...best, matchCount: count }))
+    .sort((a, b) => b.score - a.score || b.timestamp - a.timestamp)
+    .slice(0, limit);
 }
 
 function buildFtsQuery(raw: string): string {

@@ -103,6 +103,7 @@ export type LlmStopReason =
   | 'end_turn'
   | 'tool_use'
   | 'max_output_tokens'
+  | 'max_steps'
   | 'refusal'
   | 'aborted'
   | 'error';
@@ -137,4 +138,76 @@ export class ContextOverflowError extends Error {
     this.name = 'ContextOverflowError';
     this.statusCode = statusCode;
   }
+}
+
+export class TransientNetworkError extends Error {
+  readonly code: string;
+  readonly statusCode?: number;
+  readonly retryable = true;
+
+  constructor(message: string, code = 'NETWORK_DISCONNECT', statusCode?: number) {
+    super(message);
+    this.name = 'TransientNetworkError';
+    this.code = code;
+    this.statusCode = statusCode;
+  }
+}
+
+export function isTransientLlmError(err: unknown): boolean {
+  if (!err) return false;
+  if (err instanceof TransientNetworkError) return true;
+  if (err instanceof ContextOverflowError) return false;
+  if (err instanceof Error && err.name === 'AbortError') return false;
+  const anyErr = err as { code?: string; statusCode?: number; cause?: { code?: string }; message?: string };
+  const code = String(anyErr.code ?? anyErr.cause?.code ?? '').toUpperCase();
+  if (
+    code === 'ECONNRESET' ||
+    code === 'ETIMEDOUT' ||
+    code === 'EPIPE' ||
+    code === 'ECONNREFUSED' ||
+    code === 'EAI_AGAIN' ||
+    code === 'ENOTFOUND' ||
+    code === 'UND_ERR_BODY_TIMEOUT' ||
+    code === 'UND_ERR_HEADERS_TIMEOUT' ||
+    code === 'UND_ERR_SOCKET' ||
+    code === 'UND_ERR_CONNECT_TIMEOUT' ||
+    code === 'ERR_STREAM_PREMATURE_CLOSE' ||
+    code === 'SSE_IDLE_TIMEOUT'
+  ) {
+    return true;
+  }
+  const status = anyErr.statusCode;
+  if (status === 408 || status === 429 || (typeof status === 'number' && status >= 500 && status <= 599)) {
+    return true;
+  }
+  const msg = String(anyErr.message ?? err).toLowerCase();
+  return (
+    msg.includes('econnreset') ||
+    msg.includes('etimedout') ||
+    msg.includes('socket hang up') ||
+    msg.includes('premature close') ||
+    msg.includes('fetch failed') ||
+    msg.includes('terminated') ||
+    msg.includes('sse stream stalled') ||
+    /\b(?:429|500|502|503|504)\b/.test(msg)
+  );
+}
+
+export function classifyLlmErrorCode(err: unknown): string {
+  if (err instanceof ContextOverflowError) return 'CONTEXT_OVERFLOW_413';
+  if (err instanceof TransientNetworkError) return err.code;
+  if (err instanceof Error && err.name === 'AbortError') return 'ABORTED';
+  const anyErr = err as { code?: string; statusCode?: number; cause?: { code?: string }; message?: string };
+  const rawCode = String(anyErr?.code ?? anyErr?.cause?.code ?? '').toUpperCase();
+  if (rawCode) return rawCode;
+  const msg = String(anyErr?.message ?? err ?? '');
+  if (/\b401\b|invalid api key|unauthorized/i.test(msg)) return 'AUTH_ERROR_401';
+  if (/\b403\b|forbidden/i.test(msg)) return 'AUTH_FORBIDDEN_403';
+  if (/\b429\b|rate.?limit/i.test(msg)) return 'RATE_LIMIT_429';
+  if (/\b50[0234]\b/.test(msg)) return 'UPSTREAM_5XX';
+  if (/econnreset|socket hang up|terminated|fetch failed|premature close/i.test(msg)) {
+    return 'NETWORK_DISCONNECT';
+  }
+  if (/timeout|stalled|etimedout/i.test(msg)) return 'STREAM_TIMEOUT';
+  return 'RUNTIME_ERROR';
 }

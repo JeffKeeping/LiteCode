@@ -1,7 +1,7 @@
 export type ProviderId = string;
 export type ReasoningEffort = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 export type ToolsPresentationMode = 'native' | 'code' | 'both';
-export type PermissionPreset = 'review' | 'full' | 'custom';
+export type PermissionPreset = 'strict' | 'review' | 'full' | 'custom';
 export type TerminalKind = 'cmd' | 'powershell' | 'pwsh' | 'git-bash' | 'zsh' | 'bash' | 'sh';
 
 export interface DetectedTerminal {
@@ -129,6 +129,17 @@ export interface ToolResultCardView {
   meta?: Record<string, unknown>;
 }
 
+export interface StreamingEditState {
+  toolCallId: string;
+  toolName: string;
+  path?: string;
+  created?: boolean;
+  bytesWritten: number;
+  addedLines: number;
+  removedLines: number;
+  updatedAt: number;
+}
+
 export interface LiveSessionStream {
   stepNumber: number;
   startedAt: number;
@@ -137,6 +148,7 @@ export interface LiveSessionStream {
   outputTokens?: number;
   decodeDurationMs?: number;
   tokensPerSec?: number;
+  streamingEdits?: Record<string, StreamingEditState>;
   updatedAt: number;
 }
 
@@ -161,6 +173,14 @@ export interface SessionEvent {
   type: string;
   source?: string;
   payload: Record<string, any>;
+}
+
+export interface TurnOutlineItem {
+  id: string;
+  seq: number;
+  index: number;
+  summary: string;
+  timestamp: number;
 }
 
 export interface TodoItem {
@@ -260,6 +280,7 @@ export interface LiteAgentSettings {
     fontSize: 'compact' | 'default' | 'comfortable';
     showThinkingProcess: boolean;
     autoOpenInspector: boolean;
+    reduceMotion?: boolean;
   };
   model: {
     activeProviderId: ProviderId | null;
@@ -271,7 +292,7 @@ export interface LiteAgentSettings {
     providerOverrides: Record<string, { baseUrl?: string; enabled?: boolean }>;
   };
   permissions: {
-    defaultPreset: 'review' | 'full';
+    defaultPreset: 'strict' | 'review' | 'full';
     autoFastPath: boolean;
     strictInvariants: boolean;
   };
@@ -342,6 +363,37 @@ export interface SearchHit {
   layer: 'current' | 'shadowed' | 'log-only';
   snippet: string;
   timestamp: number;
+  matchCount?: number;
+}
+
+export interface UsageAnalyticsSummary {
+  totalTokens: number;
+  totalInputTokens: number;
+  totalOutputTokens: number;
+  totalCachedTokens: number;
+  totalTurns: number;
+  peakDailyTokens: number;
+  peakTurnTokens: number;
+  longestSessionDurationMs: number;
+  currentStreakDays: number;
+  longestStreakDays: number;
+  dailySeries: Array<{
+    date: string;
+    tokens: number;
+    inputTokens: number;
+    outputTokens: number;
+    turns: number;
+    durationMs: number;
+  }>;
+  modelBreakdown: Array<{
+    modelId: string;
+    providerId: string;
+    calls: number;
+    tokens: number;
+    inputTokens: number;
+    outputTokens: number;
+    sharePct: number;
+  }>;
 }
 
 export interface BootstrapPayload {
@@ -368,9 +420,28 @@ export interface BootstrapPayload {
   ftsEngine: string;
 }
 
+export type AppUpdateStatus = 'idle' | 'available' | 'downloading' | 'ready' | 'error';
+
+export interface AppUpdateState {
+  status: AppUpdateStatus;
+  currentVersion: string;
+  latestVersion?: string;
+  releaseUrl?: string;
+  releaseNotes?: string;
+  assetName?: string;
+  assetSizeBytes?: number;
+  downloadUrl?: string;
+  downloadedBytes?: number;
+  progressPercent?: number;
+  downloadedFilePath?: string;
+  error?: string;
+  checkedAt?: number;
+}
+
 declare global {
   interface Window {
     liteAgentElectron?: {
+      getPathForFile?: (file: File) => string;
       minimize: () => Promise<void>;
       toggleMaximize: () => Promise<boolean>;
       close: () => Promise<void>;
@@ -386,6 +457,11 @@ declare global {
         defaultName: string;
       }) => Promise<{ saved: boolean; path?: string }>;
       showItemInFolder: (filePath: string) => Promise<boolean>;
+      getUpdateState?: () => Promise<AppUpdateState>;
+      checkForUpdates?: () => Promise<AppUpdateState>;
+      downloadUpdate?: () => Promise<AppUpdateState>;
+      installUpdate?: () => Promise<boolean>;
+      onUpdateStateChange?: (cb: (state: AppUpdateState) => void) => () => void;
       onMaximizedChange: (cb: (maximized: boolean) => void) => () => void;
     };
   }

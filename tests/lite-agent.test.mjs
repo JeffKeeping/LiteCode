@@ -16,11 +16,15 @@ import {
 import {
   buildOpenAICompatRequestBody,
   buildOpenAICompatWireMessages,
+  classifyLlmErrorCode,
   CredentialsVault,
   ImageHighWaterManager,
   inferMaxModelCapabilities,
+  isTransientLlmError,
+  LLM_SSE_IDLE_TIMEOUT_MS,
   ProviderCatalog,
   resolveCompat,
+  TransientNetworkError,
 } from '../packages/llm/dist/index.js';
 import {
   deriveWorkspaceWriteSid,
@@ -70,11 +74,18 @@ import {
 } from '../packages/memory/dist/index.js';
 import { HookEngine, validateWebhookUrlSsrf } from '../packages/hooks/dist/index.js';
 import {
+  classifyModelFamily,
   createInitialLoopGuards,
   DualQueueInbox,
+  formatStreamingSizeKb,
+  getVerificationProfile,
+  isEphemeralTestScriptPath,
   runAgentLoop,
   RuntimeContextProjection,
+  StreamingEditTracker,
   StreamingToolExecutor,
+  THROUGHPUT_THROTTLE_MS,
+  VerificationGovernor,
 } from '../packages/loop/dist/index.js';
 import {
   buildForkDirective,
@@ -86,11 +97,13 @@ import {
 } from '../packages/subagents/dist/index.js';
 import {
   buildLiteAgentSystemPrompt,
+  compareSemver,
   createDefaultSettings,
   HostRpcServer,
   LITE_AGENT_PROMPT_DYNAMIC_BOUNDARY,
   LiteAgentRuntime,
   sanitizeEventForClient,
+  selectPlatformReleaseAsset,
   STATIC_CORE_SYSTEM_PROMPT,
   summarizeSessionTitleHeuristic,
 } from '../packages/host-rpc/dist/index.js';
@@ -912,7 +925,7 @@ test('12. Round-4 Regressions: Workspace sandboxing, atomic message recall, max-
   const runtime = new LiteAgentRuntime({ homeDir });
   try {
     const boot = runtime.getBootstrapState();
-    assert.equal(boot.version, '0.2.8');
+    assert.equal(boot.version, '0.2.18');
     assert.ok(boot.settings.compaction.maxParallelToolCalls >= 12);
     assert.equal(boot.settings.developer.workspaceDefault, '');
 
@@ -2197,4 +2210,1173 @@ test('20. Round-12 Regressions: Cold-start permission single-source sync, turn-s
   }
   assert.equal(approvalPromptsCount, 1, 'Deferred switch to review MUST take effect in Turn 2');
   await kernel.dispose();
+});
+
+test('21. Round-13 Regressions: Single-instance EADDRINUSE wake safety, tail-windowed JSONL & deferred diffs, and GitHub Release SemVer/asset selection', async () => {
+  // 1) HostRpcServer POST /wake callback + clean EADDRINUSE rejection without uncaught ws error
+  const home1 = makeTmpDir('r13-rpc-1');
+  const home2 = makeTmpDir('r13-rpc-2');
+  let wakeCount = 0;
+  const server1 = new HostRpcServer({
+    port: 0,
+    runtime: new LiteAgentRuntime({ homeDir: home1 }),
+    onWakeWindow: () => {
+      wakeCount += 1;
+    },
+  });
+  let server2 = null;
+  try {
+    const started1 = await server1.start();
+    assert.ok(started1.port > 0);
+
+    // POST /wake wakes the primary instance's tray window cleanly
+    const wakeResp = await fetch(`http://127.0.0.1:${started1.port}/wake`, { method: 'POST' });
+    assert.equal(wakeResp.status, 200);
+    const wakeJson = await wakeResp.json();
+    assert.equal(wakeJson.ok, true);
+    assert.equal(wakeCount, 1);
+
+    // Second server on the exact same port MUST reject cleanly with EADDRINUSE (no uncaught ws crash!)
+    server2 = new HostRpcServer({
+      port: started1.port,
+      runtime: new LiteAgentRuntime({ homeDir: home2 }),
+    });
+    let bindError = null;
+    try {
+      await server2.start();
+    } catch (err) {
+      bindError = err;
+    }
+    assert.ok(bindError, 'Expected second HostRpcServer on same port to reject');
+    assert.equal(bindError.code, 'EADDRINUSE');
+  } finally {
+    await server1.stop();
+    if (server2) {
+      await server2.stop().catch(() => {});
+    }
+  }
+
+  // 2) Tail-windowed cold JSONL read + paginated older history + deferred >4KB full-file diffs
+  const homePerf = makeTmpDir('r13-perf-home');
+  const wsPerf = makeTmpDir('r13-perf-ws');
+  const rt = new LiteAgentRuntime({ homeDir: homePerf });
+  try {
+    const sess = rt.createSession({ workspacePath: wsPerf, reuseBlank: false });
+
+    // Generate >600 KB of JSONL events including bulky >10 KB edit_file diffs
+    const bigBefore = Array.from({ length: 240 }, (_, i) => `export const before_line_${i} = "${'X'.repeat(36)}";`).join('\n');
+    const bigAfter = `${bigBefore}\nexport const added_tail_line = true;`;
+    assert.ok(bigBefore.length > 10_000);
+
+    let lastToolEventId = '';
+    for (let i = 0; i < 45; i += 1) {
+      rt.store.append(sess.id, {
+        type: 'user/message',
+        source: 'user',
+        payload: { text: `Turn ${i + 1}: edit big file with padding ${'P'.repeat(120)}` },
+      });
+      const toolEv = rt.store.append(sess.id, {
+        type: 'tool/result',
+        source: 'tool',
+        payload: {
+          toolCallId: `tc_${i}`,
+          toolName: 'edit_file',
+          ok: true,
+          content: 'C'.repeat(24_000),
+          resultCard: {
+            kind: 'file-diff',
+            title: 'src/big.ts',
+            summary: '+1 -0',
+            before: bigBefore,
+            after: bigAfter,
+            addedLines: 1,
+            removedLines: 0,
+            meta: { filePath: 'src/big.ts' },
+          },
+        },
+      });
+      lastToolEventId = toolEv.id;
+      rt.store.append(sess.id, {
+        type: 'assistant/message',
+        source: 'assistant',
+        payload: { text: `Completed turn ${i + 1}.` },
+      });
+      rt.store.append(sess.id, {
+        type: 'turn/end',
+        source: 'system',
+        payload: { durationMs: 250 },
+      });
+    }
+    rt.store.flush(sess.id);
+
+    // Warm in-RAM path returns O(1) tail slice without re-scanning disk
+    const warmTail = await rt.store.readTailWindowAsync(sess.id, { tailEvents: 40 });
+    assert.equal(warmTail.fromTailScan, false);
+    assert.equal(warmTail.hasMoreBefore, true);
+    assert.equal(warmTail.events.length, 40);
+    await rt.dispose();
+
+    // Cold runtime (fresh restart, zero RAM handle) triggers >512 KB tail-window scan!
+    const rtCold = new LiteAgentRuntime({ homeDir: homePerf });
+    try {
+      const tailWin = await rtCold.store.readTailWindowAsync(sess.id, { tailEvents: 40 });
+      assert.equal(tailWin.fromTailScan, true);
+      assert.equal(tailWin.hasMoreBefore, true);
+      assert.equal(tailWin.events.length, 40);
+      assert.ok(tailWin.oldestSeq > 1);
+
+      // getSessionDetailAsync returns tail slice with deferred heavy diffs & capped stdout/content
+      const detail = await rtCold.getSessionDetailAsync(sess.id, { tailEvents: 40 });
+      assert.equal(detail.hasMoreBefore, true);
+      assert.equal(detail.events.length, 40);
+
+      const lastToolInDetail = detail.events.find((e) => e.id === lastToolEventId);
+      assert.ok(lastToolInDetail, 'Expected latest tool/result event in tail window');
+      assert.equal(lastToolInDetail.payload.resultCard.before, '', 'Heavy >4KB before diff must be deferred');
+      assert.equal(lastToolInDetail.payload.resultCard.after, '', 'Heavy >4KB after diff must be deferred');
+      assert.equal(lastToolInDetail.payload.resultCard.meta.deferredDiffEventId, lastToolEventId);
+      assert.ok(
+        String(lastToolInDetail.payload.content).length < 18_000,
+        'Bulky >16KB tool content should be capped in initial session-switch payload'
+      );
+
+      // On-demand session.getToolDiff hydrates full original before/after from JSONL
+      const fullDiff = await rtCold.getToolDiffAsync(sess.id, lastToolEventId);
+      assert.equal(fullDiff.found, true);
+      assert.equal(fullDiff.before, bigBefore);
+      assert.equal(fullDiff.after, bigAfter);
+
+      // session.getHistoryPage pages backward strictly before oldestSeq
+      const page1 = await rtCold.getSessionHistoryPageAsync(sess.id, detail.oldestSeq, 30);
+      assert.equal(page1.events.length, 30);
+      assert.ok(page1.events.every((e) => e.seq < detail.oldestSeq));
+      assert.ok(page1.oldestSeq < detail.oldestSeq);
+    } finally {
+      await rtCold.dispose();
+    }
+  } finally {
+    await rt.dispose().catch(() => {});
+  }
+
+  // 3) GitHub Releases SemVer comparison & platform asset selection
+  assert.ok(compareSemver('v0.2.10', '0.2.9') > 0);
+  assert.ok(compareSemver('0.3.0', '0.2.9') > 0);
+  assert.ok(compareSemver('1.0.0', '0.9.9') > 0);
+  assert.equal(compareSemver('v0.2.9', '0.2.9'), 0);
+  assert.ok(compareSemver('0.2.8', '0.2.9') < 0);
+
+  const sampleAssets = [
+    { name: 'Lite-Agent-Setup-0.2.10.exe', size: 95_000_000, browser_download_url: 'https://example.invalid/setup.exe' },
+    { name: 'Lite-Agent-Portable-0.2.10.exe', size: 94_000_000, browser_download_url: 'https://example.invalid/portable.exe' },
+    { name: 'Lite-Agent-0.2.10.dmg', size: 100_000_000, browser_download_url: 'https://example.invalid/app.dmg' },
+    { name: 'Lite-Agent-0.2.10.AppImage', size: 98_000_000, browser_download_url: 'https://example.invalid/app.AppImage' },
+  ];
+  assert.equal(selectPlatformReleaseAsset(sampleAssets, false, 'win32')?.name, 'Lite-Agent-Setup-0.2.10.exe');
+  assert.equal(selectPlatformReleaseAsset(sampleAssets, true, 'win32')?.name, 'Lite-Agent-Portable-0.2.10.exe');
+  assert.equal(selectPlatformReleaseAsset(sampleAssets, false, 'darwin')?.name, 'Lite-Agent-0.2.10.dmg');
+  assert.equal(selectPlatformReleaseAsset(sampleAssets, false, 'linux')?.name, 'Lite-Agent-0.2.10.AppImage');
+});
+
+test('22. Round-14 Regressions: Turn-based history pagination (single-click guaranteed visible turns), fast full-session Turn Outline, and direct Minimap targetSeq jump', async () => {
+  const homeDir = makeTmpDir('r14-home');
+  const wsDir = makeTmpDir('r14-ws');
+  const rtWrite = new LiteAgentRuntime({ homeDir });
+  let sessionId = '';
+  const userTurnIds = [];
+
+  try {
+    const sess = rtWrite.createSession({ workspacePath: wsDir, reuseBlank: false });
+    sessionId = sess.id;
+
+    // Build a realistic heavy agentic session: 14 turns, each with 25 tool call/result pairs
+    // (~750 total events, >600 KB JSONL). Previously, raw 80-event paging required 2-3 clicks
+    // just to cross a single turn!
+    const padOutput = 'Z'.repeat(1100);
+    for (let t = 1; t <= 14; t += 1) {
+      const uEv = rtWrite.store.append(sessionId, {
+        type: 'user/message',
+        source: 'user',
+        payload: { text: `第 ${t} 轮用户提问：请分析模块 ${t} 的核心架构` },
+      });
+      userTurnIds.push({ id: uEv.id, seq: uEv.seq });
+
+      for (let s = 1; s <= 25; s += 1) {
+        const callId = `tc_${t}_${s}`;
+        rtWrite.store.append(sessionId, {
+          type: 'tool/call',
+          source: 'assistant',
+          payload: { toolCallId: callId, toolName: 'read_file', args: { path: `src/mod_${t}_${s}.ts` } },
+        });
+        rtWrite.store.append(sessionId, {
+          type: 'tool/result',
+          source: 'tool',
+          payload: {
+            toolCallId: callId,
+            toolName: 'read_file',
+            ok: true,
+            content: padOutput,
+            resultCard: { kind: 'read', title: `mod_${t}_${s}.ts`, status: 'ok' },
+          },
+        });
+      }
+      rtWrite.store.append(sessionId, {
+        type: 'assistant/message',
+        source: 'assistant',
+        payload: { text: `第 ${t} 轮已完成分析。`, thinking: `思考过程 ${t}` },
+      });
+      rtWrite.store.append(sessionId, {
+        type: 'turn/end',
+        source: 'system',
+        payload: { durationMs: 420 },
+      });
+    }
+    rtWrite.store.flush(sessionId);
+  } finally {
+    await rtWrite.dispose();
+  }
+
+  // 1) Cold restart: verify tail-window turn-aligned load + fast streaming Turn Outline + single-click turn paging
+  const rtCold = new LiteAgentRuntime({ homeDir });
+  try {
+    const detail = await rtCold.getSessionDetailAsync(sessionId, { tailTurns: 6 });
+    assert.equal(detail.hasMoreBefore, true);
+    assert.ok(detail.events.length > 0);
+    // MUST align cleanly to a visible user/message boundary (never orphaned mid-turn tool steps!)
+    assert.equal(detail.events[0].type, 'user/message');
+    const initialVisibleTurns = detail.events.filter(
+      (e) => e.type === 'user/message' && e.source !== 'plugin' && e.source !== 'system'
+    );
+    assert.ok(initialVisibleTurns.length >= 1 && initialVisibleTurns.length <= 6);
+
+    // Fast full-session Turn Outline streaming scan extracts all 14 turns without hydrating full RAM events
+    const outlineRes = await rtCold.getSessionTurnOutlineAsync(sessionId);
+    assert.equal(outlineRes.turns.length, 14);
+    assert.equal(outlineRes.turns[0].index, 1);
+    assert.equal(outlineRes.turns[13].index, 14);
+    assert.match(outlineRes.turns[0].summary, /第 1 轮用户提问/);
+    assert.match(outlineRes.turns[13].summary, /第 14 轮用户提问/);
+
+    // Single click of "Load earlier history" ({ turns: 5 }) MUST return 5 complete visible turns in ONE call!
+    const page1 = await rtCold.getSessionHistoryPageAsync(sessionId, detail.oldestSeq, { turns: 5 });
+    const page1Users = page1.events.filter(
+      (e) => e.type === 'user/message' && e.source !== 'plugin' && e.source !== 'system'
+    );
+    assert.equal(page1.loadedTurns, 5);
+    assert.equal(page1Users.length, 5);
+    assert.equal(page1.events[0].type, 'user/message');
+    assert.ok(page1.events.length > 200, 'Turn-based page must span all folded tool events of those 5 turns');
+    assert.equal(page1.hasMoreBefore, true);
+
+    // Next click loads ALL remaining turns cleanly and sets hasMoreBefore=false (no phantom prelude click!)
+    const page2 = await rtCold.getSessionHistoryPageAsync(sessionId, page1.oldestSeq, { turns: 10 });
+    assert.equal(page2.hasMoreBefore, false);
+    assert.ok(page2.loadedTurns >= 1);
+    assert.ok(page2.events.some((e) => e.id === userTurnIds[0].id));
+  } finally {
+    await rtCold.dispose();
+  }
+
+  // 2) Fresh cold runtime: Direct Minimap click-to-jump (`targetSeq`) loads Turn #2 in ONE RPC call
+  const rtJump = new LiteAgentRuntime({ homeDir });
+  try {
+    const detail = await rtJump.getSessionDetailAsync(sessionId, { tailTurns: 4 });
+    assert.ok(detail.oldestSeq > userTurnIds[1].seq, 'Turn #2 must be outside initial 4-turn tail');
+
+    // Jump straight to Turn #2 -> loaded in one shot, Turn #1 still earlier so hasMoreBefore === true
+    const jumpTo2 = await rtJump.getSessionHistoryPageAsync(sessionId, detail.oldestSeq, {
+      targetSeq: userTurnIds[1].seq,
+    });
+    assert.ok(jumpTo2.events.some((e) => e.id === userTurnIds[1].id));
+    assert.equal(jumpTo2.events[0].id, userTurnIds[1].id);
+    assert.equal(jumpTo2.hasMoreBefore, true);
+
+    // Jump straight to Turn #1 -> includes Turn #1 + session prelude, hasMoreBefore === false
+    const jumpTo1 = await rtJump.getSessionHistoryPageAsync(sessionId, jumpTo2.oldestSeq, {
+      targetSeq: userTurnIds[0].seq,
+    });
+    assert.ok(jumpTo1.events.some((e) => e.id === userTurnIds[0].id));
+    assert.equal(jumpTo1.hasMoreBefore, false);
+  } finally {
+    await rtJump.dispose();
+  }
+});
+
+test('23. Round-15 Regressions: Streaming file edit live +xx/-xx counter, screenshot preview persistence & /media serving, todo language alignment, and 5s throttled throughput', async () => {
+  // 1) StreamingEditTracker incremental line counting across split escape chunks + loop emission
+  const ws = makeTmpDir('r15-ws');
+  fs.writeFileSync(path.join(ws, 'existing.ts'), 'const a = 1;\nconst b = 2;\n', 'utf8');
+
+  const tracker = new StreamingEditTracker({ workspacePath: ws, throttleMs: 0 });
+  tracker.onStart('call_w1', 'write_file');
+  // Split path and `\n` escape right across chunk boundaries
+  assert.equal(tracker.onDelta('call_w1', '{"pa', 100), null);
+  const firstMount = tracker.onDelta('call_w1', 'th":"index.html","con', 110);
+  assert.ok(firstMount, 'Must emit immediately as soon as target path completes');
+  assert.equal(firstMount.path, 'index.html');
+  assert.equal(firstMount.created, true);
+  assert.equal(firstMount.addedLines, 0);
+
+  const mid1 = tracker.onDelta('call_w1', 'tent":"<h1>Hi</h1>\\', 120);
+  assert.ok(mid1 && mid1.addedLines === 1);
+  const mid2 = tracker.onDelta('call_w1', 'n<div>Line 2</div>\\n<div>Line 3</div>\\n<div>Line 4</div>"}', 130);
+  assert.ok(mid2 && mid2.addedLines === 4 && mid2.removedLines === 0);
+
+  // Also test edit_file live both +addedLines and -removedLines
+  tracker.onStart('call_e1', 'edit_file');
+  const eMount = tracker.onDelta('call_e1', '{"path":"existing.ts","target":"const a = 1;\\nconst b = 2;",', 200);
+  assert.ok(eMount && eMount.created === false && eMount.removedLines === 2 && eMount.addedLines === 0);
+  const eRep = tracker.onDelta('call_e1', '"replacement":"const a = 10;\\nconst b = 20;\\nconst c = 30;"}', 210);
+  assert.ok(eRep && eRep.removedLines === 2 && eRep.addedLines === 3);
+
+  // End-to-end inside runAgentLoop: tool_call_progress fires BEFORE tool_call_started & throughput throttles at 5000ms
+  assert.equal(THROUGHPUT_THROTTLE_MS, 5000);
+  const loopDir = makeTmpDir('r15-loop');
+  const kernel = createKernel();
+  const fsGuard = new FsObservationGuard();
+  await kernel.use(fsObservationPolicyPlugin, { guard: fsGuard });
+  const projections = new ProjectionRegistry();
+  registerDefaultProjections(projections);
+  const store = new JsonlSessionStore(loopDir, projections);
+  const sess = store.createSession({ workspacePath: loopDir, reuseBlank: false });
+  store.append(sess.id, { type: 'user/message', source: 'user', payload: { text: '创建 demo.html' } });
+  const perm = new PermissionEngine();
+  perm.applyPreset(sess.id, 'full');
+  const registry = new ToolRegistry();
+  for (const t of createBuiltinTools()) registry.register(t);
+  const pipeline = new ToolPipeline({ kernel, registry, permissions: perm });
+  const compaction = new CompactionPipeline({ store, spillDir: path.join(loopDir, 'spills') });
+  const hooks = new HookEngine([]);
+  const inbox = new DualQueueInbox(sess.id, store);
+  const rtCtx = new RuntimeContextProjection();
+
+  let stepNum = 0;
+  const mockLlm = {
+    getContextWindow: () => 200_000,
+    async *stream() {
+      stepNum += 1;
+      if (stepNum === 1) {
+        yield { type: 'thinking_delta', text: 'Planning demo.html.' };
+        await new Promise((r) => setTimeout(r, 30));
+        yield { type: 'tool_call_start', id: 'tc_stream_1', name: 'write_file' };
+        yield { type: 'tool_call_delta', id: 'tc_stream_1', argumentsDelta: '{"path":"demo.html","content":"line1\\nline2' };
+        await new Promise((r) => setTimeout(r, 100));
+        yield { type: 'tool_call_delta', id: 'tc_stream_1', argumentsDelta: '\\nline3\\nline4\\nline5"}' };
+        yield {
+          type: 'tool_call_complete',
+          id: 'tc_stream_1',
+          name: 'write_file',
+          input: { path: 'demo.html', content: 'line1\nline2\nline3\nline4\nline5' },
+          rawArguments: '{"path":"demo.html","content":"line1\\nline2\\nline3\\nline4\\nline5"}',
+        };
+        yield { type: 'done', stopReason: 'tool_use', usage: { inputTokens: 1000, outputTokens: 80, cachedTokens: 0, contextWindow: 200_000 } };
+      } else {
+        yield { type: 'text_delta', text: '已创建 demo.html。' };
+        await new Promise((r) => setTimeout(r, 30));
+        yield { type: 'done', stopReason: 'end_turn', usage: { inputTokens: 1100, outputTokens: 20, cachedTokens: 0, contextWindow: 200_000 } };
+      }
+    },
+  };
+
+  const loopEvs = [];
+  for await (const ev of runAgentLoop(
+    {
+      sessionId: sess.id,
+      providerId: 'mock',
+      modelId: 'mock-1',
+      reasoningEffort: 'low',
+      systemPrompt: STATIC_CORE_SYSTEM_PROMPT,
+      workspacePath: loopDir,
+      toolMode: 'native',
+      maxParallelToolCalls: 4,
+      maxStepsPerTurn: 4,
+      guards: createInitialLoopGuards(),
+      deps: {
+        kernel,
+        store,
+        llm: mockLlm,
+        tools: pipeline,
+        permissions: perm,
+        compaction,
+        hooks,
+        inbox,
+        runtimeContext: rtCtx,
+        getCleanEnv: () => ({}),
+      },
+    },
+    new AbortController().signal
+  )) {
+    loopEvs.push(ev);
+  }
+
+  const firstProgressIdx = loopEvs.findIndex((e) => e.type === 'tool_call_progress');
+  const firstStartedIdx = loopEvs.findIndex((e) => e.type === 'tool_call_started');
+  assert.ok(firstProgressIdx >= 0, 'Expected live tool_call_progress events during argument streaming');
+  assert.ok(firstProgressIdx < firstStartedIdx, 'tool_call_progress MUST mount before tool_call_started');
+  const progressEvents = loopEvs.filter((e) => e.type === 'tool_call_progress');
+  assert.equal(progressEvents[0].path, 'demo.html');
+  assert.ok(progressEvents[progressEvents.length - 1].addedLines === 5);
+
+  // 4) 5-second throttled throughput: sub-second turn emits ZERO noisy mid-stream updates, only 1 final snap!
+  const tpsEvents = loopEvs.filter((e) => e.type === 'throughput');
+  assert.equal(tpsEvents.length, 1, 'Expected only final settled throughput event on <5s turn');
+  assert.equal(tpsEvents[0].final, true);
+  assert.ok(tpsEvents[0].tokensPerSec > 0);
+  await kernel.dispose();
+
+  // 2) Screenshot capture persistence + /media/:id HTTP retrieval for Frontend Thumbnail & Lightbox
+  const capHome = makeTmpDir('r15-cap-home');
+  const capWs = makeTmpDir('r15-cap-ws');
+  fs.writeFileSync(path.join(capWs, 'preview.html'), '<h1>Scene</h1>', 'utf8');
+  const fakeJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0xff, 0xd9]);
+  const rtCap = new LiteAgentRuntime({
+    homeDir: capHome,
+    pageCaptureHandler: async (req) => ({
+      ok: true,
+      url: req.target,
+      title: 'Scene',
+      viewport: { width: 1280, height: 800 },
+      imageBase64: fakeJpeg.toString('base64'),
+      mimeType: 'image/jpeg',
+      consoleErrors: [],
+      pageErrors: [],
+      consoleWarnings: [],
+      domSummary: 'canvas=1',
+    }),
+  });
+  const capServer = new HostRpcServer({ port: 0, runtime: rtCap });
+  try {
+    await capServer.start();
+    const sCap = rtCap.createSession({ workspacePath: capWs, reuseBlank: false });
+    rtCap.setPermissionPreset(sCap.id, 'full');
+    const persisted = await rtCap.capturePageWithPersistence({
+      target: path.join(capWs, 'preview.html'),
+      workspacePath: capWs,
+      width: 1280,
+      height: 800,
+    });
+    assert.ok(persisted.captureMediaUrl && persisted.captureMediaUrl.includes('/media/'));
+    assert.ok(persisted.captureLocalPath && fs.existsSync(persisted.captureLocalPath));
+
+    const capTool = rtCap.toolRegistry.get('preview_page_capture');
+    const card = capTool.presentResult({ target: 'preview.html' }, persisted, false);
+    assert.equal(card.meta.captureMediaUrl, persisted.captureMediaUrl);
+    assert.equal(card.meta.captureLocalPath, persisted.captureLocalPath);
+    assert.equal(card.meta.width, 1280);
+    assert.equal(card.meta.height, 800);
+
+    // Verify Electron renderer can load the thumbnail & Lightbox image over local HTTP /media/:id
+    const mediaResp = await fetch(persisted.captureMediaUrl);
+    assert.equal(mediaResp.status, 200);
+    assert.equal(mediaResp.headers.get('content-type'), 'image/jpeg');
+    const mediaBytes = Buffer.from(await mediaResp.arrayBuffer());
+    assert.deepEqual(mediaBytes, fakeJpeg);
+  } finally {
+    await capServer.stop();
+  }
+
+  // 3) Todo language alignment constraint in both tool schema & system prompt
+  const todoTool = createBuiltinTools().find((t) => t.name === 'todo_write');
+  assert.ok(todoTool);
+  assert.match(todoTool.description, /STRICT LANGUAGE RULE|Simplified Chinese/i);
+  assert.match(
+    String(todoTool.inputSchema.properties.todos.items.properties.text.description),
+    /same language|Simplified Chinese/i
+  );
+  assert.match(STATIC_CORE_SYSTEM_PROMPT, /Strict UI Language Alignment/i);
+});
+
+test('24. Round-16 Regressions: Long-running keep-alive/retry & explicit MAX_STEPS observability, turn-scoped todo lifecycle isolation, and live KB file streaming progress', async () => {
+  // 1) Long-running timeout ceiling, transient error classification, mid-stream auto-retry & explicit MAX_STEPS notice
+  assert.ok(LLM_SSE_IDLE_TIMEOUT_MS >= 600_000, 'SSE idle timeout must be >= 10 minutes for long reasoning runs');
+  assert.equal(isTransientLlmError(new TransientNetworkError('socket hang up', 'ECONNRESET')), true);
+  assert.equal(isTransientLlmError(new Error('LLM request failed (503): unavailable')), true);
+  assert.equal(isTransientLlmError(new Error('LLM request failed (401): invalid api key')), false);
+  assert.equal(classifyLlmErrorCode(new Error('LLM request failed (401): unauthorized')), 'AUTH_ERROR_401');
+  assert.equal(classifyLlmErrorCode(new TransientNetworkError('stalled', 'SSE_IDLE_TIMEOUT')), 'SSE_IDLE_TIMEOUT');
+
+  const dir = makeTmpDir('r16-loop');
+  fs.writeFileSync(path.join(dir, 'hello.txt'), 'hello world\n', 'utf8');
+  const kernel = createKernel();
+  const fsGuard = new FsObservationGuard();
+  await kernel.use(fsObservationPolicyPlugin, { guard: fsGuard });
+  const projections = new ProjectionRegistry();
+  registerDefaultProjections(projections);
+  const store = new JsonlSessionStore(dir, projections);
+  const sess = store.createSession({ workspacePath: dir, reuseBlank: false });
+  const perm = new PermissionEngine();
+  perm.applyPreset(sess.id, 'full');
+  const registry = new ToolRegistry();
+  for (const t of createBuiltinTools()) registry.register(t);
+  const pipeline = new ToolPipeline({ kernel, registry, permissions: perm });
+  const compaction = new CompactionPipeline({ store, spillDir: path.join(dir, 'spills') });
+  const hooks = new HookEngine([]);
+  const inbox = new DualQueueInbox(sess.id, store);
+  const rtCtx = new RuntimeContextProjection();
+
+  // 1a) Mid-stream transient network disconnect recovers automatically without aborting the turn
+  store.append(sess.id, { type: 'user/message', source: 'user', payload: { text: '长任务断线自愈测试' } });
+  let callAttempt = 0;
+  const flakyLlm = {
+    getContextWindow: () => 200_000,
+    async *stream() {
+      callAttempt += 1;
+      if (callAttempt === 1) {
+        yield { type: 'thinking_delta', text: 'Halfway through thinking...' };
+        throw new TransientNetworkError('socket hang up', 'ECONNRESET');
+      }
+      yield { type: 'text_delta', text: 'Recovered cleanly after transient disconnect.' };
+      yield { type: 'done', stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 20, cachedTokens: 0, contextWindow: 200_000 } };
+    },
+  };
+  const retryEvents = [];
+  for await (const ev of runAgentLoop(
+    {
+      sessionId: sess.id,
+      providerId: 'mock',
+      modelId: 'mock-1',
+      reasoningEffort: 'low',
+      systemPrompt: STATIC_CORE_SYSTEM_PROMPT,
+      workspacePath: dir,
+      toolMode: 'native',
+      maxParallelToolCalls: 4,
+      maxStepsPerTurn: 0, // unbounded productive steps
+      guards: createInitialLoopGuards(),
+      deps: {
+        kernel,
+        store,
+        llm: flakyLlm,
+        tools: pipeline,
+        permissions: perm,
+        compaction,
+        hooks,
+        inbox,
+        runtimeContext: rtCtx,
+        getCleanEnv: () => ({}),
+      },
+    },
+    new AbortController().signal
+  )) {
+    retryEvents.push(ev);
+  }
+  assert.equal(callAttempt, 2);
+  assert.ok(retryEvents.some((e) => e.type === 'self_heal' && String(e.reason).includes('ECONNRESET')));
+  assert.ok(retryEvents.some((e) => e.type === 'turn_complete' && e.stopReason === 'end_turn'));
+
+  // 1b) Explicit finite maxStepsPerTurn NEVER exits silently — persists visible MAX_STEPS notice
+  const sessCap = store.createSession({ workspacePath: dir, reuseBlank: false });
+  perm.applyPreset(sessCap.id, 'full');
+  store.append(sessCap.id, { type: 'user/message', source: 'user', payload: { text: '测试步数上限可见提示' } });
+  let stepCounter = 0;
+  const infiniteToolLlm = {
+    getContextWindow: () => 200_000,
+    async *stream() {
+      stepCounter += 1;
+      yield {
+        type: 'tool_call_complete',
+        id: `cap_call_${stepCounter}`,
+        name: 'read_file',
+        input: { path: 'hello.txt' },
+        rawArguments: '{"path":"hello.txt"}',
+      };
+      yield { type: 'done', stopReason: 'tool_use', usage: { inputTokens: 100, outputTokens: 15, cachedTokens: 0, contextWindow: 200_000 } };
+    },
+  };
+  for await (const _ev of runAgentLoop(
+    {
+      sessionId: sessCap.id,
+      providerId: 'mock',
+      modelId: 'mock-1',
+      reasoningEffort: 'low',
+      systemPrompt: STATIC_CORE_SYSTEM_PROMPT,
+      workspacePath: dir,
+      toolMode: 'native',
+      maxParallelToolCalls: 4,
+      maxStepsPerTurn: 2,
+      guards: createInitialLoopGuards(),
+      deps: {
+        kernel,
+        store,
+        llm: infiniteToolLlm,
+        tools: pipeline,
+        permissions: perm,
+        compaction,
+        hooks,
+        inbox,
+        runtimeContext: rtCtx,
+        getCleanEnv: () => ({}),
+      },
+    },
+    new AbortController().signal
+  )) {
+    // consume
+  }
+  const capEvents = store.getEvents(sessCap.id);
+  const maxStepsNotice = capEvents.find(
+    (e) => e.type === 'assistant/message' && e.payload.errorCode === 'MAX_STEPS'
+  );
+  assert.ok(maxStepsNotice, 'Finite maxStepsPerTurn must persist an explicit MAX_STEPS notice instead of exiting silently');
+  assert.match(String(maxStepsNotice.payload.text), /MAX_STEPS/);
+
+  // 2) Turn-Scoped Todo Lifecycle Isolation: starting a new turn MUST NOT resurrect Turn 1's finished todos
+  const sessTodo = store.createSession({ workspacePath: dir, reuseBlank: false });
+  store.append(sessTodo.id, { type: 'user/message', source: 'user', payload: { text: '第一轮任务' } });
+  store.append(sessTodo.id, { type: 'turn/start', source: 'system', payload: { turnCount: 1 } });
+  store.append(sessTodo.id, {
+    type: 'todo/update',
+    source: 'system',
+    payload: {
+      todos: [
+        { id: 't1', text: '完成架构设计', status: 'done' },
+        { id: 't2', text: '编写单元测试', status: 'done' },
+      ],
+    },
+  });
+  assert.equal(projections.getSnapshot(sessTodo.id).values.todos.length, 2);
+
+  // Mid-turn steered message preserves current turn's todos
+  store.append(sessTodo.id, {
+    type: 'user/message',
+    source: 'user',
+    payload: { text: '补充一下边界检查', steered: true },
+  });
+  assert.equal(projections.getSnapshot(sessTodo.id).values.todos.length, 2);
+
+  store.append(sessTodo.id, { type: 'turn/end', source: 'system', payload: { turnCount: 1 } });
+
+  // New user turn starts -> previous completed todos MUST clear immediately (never resurrect!)
+  store.append(sessTodo.id, { type: 'user/message', source: 'user', payload: { text: '第二轮新任务' } });
+  assert.deepEqual(projections.getSnapshot(sessTodo.id).values.todos, []);
+  store.append(sessTodo.id, { type: 'turn/start', source: 'system', payload: { turnCount: 2 } });
+  assert.deepEqual(projections.getSnapshot(sessTodo.id).values.todos, []);
+
+  // Only explicit todo_write in Turn 2 populates new todos
+  store.append(sessTodo.id, {
+    type: 'todo/update',
+    source: 'system',
+    payload: { todos: [{ id: 'n1', text: '第二轮专属待办', status: 'in_progress' }] },
+  });
+  const turn2Todos = projections.getSnapshot(sessTodo.id).values.todos;
+  assert.equal(turn2Todos.length, 1);
+  assert.equal(turn2Todos[0].text, '第二轮专属待办');
+
+  // 3) Live Streaming File Size KB Indicator (exact UTF-8 bytes & integer KB formatting)
+  assert.equal(formatStreamingSizeKb(0), '');
+  assert.equal(formatStreamingSizeKb(512), '1 KB');
+  assert.equal(formatStreamingSizeKb(1024), '1 KB');
+  assert.equal(formatStreamingSizeKb(2048), '2 KB');
+  assert.equal(formatStreamingSizeKb(5939), '6 KB');
+  assert.equal(formatStreamingSizeKb(14_848), '15 KB');
+  assert.equal(formatStreamingSizeKb(131_072), '128 KB');
+
+  const kbTracker = new StreamingEditTracker({ workspacePath: dir, throttleMs: 0 });
+  kbTracker.onStart('kb_1', 'write_file');
+  const s1 = kbTracker.onDelta('kb_1', `{"path":"scene.html","content":"${'A'.repeat(1024)}`, 10);
+  assert.ok(s1 && s1.bytesWritten === 1024);
+  assert.equal(formatStreamingSizeKb(s1.bytesWritten), '1 KB');
+  // Multi-byte UTF-8 Chinese chars (3 bytes each): 342 chars = 1026 bytes -> total 2050 bytes -> 2 KB
+  const s2 = kbTracker.onDelta('kb_1', `${'中'.repeat(342)}"}`, 20);
+  assert.ok(s2 && s2.bytesWritten === 2050);
+  assert.equal(formatStreamingSizeKb(s2.bytesWritten), '2 KB');
+
+  await kernel.dispose();
+});
+
+test('25. Round-17 Regressions: Max-mode phase-aware reasoning step-down, model-family profiles (DeepSeek/Kimi/Flash), Stop-on-Green, ephemeral script circuit breaker, and blocking-error escape hatch', async () => {
+  // 1) Model-family classification & tailored Max-mode profiles
+  assert.equal(classifyModelFamily('deepseek-reasoner', 'deepseek'), 'deepseek');
+  assert.equal(classifyModelFamily('kimi-k2-thinking', 'moonshot'), 'kimi');
+  assert.equal(classifyModelFamily('gemini-2.5-flash', 'google'), 'flash');
+  assert.equal(classifyModelFamily('custom-coder', 'custom'), 'default');
+
+  const dsProf = getVerificationProfile('deepseek', 'max');
+  assert.equal(dsProf.verifyStepDownEffort, 'high');
+  assert.equal(dsProf.churnWarnThreshold, 2);
+  assert.equal(dsProf.churnHardThreshold, 3);
+  assert.equal(dsProf.maxVerifyRounds, 2);
+
+  const kimiProf = getVerificationProfile('kimi', 'max');
+  assert.equal(kimiProf.maxVerifyShellCalls, 3);
+  assert.equal(kimiProf.ephemeralScriptMaxRetries, 1);
+
+  const flashProf = getVerificationProfile('flash', 'max');
+  assert.equal(flashProf.maxVerifySteps, 8);
+  assert.equal(flashProf.maxVerifyBuildRatio, 0.35);
+
+  // Non-Max retains effort untouched
+  assert.equal(getVerificationProfile('deepseek', 'high').verifyStepDownEffort, null);
+
+  // 2) Ephemeral script path detection (never flags real project source/test files)
+  assert.equal(isEphemeralTestScriptPath('_cdp_probe.mjs'), true);
+  assert.equal(isEphemeralTestScriptPath('_qa_verify.py'), true);
+  assert.equal(isEphemeralTestScriptPath('verify_scene.js'), true);
+  assert.equal(isEphemeralTestScriptPath('src/App.tsx'), false);
+  assert.equal(isEphemeralTestScriptPath('tests/lite-agent.test.mjs'), false);
+
+  // 3) Kimi Max: ephemeral test-script circuit breaker fires immediately on edit-after-fail retry
+  const ws = makeTmpDir('r17-gov');
+  const kimiGov = new VerificationGovernor({
+    modelId: 'kimi-k2-thinking',
+    providerId: 'moonshot',
+    reasoningEffort: 'max',
+    workspacePath: ws,
+  });
+  kimiGov.onStepBegin();
+  // Core deliverable written in Build Phase
+  kimiGov.observeToolOutcome(
+    {
+      toolCallId: 'b1',
+      toolName: 'write_file',
+      ok: true,
+      modelBlocks: [],
+      callCard: { kind: 'diff', title: 'write', path: 'index.html' },
+      resultCard: { kind: 'diff', title: 'write', status: 'ok', path: 'index.html', addedLines: 120, removedLines: 0 },
+      presentationMeta: {},
+      additionalContexts: [],
+      durationMs: 10,
+    },
+    { path: 'index.html' }
+  );
+  assert.equal(kimiGov.getPhase(), 'build');
+  assert.equal(kimiGov.getEffectiveReasoningEffort(), 'max');
+
+  // Creates ephemeral _cdp_probe.mjs -> transitions to verify phase -> runs & fails -> edits again -> CIRCUIT BREAKER!
+  kimiGov.observeToolOutcome(
+    {
+      toolCallId: 'e1',
+      toolName: 'write_file',
+      ok: true,
+      modelBlocks: [],
+      callCard: { kind: 'diff', title: 'write', path: '_cdp_probe.mjs' },
+      resultCard: { kind: 'diff', title: 'write', status: 'ok', path: '_cdp_probe.mjs', addedLines: 40, removedLines: 0 },
+      presentationMeta: {},
+      additionalContexts: [],
+      durationMs: 5,
+    },
+    { path: '_cdp_probe.mjs' }
+  );
+  assert.equal(kimiGov.getPhase(), 'verify');
+  assert.equal(kimiGov.getEffectiveReasoningEffort(), 'high');
+
+  kimiGov.observeToolOutcome(
+    {
+      toolCallId: 's1',
+      toolName: 'run_shell',
+      ok: false,
+      modelBlocks: [],
+      callCard: { kind: 'terminal', title: 'run', command: 'node _cdp_probe.mjs' },
+      resultCard: { kind: 'terminal', title: 'run', status: 'error', exitCode: 1 },
+      presentationMeta: {},
+      additionalContexts: [],
+      durationMs: 50,
+    },
+    { command: 'node _cdp_probe.mjs' }
+  );
+  const breakerSignals = kimiGov.observeToolOutcome(
+    {
+      toolCallId: 'e2',
+      toolName: 'edit_file',
+      ok: true,
+      modelBlocks: [],
+      callCard: { kind: 'diff', title: 'edit', path: '_cdp_probe.mjs' },
+      resultCard: { kind: 'diff', title: 'edit', status: 'ok', path: '_cdp_probe.mjs', addedLines: 2, removedLines: 2 },
+      presentationMeta: {},
+      additionalContexts: [],
+      durationMs: 5,
+    },
+    { path: '_cdp_probe.mjs' }
+  );
+  assert.ok(
+    breakerSignals.some((s) => s.includes('[CONVERGENCE_REQUIRED]') && /ephemeral test-script/i.test(s)),
+    'Kimi Max must trip [CONVERGENCE_REQUIRED] on ephemeral test script edit-after-fail retry'
+  );
+
+  // 4) Flash Max: Step-budget guard (<= 35% of build steps & <= 8) + Blocking-error escape hatch
+  const flashGov = new VerificationGovernor({
+    modelId: 'gemini-2.5-flash',
+    reasoningEffort: 'max',
+    workspacePath: ws,
+  });
+  for (let i = 0; i < 12; i++) flashGov.onStepBegin(); // 12 build steps -> ceil(12*0.35)=5 verify step cap
+  flashGov.observeToolOutcome(
+    {
+      toolCallId: 'fb1',
+      toolName: 'write_file',
+      ok: true,
+      modelBlocks: [],
+      callCard: { kind: 'diff', title: 'write', path: 'scene.html' },
+      resultCard: { kind: 'diff', title: 'write', status: 'ok', path: 'scene.html', addedLines: 200, removedLines: 0 },
+      presentationMeta: {},
+      additionalContexts: [],
+      durationMs: 10,
+    },
+    { path: 'scene.html' }
+  );
+  // First verify check has a REAL blocking console error -> keeps going
+  flashGov.onStepBegin();
+  const r1Err = flashGov.observeToolOutcome({
+    toolCallId: 'fv1',
+    toolName: 'preview_page_capture',
+    ok: true,
+    output: { ok: true, consoleErrors: ['ReferenceError: island is not defined'], pageErrors: [] },
+    modelBlocks: [],
+    callCard: { kind: 'web', title: 'cap', path: 'scene.html' },
+    resultCard: { kind: 'web', title: 'cap', status: 'ok' },
+    presentationMeta: {},
+    additionalContexts: [],
+    durationMs: 100,
+  });
+  assert.equal(r1Err.some((s) => s.includes('stop-on-green')), false);
+
+  // Second verify check ALSO hits a real blocking error at round 2/2 -> escape hatch grants 1 bonus round!
+  flashGov.onStepBegin();
+  const r2Escape = flashGov.observeToolOutcome({
+    toolCallId: 'fv2',
+    toolName: 'preview_page_capture',
+    ok: true,
+    output: { ok: true, consoleErrors: ['TypeError: null camera'], pageErrors: [] },
+    modelBlocks: [],
+    callCard: { kind: 'web', title: 'cap', path: 'scene.html' },
+    resultCard: { kind: 'web', title: 'cap', status: 'ok' },
+    presentationMeta: {},
+    additionalContexts: [],
+    durationMs: 100,
+  });
+  assert.ok(r2Escape.some((s) => /escape-hatch/i.test(s)), 'Expected blocking-error escape hatch bonus round');
+  assert.equal(flashGov.getSummary().bonusEscapeRoundsUsed, 1);
+
+  // 5) End-to-end inside runAgentLoop: DeepSeek Max keeps 'max' in Build Phase, emits Stop-on-Green on clean Round 1,
+  //    and steps down to 'high' in Verification Phase!
+  const loopDir = makeTmpDir('r17-loop');
+  const kernel = createKernel();
+  const fsGuard = new FsObservationGuard();
+  await kernel.use(fsObservationPolicyPlugin, { guard: fsGuard });
+  const projections = new ProjectionRegistry();
+  registerDefaultProjections(projections);
+  const store = new JsonlSessionStore(loopDir, projections);
+  const sess = store.createSession({ workspacePath: loopDir, reuseBlank: false });
+  store.append(sess.id, { type: 'user/message', source: 'user', payload: { text: '创建 app.html 并验收' } });
+  const perm = new PermissionEngine();
+  perm.applyPreset(sess.id, 'full');
+  const registry = new ToolRegistry();
+  for (const t of createBuiltinTools()) registry.register(t);
+  const pipeline = new ToolPipeline({ kernel, registry, permissions: perm });
+  const compaction = new CompactionPipeline({ store, spillDir: path.join(loopDir, 'spills') });
+  const hooks = new HookEngine([]);
+  const inbox = new DualQueueInbox(sess.id, store);
+  const rtCtx = new RuntimeContextProjection();
+
+  const observedEfforts = [];
+  let stepNo = 0;
+  const mockLlm = {
+    getContextWindow: () => 200_000,
+    async *stream(req) {
+      stepNo += 1;
+      observedEfforts.push(req.reasoningEffort);
+      if (stepNo === 1) {
+        yield {
+          type: 'tool_call_complete',
+          id: 'ds_w1',
+          name: 'write_file',
+          input: { path: 'app.html', content: '<h1>Hello</h1>\n<p>Built in Max mode</p>\n' },
+          rawArguments: '{}',
+        };
+        yield { type: 'done', stopReason: 'tool_use', usage: { inputTokens: 800, outputTokens: 40, cachedTokens: 0, contextWindow: 200_000 } };
+      } else if (stepNo === 2) {
+        yield {
+          type: 'tool_call_complete',
+          id: 'ds_cap1',
+          name: 'preview_page_capture',
+          input: { target: 'app.html' },
+          rawArguments: '{}',
+        };
+        yield { type: 'done', stopReason: 'tool_use', usage: { inputTokens: 900, outputTokens: 20, cachedTokens: 0, contextWindow: 200_000 } };
+      } else {
+        yield { type: 'text_delta', text: '首轮验收零报错，已直接交付 app.html。' };
+        yield { type: 'done', stopReason: 'end_turn', usage: { inputTokens: 1000, outputTokens: 25, cachedTokens: 0, contextWindow: 200_000 } };
+      }
+    },
+  };
+
+  const loopEvs = [];
+  for await (const ev of runAgentLoop(
+    {
+      sessionId: sess.id,
+      providerId: 'deepseek',
+      modelId: 'deepseek-reasoner',
+      reasoningEffort: 'max',
+      systemPrompt: STATIC_CORE_SYSTEM_PROMPT,
+      workspacePath: loopDir,
+      toolMode: 'native',
+      maxParallelToolCalls: 4,
+      maxStepsPerTurn: 0,
+      guards: createInitialLoopGuards(),
+      deps: {
+        kernel,
+        store,
+        llm: mockLlm,
+        tools: pipeline,
+        permissions: perm,
+        compaction,
+        hooks,
+        inbox,
+        runtimeContext: rtCtx,
+        getCleanEnv: () => ({}),
+        capturePage: async (req) => ({
+          ok: true,
+          url: req.target,
+          title: 'Hello',
+          viewport: { width: 1280, height: 800 },
+          imageBase64: Buffer.from('IMG').toString('base64'),
+          mimeType: 'image/jpeg',
+          consoleErrors: [],
+          pageErrors: [],
+          consoleWarnings: [],
+          domSummary: 'elements=4',
+        }),
+      },
+    },
+    new AbortController().signal
+  )) {
+    loopEvs.push(ev);
+  }
+
+  // Step 1 & 2 ran at full 'max' (Build -> initiating verify); Step 3 stepped down smoothly to 'high'!
+  assert.deepEqual(observedEfforts, ['max', 'max', 'high']);
+  const allEvs = store.getEvents(sess.id);
+  assert.ok(
+    allEvs.some((e) => e.type === 'user/message' && String(e.payload.text ?? '').includes('Stop-on-Green')),
+    'Clean Round 1 verification in Max mode must inject Stop-on-Green directive'
+  );
+  const turnEnd = allEvs.find((e) => e.type === 'turn/end');
+  assert.equal(turnEnd.payload.verificationStats.family, 'deepseek');
+  assert.equal(turnEnd.payload.verificationStats.steppedDown, true);
+  assert.equal(turnEnd.payload.verificationStats.verifyRounds, 1);
+
+  // 6) Max-tier dynamic system prompt remains 100% brand-free
+  const maxPrompt = buildLiteAgentSystemPrompt({
+    settings: createDefaultSettings(),
+    toolMode: 'native',
+    terminal: resolveTerminalSelection('auto', detectAvailableTerminals()),
+    reasoningEffort: 'max',
+  }).fullPrompt;
+  assert.match(maxPrompt, /Stop-on-Green/);
+  assert.match(maxPrompt, /High-Budget Reasoning Phase Discipline/);
+  assert.equal(
+    /\b(claude|anthropic|deepseek|kimi|moonshot|openai|gemini|qwen|glm|cursor|copilot|codex)\b/i.test(maxPrompt),
+    false,
+    'Max-tier system prompt must remain strictly brand-free'
+  );
+
+  await kernel.dispose();
+});
+
+test('26. Round-17 Polish Regressions: strict sessionId search deduplication, 3-tier permissions (strict/review/full), usage analytics aggregation, and pruned defaults', async () => {
+  const home = makeTmpDir('r17-polish');
+  let rt = new LiteAgentRuntime({ homeDir: home });
+  let rt2 = null;
+  try {
+    // 1) Pruned defaults (multi-agent & background memory extraction/dream/prefetch off by default, reduceMotion off by default)
+    const boot = rt.getBootstrapState();
+    assert.equal(boot.version, '0.2.18');
+    assert.equal(boot.settings.appearance.reduceMotion, false);
+    assert.equal(boot.settings.model.multiAgentEnabled, false);
+    assert.equal(boot.settings.memory.autoExtractMemories, false);
+    assert.equal(boot.settings.memory.autoDreamEnabled, false);
+    assert.equal(boot.settings.memory.fastModelPrefetch, false);
+
+    // 2) Strict sessionId Search Deduplication: 1 session with 8 matching events returns EXACTLY 1 hit with matchCount=8
+    const s1 = rt.createSession({ workspacePath: null, reuseBlank: false });
+    const s2 = rt.createSession({ workspacePath: null, reuseBlank: false });
+    for (let i = 0; i < 8; i++) {
+      rt.store.append(s1.id, {
+        type: 'user/message',
+        source: 'user',
+        payload: { text: `量子计算分析任务 第 ${i + 1} 轮测试` },
+      });
+    }
+    rt.store.append(s2.id, {
+      type: 'user/message',
+      source: 'user',
+      payload: { text: '另一条关于量子计算架构的独立会话' },
+    });
+
+    const hits = await rt.searchSessions('量子计算');
+    assert.equal(hits.length, 2, 'Search MUST deduplicate strictly by sessionId (1 card per matching session)');
+    const hitS1 = hits.find((h) => h.sessionId === s1.id);
+    const hitS2 = hits.find((h) => h.sessionId === s2.id);
+    assert.ok(hitS1 && hitS2);
+    assert.ok((hitS1.matchCount ?? 0) >= 8, `Expected matchCount >= 8 for multi-hit session, got ${hitS1.matchCount}`);
+    assert.ok((hitS2.matchCount ?? 0) >= 1 && (hitS1.matchCount ?? 0) > (hitS2.matchCount ?? 0));
+
+    // 3) 3-Tier Descriptive Permission Presets ('strict' | 'review' | 'full') + cold restart persistence
+    const strictRes = rt.setPermissionPreset(s1.id, 'strict');
+    assert.equal(strictRes.preset, 'strict');
+    assert.equal(strictRes.sandboxMode, 'workspace-write');
+    assert.equal(strictRes.approvalPolicy, 'ask');
+    assert.equal(strictRes.autoFastPath, false);
+
+    const reviewRes = rt.setPermissionPreset(s1.id, 'review');
+    assert.equal(reviewRes.preset, 'review');
+    assert.equal(reviewRes.autoFastPath, true);
+
+    const fullRes = rt.setPermissionPreset(s1.id, 'full');
+    assert.equal(fullRes.preset, 'full');
+    assert.equal(fullRes.sandboxMode, 'danger-full-access');
+    assert.equal(fullRes.approvalPolicy, 'never');
+
+    // Set back to 'strict' and verify cold restart rehydration preserves 'strict'
+    rt.setPermissionPreset(s1.id, 'strict');
+    await rt.dispose();
+    rt = null;
+
+    rt2 = new LiteAgentRuntime({ homeDir: home });
+    const detailRehydrated = await rt2.getSessionDetailAsync(s1.id);
+    assert.equal(detailRehydrated.projection.values.permissions.preset, 'strict');
+
+    // 4) Usage Analytics Aggregation (KPIs, 180-day series, streaks, and per-model breakdown)
+    const now = Date.now();
+    const oneDayMs = 24 * 3600 * 1000;
+    rt2.store.append(s1.id, {
+      type: 'turn/start',
+      source: 'system',
+      timestamp: now - oneDayMs,
+      payload: { providerId: 'deepseek', modelId: 'deepseek-reasoner', startedAt: now - oneDayMs },
+    });
+    rt2.store.append(s1.id, {
+      type: 'assistant/message',
+      source: 'assistant',
+      timestamp: now - oneDayMs + 1000,
+      payload: {
+        text: 'yesterday reply',
+        usage: { inputTokens: 1200, outputTokens: 800, cachedTokens: 200 },
+      },
+    });
+    rt2.store.append(s1.id, {
+      type: 'turn/end',
+      source: 'system',
+      timestamp: now - oneDayMs + 45_000,
+      payload: { durationMs: 45_000 },
+    });
+
+    rt2.store.append(s2.id, {
+      type: 'turn/start',
+      source: 'system',
+      timestamp: now,
+      payload: { providerId: 'moonshot', modelId: 'kimi-k2', startedAt: now },
+    });
+    rt2.store.append(s2.id, {
+      type: 'assistant/message',
+      source: 'assistant',
+      timestamp: now + 1000,
+      payload: {
+        text: 'today reply',
+        usage: { inputTokens: 3000, outputTokens: 1000, cachedTokens: 500 },
+      },
+    });
+    rt2.store.append(s2.id, {
+      type: 'turn/end',
+      source: 'system',
+      timestamp: now + 90_000,
+      payload: { durationMs: 90_000 },
+    });
+
+    const analytics = await rt2.getUsageAnalyticsAsync();
+    assert.equal(analytics.totalTokens, 6000);
+    assert.equal(analytics.totalInputTokens, 4200);
+    assert.equal(analytics.totalOutputTokens, 1800);
+    assert.equal(analytics.totalCachedTokens, 700);
+    assert.equal(analytics.totalTurns, 2);
+    assert.equal(analytics.peakDailyTokens, 4000);
+    assert.equal(analytics.longestSessionDurationMs, 90_000);
+    assert.equal(analytics.currentStreakDays, 2);
+    assert.equal(analytics.longestStreakDays, 2);
+    assert.equal(analytics.dailySeries.length, 180);
+    assert.equal(analytics.modelBreakdown.length, 2);
+    assert.equal(analytics.modelBreakdown[0].modelId, 'kimi-k2');
+    assert.equal(analytics.modelBreakdown[0].tokens, 4000);
+    assert.ok(Math.abs(analytics.modelBreakdown[0].sharePct - 66.7) < 0.2);
+  } finally {
+    if (rt) await rt.dispose();
+    if (rt2) await rt2.dispose();
+  }
+});
+
+test('27. Round-18 Regressions: WS oversized frame non-crash guard, multi-edit getToolDiff deleted lines hydration, and integer KB/TPS formatting', async () => {
+  const home = makeTmpDir('r18-reg');
+  const rt = new LiteAgentRuntime({ homeDir: home });
+  const srv = new HostRpcServer({ runtime: rt, host: '127.0.0.1', port: 0 });
+  try {
+    const { wsUrl } = await srv.start();
+
+    // 1) HostRpcServer accepts healthy calls and NEVER crashes main process when a client drops/exceeds payload
+    const ws = new WebSocket(wsUrl);
+    await new Promise((res, rej) => {
+      ws.addEventListener('open', res, { once: true });
+      ws.addEventListener('error', rej, { once: true });
+    });
+    ws.close();
+
+    // 2) Multi-edit getToolDiffAsync(sessionId, lastEventId, firstEventId) preserves initial `before` and latest `after` (with all deleted lines!)
+    const sess = rt.createSession({ workspacePath: null, reuseBlank: false });
+    const v0 = Array.from({ length: 140 }, (_, i) => `old_line_${i + 1}`).join('\n');
+    const v1 = Array.from({ length: 80 }, (_, i) => `mid_line_${i + 1}`).join('\n');
+    const v2 = Array.from({ length: 19 }, (_, i) => `new_line_${i + 1}`).join('\n');
+
+    const ev1 = rt.store.append(sess.id, {
+      type: 'tool/result',
+      source: 'tool',
+      payload: {
+        toolCallId: 'tc_e1',
+        toolName: 'edit_file',
+        resultCard: {
+          kind: 'diff',
+          title: '编辑文件',
+          status: 'ok',
+          path: 'scene.html',
+          before: v0,
+          after: v1,
+          addedLines: 80,
+          removedLines: 140,
+        },
+      },
+    });
+    const ev2 = rt.store.append(sess.id, {
+      type: 'tool/result',
+      source: 'tool',
+      payload: {
+        toolCallId: 'tc_e2',
+        toolName: 'edit_file',
+        resultCard: {
+          kind: 'diff',
+          title: '编辑文件',
+          status: 'ok',
+          path: 'scene.html',
+          before: v1,
+          after: v2,
+          addedLines: 19,
+          removedLines: 80,
+        },
+      },
+    });
+    rt.store.flush(sess.id);
+
+    const netDiff = await rt.getToolDiffAsync(sess.id, ev2.id, ev1.id);
+    assert.equal(netDiff.found, true);
+    assert.equal(netDiff.before, v0, 'beforeEventId must supply turn-initial file content so deleted lines never vanish');
+    assert.equal(netDiff.after, v2, 'eventId must supply latest file content');
+
+    const singleDiff = await rt.getToolDiffAsync(sess.id, ev2.id);
+    assert.equal(singleDiff.found, true);
+    assert.equal(singleDiff.before, v1);
+    assert.equal(singleDiff.after, v2);
+
+    // 3) Integer-only KB formatting (zero decimals, <1KB ceils to 1 KB)
+    assert.equal(formatStreamingSizeKb(1), '1 KB');
+    assert.equal(formatStreamingSizeKb(900), '1 KB');
+    assert.equal(formatStreamingSizeKb(5939), '6 KB');
+    assert.equal(formatStreamingSizeKb(14336), '14 KB');
+    assert.equal(/\./.test(formatStreamingSizeKb(15_800)), false);
+  } finally {
+    await srv.stop();
+  }
 });

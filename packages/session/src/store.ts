@@ -1,15 +1,81 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import readline from 'node:readline';
 import type {
   SessionEvent,
   SessionEventType,
   SessionMetadata,
   SurfaceOp,
+  TurnOutlineItem,
   WorkspaceSessionGroup,
 } from './types.js';
 import { SessionSurface } from './surface.js';
 import { ProjectionRegistry } from './projection.js';
+
+export function isVisibleUserTurnEvent(ev: SessionEvent): boolean {
+  return ev.type === 'user/message' && ev.source !== 'plugin' && ev.source !== 'system';
+}
+
+function summarizeTurnPrompt(ev: SessionEvent): string {
+  const raw =
+    typeof ev.payload.text === 'string'
+      ? ev.payload.text
+      : typeof ev.payload.content === 'string'
+        ? ev.payload.content
+        : '';
+  const flat = raw.replace(/\s+/g, ' ').trim();
+  if (flat) {
+    return flat.length > 120 ? `${flat.slice(0, 120)}…` : flat;
+  }
+  const atts = Array.isArray(ev.payload.attachments)
+    ? (ev.payload.attachments as Array<{ name?: string }>)
+    : [];
+  if (atts.length > 0) {
+    const names = atts
+      .map((a) => a?.name)
+      .filter((n): n is string => Boolean(n))
+      .slice(0, 2)
+      .join(', ');
+    return names ? `[附件] ${names}` : '[附件]';
+  }
+  return '…';
+}
+
+export function extractTurnOutlineFromEvents(events: readonly SessionEvent[]): TurnOutlineItem[] {
+  const out: TurnOutlineItem[] = [];
+  for (const ev of events) {
+    if (!isVisibleUserTurnEvent(ev)) continue;
+    out.push({
+      id: ev.id,
+      seq: ev.seq,
+      index: out.length + 1,
+      summary: summarizeTurnPrompt(ev),
+      timestamp: ev.timestamp,
+    });
+  }
+  return out;
+}
+
+function sliceTailByTurns(
+  events: readonly SessionEvent[],
+  tailTurns: number
+): { startIdx: number; hasEarlierVisible: boolean } {
+  const safeTurns = Math.max(1, Math.min(50, Math.round(tailTurns)));
+  const turnIndices: number[] = [];
+  for (let i = 0; i < events.length; i++) {
+    if (isVisibleUserTurnEvent(events[i]!)) {
+      turnIndices.push(i);
+    }
+  }
+  if (turnIndices.length <= safeTurns) {
+    return { startIdx: 0, hasEarlierVisible: false };
+  }
+  return {
+    startIdx: turnIndices[turnIndices.length - safeTurns]!,
+    hasEarlierVisible: true,
+  };
+}
 
 interface ActiveSessionHandle {
   meta: SessionMetadata;
@@ -36,6 +102,7 @@ export class JsonlSessionStore {
   private readonly metaIndexPath: string;
   private readonly handles = new Map<string, ActiveSessionHandle>();
   private readonly metadataMap = new Map<string, SessionMetadata>();
+  private readonly turnOutlineCache = new Map<string, TurnOutlineItem[]>();
   private readonly projections: ProjectionRegistry;
   private readonly eventListeners = new Set<(event: SessionEvent) => void>();
 
@@ -200,6 +267,376 @@ export class JsonlSessionStore {
     });
   }
 
+  /**
+   * Round-13 Item 2(1): O(window) Tail-Windowed Async Reader for instant cold session opens.
+   * Reads only the trailing byte window of large JSONL logs (>512KB) instead of decoding
+   * the entire history from byte 0 on first click.
+   */
+  async readTailWindowAsync(
+    sessionId: string,
+    options: { tailEvents?: number; tailTurns?: number } = {}
+  ): Promise<{
+    events: SessionEvent[];
+    hasMoreBefore: boolean;
+    oldestSeq: number;
+    projection: ReturnType<ProjectionRegistry['getSnapshot']>;
+    fromTailScan: boolean;
+    turnOutline: TurnOutlineItem[];
+    turnOutlineComplete: boolean;
+  }> {
+    const useTurns = typeof options.tailTurns === 'number' && options.tailTurns > 0;
+    const tailTurns = useTurns ? Math.max(1, Math.min(50, Math.round(options.tailTurns!))) : 0;
+    const tailLimit = Math.max(20, Math.min(400, Math.round(options.tailEvents ?? 80)));
+
+    // Fast path: full handle already warm in memory -> O(1) tail slice
+    const warm = this.handles.get(sessionId);
+    if (warm) {
+      const fullOutline = extractTurnOutlineFromEvents(warm.events);
+      this.turnOutlineCache.set(sessionId, fullOutline);
+      if (useTurns) {
+        const { startIdx, hasEarlierVisible } = sliceTailByTurns(warm.events, tailTurns);
+        const slice = warm.events.slice(startIdx);
+        return {
+          events: slice,
+          hasMoreBefore: hasEarlierVisible,
+          oldestSeq: slice[0]?.seq ?? 0,
+          projection: this.projections.getSnapshot(sessionId),
+          fromTailScan: false,
+          turnOutline: fullOutline,
+          turnOutlineComplete: true,
+        };
+      }
+      const start = Math.max(0, warm.events.length - tailLimit);
+      const slice = warm.events.slice(start);
+      return {
+        events: slice,
+        hasMoreBefore: start > 0,
+        oldestSeq: slice[0]?.seq ?? 0,
+        projection: this.projections.getSnapshot(sessionId),
+        fromTailScan: false,
+        turnOutline: fullOutline,
+        turnOutlineComplete: true,
+      };
+    }
+
+    const logPath = this.getLogPath(sessionId);
+    let fileSize = 0;
+    try {
+      const st = await fs.promises.stat(logPath);
+      fileSize = st.size;
+    } catch {
+      return {
+        events: [],
+        hasMoreBefore: false,
+        oldestSeq: 0,
+        projection: this.projections.getSnapshot(sessionId),
+        fromTailScan: false,
+        turnOutline: [],
+        turnOutlineComplete: true,
+      };
+    }
+
+    const SMALL_FILE_THRESHOLD = 512 * 1024;
+    if (fileSize <= SMALL_FILE_THRESHOLD) {
+      await this.ensureHandleAsync(sessionId);
+      const handle = this.handles.get(sessionId);
+      const all = handle?.events ?? [];
+      const fullOutline = extractTurnOutlineFromEvents(all);
+      this.turnOutlineCache.set(sessionId, fullOutline);
+      if (useTurns) {
+        const { startIdx, hasEarlierVisible } = sliceTailByTurns(all, tailTurns);
+        const slice = all.slice(startIdx);
+        return {
+          events: slice,
+          hasMoreBefore: hasEarlierVisible,
+          oldestSeq: slice[0]?.seq ?? 0,
+          projection: this.projections.getSnapshot(sessionId),
+          fromTailScan: false,
+          turnOutline: fullOutline,
+          turnOutlineComplete: true,
+        };
+      }
+      const start = Math.max(0, all.length - tailLimit);
+      const slice = all.slice(start);
+      return {
+        events: slice,
+        hasMoreBefore: start > 0,
+        oldestSeq: slice[0]?.seq ?? 0,
+        projection: this.projections.getSnapshot(sessionId),
+        fromTailScan: false,
+        turnOutline: fullOutline,
+        turnOutlineComplete: true,
+      };
+    }
+
+    // Large JSONL file (>512KB): read ONLY trailing 768KB chunk asynchronously!
+    const TAIL_BYTES = 768 * 1024;
+    const readStart = Math.max(0, fileSize - TAIL_BYTES);
+    const readLen = fileSize - readStart;
+    const fh = await fs.promises.open(logPath, 'r');
+    const buf = Buffer.allocUnsafe(readLen);
+    try {
+      await fh.read(buf, 0, readLen, readStart);
+    } finally {
+      await fh.close();
+    }
+
+    const rawText = buf.toString('utf8');
+    const rawLines = rawText.split('\n');
+    // Drop potentially truncated first line when reading mid-file
+    if (readStart > 0 && rawLines.length > 0) {
+      rawLines.shift();
+    }
+    const parsedTail: SessionEvent[] = [];
+    for (const line of rawLines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        parsedTail.push(JSON.parse(trimmed) as SessionEvent);
+      } catch {
+        // ignore partial line
+      }
+    }
+
+    if (useTurns) {
+      const tailTurnIndices: number[] = [];
+      for (let i = 0; i < parsedTail.length; i++) {
+        if (isVisibleUserTurnEvent(parsedTail[i]!)) {
+          tailTurnIndices.push(i);
+        }
+      }
+      // If a single massive trailing turn exceeded 768KB with no user/message boundary in the tail chunk,
+      // fall back to full async load so we always align cleanly to a complete turn start!
+      if (tailTurnIndices.length === 0) {
+        await this.ensureHandleAsync(sessionId);
+        const all = this.handles.get(sessionId)?.events ?? [];
+        const fullOutline = extractTurnOutlineFromEvents(all);
+        this.turnOutlineCache.set(sessionId, fullOutline);
+        const { startIdx, hasEarlierVisible } = sliceTailByTurns(all, tailTurns);
+        const slice = all.slice(startIdx);
+        return {
+          events: slice,
+          hasMoreBefore: hasEarlierVisible,
+          oldestSeq: slice[0]?.seq ?? 0,
+          projection: this.projections.getSnapshot(sessionId),
+          fromTailScan: false,
+          turnOutline: fullOutline,
+          turnOutlineComplete: true,
+        };
+      }
+
+      let sliceStart = 0;
+      let hasMoreBefore = false;
+      if (tailTurnIndices.length > tailTurns) {
+        sliceStart = tailTurnIndices[tailTurnIndices.length - tailTurns]!;
+        hasMoreBefore = true;
+      } else if (readStart > 0) {
+        // Start cleanly at the first complete user turn inside the tail chunk
+        sliceStart = tailTurnIndices[0]!;
+        hasMoreBefore = true;
+      } else {
+        sliceStart = 0;
+        hasMoreBefore = false;
+      }
+
+      const slice = parsedTail.slice(sliceStart);
+      const tailProjection = this.projections.replay(sessionId, parsedTail);
+      const cachedOutline = this.turnOutlineCache.get(sessionId);
+      const outline = cachedOutline ?? extractTurnOutlineFromEvents(slice);
+      return {
+        events: slice,
+        hasMoreBefore,
+        oldestSeq: slice[0]?.seq ?? 0,
+        projection: tailProjection,
+        fromTailScan: true,
+        turnOutline: outline,
+        turnOutlineComplete: Boolean(cachedOutline) || !hasMoreBefore,
+      };
+    }
+
+    const sliceStart = Math.max(0, parsedTail.length - tailLimit);
+    const slice = parsedTail.slice(sliceStart);
+    const hasMoreBefore = readStart > 0 || sliceStart > 0;
+    const tailProjection = this.projections.replay(sessionId, parsedTail);
+    const cachedOutline = this.turnOutlineCache.get(sessionId);
+    return {
+      events: slice,
+      hasMoreBefore,
+      oldestSeq: slice[0]?.seq ?? 0,
+      projection: tailProjection,
+      fromTailScan: true,
+      turnOutline: cachedOutline ?? extractTurnOutlineFromEvents(slice),
+      turnOutlineComplete: Boolean(cachedOutline) || !hasMoreBefore,
+    };
+  }
+
+  /**
+   * Fast full-session Turn Outline extractor for the Floating Turn Minimap.
+   * For large cold JSONL files, streams line-by-line and pre-filters `"user/message"`
+   * before JSON.parse so bulky tool diffs and base64 blobs are skipped in ~2-5ms.
+   */
+  async readTurnOutlineAsync(sessionId: string): Promise<TurnOutlineItem[]> {
+    const cached = this.turnOutlineCache.get(sessionId);
+    if (cached) {
+      return cached.map((item) => ({ ...item }));
+    }
+
+    const warm = this.handles.get(sessionId);
+    if (warm) {
+      const outline = extractTurnOutlineFromEvents(warm.events);
+      this.turnOutlineCache.set(sessionId, outline);
+      return outline.map((item) => ({ ...item }));
+    }
+
+    const logPath = this.getLogPath(sessionId);
+    if (!fs.existsSync(logPath)) {
+      return [];
+    }
+
+    const outline: TurnOutlineItem[] = [];
+    const stream = fs.createReadStream(logPath, { encoding: 'utf8' });
+    const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
+    try {
+      for await (const line of rl) {
+        if (!line || !line.includes('"user/message"')) continue;
+        try {
+          const ev = JSON.parse(line) as SessionEvent;
+          if (!isVisibleUserTurnEvent(ev)) continue;
+          outline.push({
+            id: ev.id,
+            seq: ev.seq,
+            index: outline.length + 1,
+            summary: summarizeTurnPrompt(ev),
+            timestamp: ev.timestamp,
+          });
+        } catch {
+          // ignore malformed line
+        }
+      }
+    } finally {
+      rl.close();
+      stream.destroy();
+    }
+
+    this.turnOutlineCache.set(sessionId, outline);
+    return outline.map((item) => ({ ...item }));
+  }
+
+  /**
+   * Paginated older-history loader strictly before `beforeSeq` (async non-blocking).
+   * - Numeric `optionsOrLimit`: legacy raw-event paging (up to N raw events before `beforeSeq`).
+   * - Object `{ turns?, targetSeq? }`: Round-14 turn-based paging that guarantees each click
+   *   loads complete User-Assistant turns (or jumps straight to `targetSeq` for Minimap navigation).
+   */
+  async readHistoryPageBeforeAsync(
+    sessionId: string,
+    beforeSeq: number,
+    optionsOrLimit: number | { limit?: number; turns?: number; targetSeq?: number } = 80
+  ): Promise<{
+    events: SessionEvent[];
+    hasMoreBefore: boolean;
+    oldestSeq: number;
+    loadedTurns: number;
+    turnOutline: TurnOutlineItem[];
+  }> {
+    await this.ensureHandleAsync(sessionId);
+    const all = this.handles.get(sessionId)?.events ?? [];
+    const fullOutline = extractTurnOutlineFromEvents(all);
+    this.turnOutlineCache.set(sessionId, fullOutline);
+
+    // Legacy raw-event limit mode (when called with a number or explicit limit without turns/targetSeq)
+    if (
+      typeof optionsOrLimit === 'number' ||
+      (typeof optionsOrLimit.turns !== 'number' && typeof optionsOrLimit.targetSeq !== 'number')
+    ) {
+      const rawLimit = typeof optionsOrLimit === 'number' ? optionsOrLimit : (optionsOrLimit.limit ?? 80);
+      const safeLimit = Math.max(20, Math.min(400, Math.round(rawLimit)));
+      const older = beforeSeq > 0 ? all.filter((e) => e.seq < beforeSeq) : all;
+      const start = Math.max(0, older.length - safeLimit);
+      const page = older.slice(start);
+      return {
+        events: page,
+        hasMoreBefore: start > 0,
+        oldestSeq: page[0]?.seq ?? 0,
+        loadedTurns: page.filter(isVisibleUserTurnEvent).length,
+        turnOutline: fullOutline,
+      };
+    }
+
+    // Round-14 Turn-Based Pagination & Direct Turn Jump
+    let endIdx = all.length;
+    if (beforeSeq > 0) {
+      const found = all.findIndex((e) => e.seq >= beforeSeq);
+      endIdx = found === -1 ? all.length : found;
+    }
+
+    const priorTurnIndices: number[] = [];
+    for (let i = 0; i < endIdx; i++) {
+      if (isVisibleUserTurnEvent(all[i]!)) {
+        priorTurnIndices.push(i);
+      }
+    }
+
+    // No earlier visible user turns remain before `beforeSeq` -> drain remaining prelude & finish cleanly
+    if (priorTurnIndices.length === 0) {
+      const page = all.slice(0, endIdx);
+      return {
+        events: page,
+        hasMoreBefore: false,
+        oldestSeq: page[0]?.seq ?? 0,
+        loadedTurns: 0,
+        turnOutline: fullOutline,
+      };
+    }
+
+    let sliceStart = 0;
+    let hasMoreBefore = false;
+
+    if (typeof optionsOrLimit.targetSeq === 'number' && optionsOrLimit.targetSeq > 0) {
+      const targetSeq = optionsOrLimit.targetSeq;
+      let targetAnchorIdx = priorTurnIndices[0]!;
+      for (const idx of priorTurnIndices) {
+        if (all[idx]!.seq <= targetSeq) {
+          targetAnchorIdx = idx;
+        } else {
+          break;
+        }
+      }
+      if (targetAnchorIdx === priorTurnIndices[0]!) {
+        sliceStart = 0;
+        hasMoreBefore = false;
+      } else {
+        sliceStart = targetAnchorIdx;
+        hasMoreBefore = true;
+      }
+    } else {
+      const turnsToLoad = Math.max(1, Math.min(30, Math.round(optionsOrLimit.turns ?? 6)));
+      if (priorTurnIndices.length <= turnsToLoad) {
+        sliceStart = 0;
+        hasMoreBefore = false;
+      } else {
+        sliceStart = priorTurnIndices[priorTurnIndices.length - turnsToLoad]!;
+        hasMoreBefore = true;
+      }
+    }
+
+    const page = all.slice(sliceStart, endIdx);
+    const loadedTurns = page.filter(isVisibleUserTurnEvent).length;
+    return {
+      events: page,
+      hasMoreBefore,
+      oldestSeq: page[0]?.seq ?? 0,
+      loadedTurns,
+      turnOutline: fullOutline,
+    };
+  }
+
+  async getEventByIdAsync(sessionId: string, eventId: string): Promise<SessionEvent | undefined> {
+    await this.ensureHandleAsync(sessionId);
+    const all = this.handles.get(sessionId)?.events ?? [];
+    return all.find((e) => e.id === eventId);
+  }
+
   createSession(options: {
     workspacePath?: string | null;
     title?: string;
@@ -271,7 +708,9 @@ export class JsonlSessionStore {
       seq,
       id: `ev_${seq}_${crypto.randomBytes(3).toString('hex')}`,
       sessionId,
-      timestamp: Date.now(),
+      timestamp: typeof (input as { timestamp?: number }).timestamp === 'number'
+        ? (input as { timestamp?: number }).timestamp!
+        : Date.now(),
       type: input.type,
       source: input.source,
       payload: input.payload,
@@ -286,6 +725,18 @@ export class JsonlSessionStore {
 
     // Update metadata index for user-visible messages
     handle.meta.updatedAt = event.timestamp;
+    if (isVisibleUserTurnEvent(event)) {
+      const cachedOutline = this.turnOutlineCache.get(sessionId);
+      if (cachedOutline) {
+        cachedOutline.push({
+          id: event.id,
+          seq: event.seq,
+          index: cachedOutline.length + 1,
+          summary: summarizeTurnPrompt(event),
+          timestamp: event.timestamp,
+        });
+      }
+    }
     if (event.type === 'user/message' && event.source !== 'plugin') {
       const text = String(event.payload.text ?? event.payload.content ?? '').trim();
       if (handle.meta.blank && text) {
@@ -422,6 +873,7 @@ export class JsonlSessionStore {
 
     handle.surface.rebuild(kept);
     this.projections.replay(sessionId, kept);
+    this.turnOutlineCache.delete(sessionId);
 
     const userMsgs = kept.filter((e) => e.type === 'user/message' && e.source !== 'plugin');
     handle.meta.messageCount = userMsgs.length;
@@ -443,6 +895,7 @@ export class JsonlSessionStore {
   deleteSession(sessionId: string): { deleted: boolean; deletedFiles: string[] } {
     const impact = this.getDeleteImpact(sessionId);
     this.handles.delete(sessionId);
+    this.turnOutlineCache.delete(sessionId);
     const existed = this.metadataMap.delete(sessionId);
     const deletedFiles: string[] = [];
     for (const f of impact.files) {

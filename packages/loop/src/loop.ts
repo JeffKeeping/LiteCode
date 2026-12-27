@@ -3,8 +3,10 @@ import path from 'node:path';
 import type { LiteContext } from '@lite-agent/kernel';
 import type { JsonlSessionStore } from '@lite-agent/session';
 import {
+  classifyLlmErrorCode,
   ContextOverflowError,
   estimateTokens,
+  isTransientLlmError,
   type ContentBlock,
   type LlmGateway,
   type LlmMessage,
@@ -28,8 +30,12 @@ import type { HookEngine } from '@lite-agent/hooks';
 import { DualQueueInbox } from './inbox.js';
 import { RuntimeContextProjection } from './runtime-context.js';
 import { StreamingToolExecutor } from './streaming-executor.js';
+import { StreamingEditTracker } from './streaming-edit-tracker.js';
+import { VerificationGovernor } from './verification-governor.js';
 
 export const NEXT_ROUND = Symbol('NEXT_ROUND');
+/** Round-15 Item 4: Calm 5-second throttled live throughput sampling interval */
+export const THROUGHPUT_THROTTLE_MS = 5000;
 
 export interface LoopGuards {
   turnCount: number;
@@ -59,7 +65,17 @@ export type LoopStreamEvent =
   | { type: 'step_start'; step: number }
   | { type: 'thinking_delta'; text: string }
   | { type: 'text_delta'; text: string }
-  | { type: 'throughput'; outputTokens: number; decodeDurationMs: number; tokensPerSec: number }
+  | { type: 'throughput'; outputTokens: number; decodeDurationMs: number; tokensPerSec: number; final?: boolean }
+  | {
+      type: 'tool_call_progress';
+      toolCallId: string;
+      toolName: string;
+      path?: string;
+      created?: boolean;
+      bytesWritten: number;
+      addedLines: number;
+      removedLines: number;
+    }
   | { type: 'tool_call_started'; toolCallId: string; toolName: string; callCard: unknown; args: Record<string, unknown> }
   | { type: 'tool_call_finished'; outcome: ToolExecutionOutcome }
   | { type: 'compaction'; layer: string; utilization: number }
@@ -69,7 +85,24 @@ export type LoopStreamEvent =
 export interface TurnRuntimeMetrics {
   decodeDurationMs: number;
   decodeOutputTokens: number;
-  consecutiveSmallEditsByFile: Map<string, number>;
+  lastThroughputEmitMs: number;
+  consecutiveTransientErrors: number;
+  governor: VerificationGovernor;
+}
+
+function waitAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 export interface LoopState {
@@ -151,11 +184,24 @@ export async function* runAgentLoop(
   const turnMetrics: TurnRuntimeMetrics = {
     decodeDurationMs: 0,
     decodeOutputTokens: 0,
-    consecutiveSmallEditsByFile: new Map<string, number>(),
+    lastThroughputEmitMs: turnStartedAt,
+    consecutiveTransientErrors: 0,
+    governor: new VerificationGovernor({
+      modelId: state.modelId,
+      providerId: state.providerId,
+      reasoningEffort: state.reasoningEffort,
+      workspacePath: state.workspacePath,
+    }),
   };
 
+  let finalTokensPerSec = 0;
+  // Round-16 Item 1 (P0): `maxStepsPerTurn <= 0` or Infinity allows unbounded productive execution
+  // across 30+ minute engineering tasks instead of silently halting at 120 steps.
+  const hasFiniteStepCap = Number.isFinite(state.maxStepsPerTurn) && state.maxStepsPerTurn > 0;
+  let lastNextSignal: typeof NEXT_ROUND | 'STOP' = 'STOP';
+
   try {
-    while (!signal.aborted && stepNumber < state.maxStepsPerTurn) {
+    while (!signal.aborted && (!hasFiniteStepCap || stepNumber < state.maxStepsPerTurn)) {
       stepNumber += 1;
       const outcome = yield* executeSingleStep(
         state,
@@ -164,6 +210,7 @@ export async function* runAgentLoop(
         turnMetrics,
         turnPermissionSnapshot
       );
+      lastNextSignal = outcome.next;
       if (outcome.lastText) finalText = outcome.lastText;
       if (outcome.next !== NEXT_ROUND) {
         finalStopReason = outcome.stopReason;
@@ -172,9 +219,22 @@ export async function* runAgentLoop(
     }
     if (signal.aborted) {
       finalStopReason = 'aborted';
+    } else if (hasFiniteStepCap && stepNumber >= state.maxStepsPerTurn && lastNextSignal === NEXT_ROUND) {
+      // Never exit silently when an explicit step cap triggers: always surface clear code & reason
+      finalStopReason = 'max_steps';
+      const notice = `任务已中止（错误码：MAX_STEPS）：已达到单轮最大步数上限（${stepNumber}/${state.maxStepsPerTurn}）。如需继续，请直接回复“继续”。`;
+      state.deps.store.append(state.sessionId, {
+        type: 'assistant/message',
+        source: 'system',
+        payload: {
+          text: notice,
+          stopReason: 'max_steps',
+          errorCode: 'MAX_STEPS',
+        },
+      });
     }
   } finally {
-    const tokensPerSec =
+    finalTokensPerSec =
       turnMetrics.decodeDurationMs >= 20 && turnMetrics.decodeOutputTokens > 0
         ? Math.round((turnMetrics.decodeOutputTokens / (Math.max(50, turnMetrics.decodeDurationMs) / 1000)) * 10) / 10
         : 0;
@@ -188,12 +248,23 @@ export async function* runAgentLoop(
         durationMs: Math.max(0, Date.now() - turnStartedAt),
         outputTokens: turnMetrics.decodeOutputTokens,
         decodeDurationMs: turnMetrics.decodeDurationMs,
-        tokensPerSec,
+        tokensPerSec: finalTokensPerSec,
+        verificationStats: turnMetrics.governor.getSummary(),
       },
     });
     state.deps.store.flush(state.sessionId);
   }
 
+  // Round-15 Item 4: Immediately settle exact final average throughput upon completion or abort
+  if (finalTokensPerSec > 0) {
+    yield {
+      type: 'throughput',
+      outputTokens: turnMetrics.decodeOutputTokens,
+      decodeDurationMs: turnMetrics.decodeDurationMs,
+      tokensPerSec: finalTokensPerSec,
+      final: true,
+    };
+  }
   yield { type: 'turn_complete', stopReason: finalStopReason, text: finalText };
   return { stopReason: finalStopReason, finalText };
 }
@@ -315,22 +386,22 @@ async function* executeSingleStep(
   let finalUsage: LlmUsage | undefined;
   let malformedToolError: string | null = null;
 
-  // Round-9 Item 6: Pure LLM decode duration & token throughput tracker (excludes tool wait!)
+  // Round-9 Item 6 + Round-15 Item 4: Pure LLM decode duration & 5-second throttled throughput tracker
   let stepDecodeStartMs: number | null = null;
   let stepEstimatedOutTokens = 0;
   let stepToolArgsChars = 0;
-  let lastThroughputEmitMs = 0;
+  const editTracker = new StreamingEditTracker({ workspacePath: state.workspacePath, throttleMs: 85 });
   const systemPromptTokens = estimateTokens(state.systemPrompt);
   const toolDefinitionTokens = estimateTokens(JSON.stringify(toolSchemas));
 
   const computeAndEmitThroughput = (nowMs: number, force: boolean): LoopStreamEvent | null => {
     if (stepDecodeStartMs === null) return null;
-    if (!force && nowMs - lastThroughputEmitMs < 350) return null;
+    if (!force && nowMs - turnMetrics.lastThroughputEmitMs < THROUGHPUT_THROTTLE_MS) return null;
     const liveStepMs = Math.max(1, nowMs - stepDecodeStartMs);
     const totalMs = turnMetrics.decodeDurationMs + liveStepMs;
     const totalOut = turnMetrics.decodeOutputTokens + stepEstimatedOutTokens;
     if (totalMs < 120 || totalOut <= 0) return null;
-    lastThroughputEmitMs = nowMs;
+    turnMetrics.lastThroughputEmitMs = nowMs;
     const tps = Math.round((totalOut / (totalMs / 1000)) * 10) / 10;
     return {
       type: 'throughput',
@@ -339,6 +410,14 @@ async function* executeSingleStep(
       tokensPerSec: tps,
     };
   };
+
+  // Round-17: Track Build vs Verification phase step budgets & smooth Max -> High verification step-down
+  turnMetrics.governor.onStepBegin();
+  const effectiveReasoningEffort = turnMetrics.governor.getEffectiveReasoningEffort();
+  const stepDownNotice = turnMetrics.governor.consumeStepDownNotice();
+  if (stepDownNotice) {
+    yield { type: 'self_heal', reason: stepDownNotice };
+  }
 
   try {
     // WAL checkpoint around LLM stream
@@ -350,7 +429,7 @@ async function* executeSingleStep(
           sessionId: state.sessionId,
           providerId: state.providerId,
           modelId: state.modelId,
-          reasoningEffort: state.reasoningEffort,
+          reasoningEffort: effectiveReasoningEffort,
           systemPrompt: state.systemPrompt,
           messages: finalMessages,
           tools: toolSchemas,
@@ -376,6 +455,9 @@ async function* executeSingleStep(
         yield { type: 'text_delta', text: chunk.text };
         const tEv = computeAndEmitThroughput(nowMs, false);
         if (tEv) yield tEv;
+      } else if (chunk.type === 'tool_call_start') {
+        if (stepDecodeStartMs === null) stepDecodeStartMs = nowMs;
+        editTracker.onStart(chunk.id, chunk.name);
       } else if (chunk.type === 'tool_call_delta') {
         if (stepDecodeStartMs === null) stepDecodeStartMs = nowMs;
         stepToolArgsChars += chunk.argumentsDelta.length;
@@ -383,8 +465,18 @@ async function* executeSingleStep(
           stepEstimatedOutTokens += Math.floor(stepToolArgsChars / 4);
           stepToolArgsChars = stepToolArgsChars % 4;
         }
+        const editSnap = editTracker.onDelta(chunk.id, chunk.argumentsDelta, nowMs);
+        if (editSnap) {
+          yield { type: 'tool_call_progress', ...editSnap };
+        }
+        const tEv = computeAndEmitThroughput(nowMs, false);
+        if (tEv) yield tEv;
       } else if (chunk.type === 'tool_call_complete') {
         if (stepDecodeStartMs === null) stepDecodeStartMs = nowMs;
+        const finalEditSnap = editTracker.flush(chunk.id);
+        if (finalEditSnap) {
+          yield { type: 'tool_call_progress', ...finalEditSnap };
+        }
         completedToolCalls.push(chunk);
         if (chunk.malformedError) {
           malformedToolError = `Malformed JSON arguments for tool "${chunk.name}": ${chunk.malformedError}`;
@@ -423,9 +515,13 @@ async function* executeSingleStep(
       }
     }
 
+    // Successful stream completion resets consecutive transient disconnect counter
+    turnMetrics.consecutiveTransientErrors = 0;
+
     // Commit pure LLM decode duration & authoritative output token count BEFORE tool waits!
     if (stepDecodeStartMs !== null) {
-      const stepMs = Math.max(1, Date.now() - stepDecodeStartMs);
+      const nowMs = Date.now();
+      const stepMs = Math.max(1, nowMs - stepDecodeStartMs);
       const authoritativeStepOut =
         finalUsage && finalUsage.outputTokens > 0
           ? finalUsage.outputTokens
@@ -436,7 +532,8 @@ async function* executeSingleStep(
         turnMetrics.decodeDurationMs >= 20 && turnMetrics.decodeOutputTokens > 0
           ? Math.round((turnMetrics.decodeOutputTokens / (Math.max(50, turnMetrics.decodeDurationMs) / 1000)) * 10) / 10
           : 0;
-      if (totalTps > 0) {
+      if (totalTps > 0 && nowMs - turnMetrics.lastThroughputEmitMs >= THROUGHPUT_THROTTLE_MS) {
+        turnMetrics.lastThroughputEmitMs = nowMs;
         yield {
           type: 'throughput',
           outputTokens: turnMetrics.decodeOutputTokens,
@@ -468,6 +565,27 @@ async function* executeSingleStep(
     if (signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
       recordAbortedPrefix(state, assistantThinking, assistantText, completedToolCalls, executor);
       return { next: 'STOP', stopReason: 'aborted', lastText: assistantText };
+    }
+
+    // Round-16 Item 1 (P0): Automatic recovery on mid-stream transient network/SSE disconnect
+    // (when no tool side effects have been dispatched yet) so 30+ minute tasks survive network blips!
+    if (
+      isTransientLlmError(err) &&
+      completedToolCalls.length === 0 &&
+      turnMetrics.consecutiveTransientErrors < 4
+    ) {
+      turnMetrics.consecutiveTransientErrors += 1;
+      const errCode = classifyLlmErrorCode(err);
+      const backoffMs = Math.min(15_000, 1500 * Math.pow(2, turnMetrics.consecutiveTransientErrors - 1));
+      yield {
+        type: 'self_heal',
+        reason: `Transient disconnect (${errCode}) — retrying step (${turnMetrics.consecutiveTransientErrors}/4) after ${Math.round(backoffMs / 1000)}s`,
+      };
+      await waitAbortable(backoffMs, signal);
+      if (signal.aborted) {
+        return { next: 'STOP', stopReason: 'aborted', lastText: '' };
+      }
+      return { next: NEXT_ROUND, stopReason: 'error', lastText: '' };
     }
     throw err;
   }
@@ -587,39 +705,12 @@ async function* executeSingleStep(
         extraContexts.push(...outcome.additionalContexts);
       }
 
-      // Round-9 Item 5: Convergence Churn Guard — detect repeated tiny micro-edits on the same file
-      if (outcome.toolName === 'edit_file' || outcome.toolName === 'write_file') {
-        const targetPath = String(outcome.resultCard?.path ?? '').trim().toLowerCase();
-        if (targetPath && outcome.ok) {
-          const added = Number(outcome.resultCard?.addedLines ?? 0);
-          const removed = Number(outcome.resultCard?.removedLines ?? 0);
-          if (added <= 5 && removed <= 5 && added + removed > 0) {
-            const nextCount = (turnMetrics.consecutiveSmallEditsByFile.get(targetPath) ?? 0) + 1;
-            turnMetrics.consecutiveSmallEditsByFile.set(targetPath, nextCount);
-            if (nextCount === 3) {
-              extraContexts.push(
-                `<convergence-guardrail>You have made ${nextCount} consecutive small edits (<=5 lines each) to "${path.basename(String(outcome.resultCard?.path ?? targetPath))}" with no new error reported. If functional and visual requirements are already met, stop micro-tweaking now, summarize your work, and deliver the final result.</convergence-guardrail>`
-              );
-            } else if (nextCount >= 5) {
-              extraContexts.push(
-                `<convergence-guardrail severity="urgent">Convergence limit reached (${nextCount} consecutive micro-edits on "${path.basename(String(outcome.resultCard?.path ?? targetPath))}"). Do NOT make further cosmetic tweaks; immediately finalize any checklist items and deliver your concise summary to the user.</convergence-guardrail>`
-              );
-            }
-          } else {
-            turnMetrics.consecutiveSmallEditsByFile.delete(targetPath);
-          }
-        }
-      } else if (
-        (outcome.toolName === 'run_shell' || outcome.toolName === 'preview_page_capture') &&
-        (!outcome.ok ||
-          (outcome.toolName === 'preview_page_capture' &&
-            typeof outcome.output === 'object' &&
-            outcome.output !== null &&
-            (((outcome.output as any).consoleErrors?.length ?? 0) > 0 ||
-              ((outcome.output as any).pageErrors?.length ?? 0) > 0)))
-      ) {
-        // Real error discovered -> reset churn counters so fixing genuine bugs is never impeded
-        turnMetrics.consecutiveSmallEditsByFile.clear();
+      // Round-9 Item 5 + Round-17: Phase-Aware Verification Governor (Stop-on-Green,
+      // Model-Family Quotas, Ephemeral Script Circuit Breaker & Micro-Edit Churn Guard)
+      const matchingCall = validToolCalls.find((c) => c.id === outcome.toolCallId);
+      const govSignals = turnMetrics.governor.observeToolOutcome(outcome, matchingCall?.input);
+      if (govSignals.length > 0) {
+        extraContexts.push(...govSignals);
       }
     }
 

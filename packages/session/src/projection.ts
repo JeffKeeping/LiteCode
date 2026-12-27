@@ -132,7 +132,8 @@ export interface PermissionViewState {
   sandboxMode: 'read-only' | 'workspace-write' | 'danger-full-access';
   approvalPolicy: 'ask' | 'never';
   planMode: boolean;
-  preset: 'review' | 'full' | 'custom';
+  autoFastPath?: boolean;
+  preset: 'strict' | 'review' | 'full' | 'custom';
 }
 
 export interface PendingApprovalItem {
@@ -239,6 +240,19 @@ export function registerDefaultProjections(registry: ProjectionRegistry): void {
     key: 'todos',
     init: () => [],
     apply: (state, ev) => {
+      // Round-16 Item 2 (P1): Strict Turn-Scoped Todo Lifecycle Isolation.
+      // Starting a new user turn immediately archives/clears prior turn's todos so finished checklists
+      // NEVER resurrect when the user starts a new conversation turn. Only explicit `todo_write`
+      // inside the new turn re-populates active todos. (Mid-turn steered messages keep current todos.)
+      if (
+        ev.type === 'turn/start' ||
+        (ev.type === 'user/message' &&
+          ev.source !== 'plugin' &&
+          ev.source !== 'system' &&
+          ev.payload.steered !== true)
+      ) {
+        return state.length === 0 ? state : [];
+      }
       if (ev.type === 'todo/update' && Array.isArray(ev.payload.todos)) {
         return applyTodoUpdatePayload(state, ev.payload);
       }
@@ -311,6 +325,7 @@ export function registerDefaultProjections(registry: ProjectionRegistry): void {
       sandboxMode: 'workspace-write',
       approvalPolicy: 'ask',
       planMode: false,
+      autoFastPath: true,
       preset: 'review',
     }),
     apply: (state, ev) => {
@@ -318,7 +333,13 @@ export function registerDefaultProjections(registry: ProjectionRegistry): void {
       if (ev.type === 'sandbox/mode' && typeof ev.payload.mode === 'string') {
         next = { ...next, sandboxMode: ev.payload.mode as PermissionViewState['sandboxMode'] };
       } else if (ev.type === 'approval/policy' && typeof ev.payload.policy === 'string') {
-        next = { ...next, approvalPolicy: ev.payload.policy as PermissionViewState['approvalPolicy'] };
+        next = {
+          ...next,
+          approvalPolicy: ev.payload.policy as PermissionViewState['approvalPolicy'],
+          ...(typeof ev.payload.autoFastPath === 'boolean'
+            ? { autoFastPath: ev.payload.autoFastPath }
+            : {}),
+        };
       } else if (ev.type === 'plan/mode' && typeof ev.payload.enabled === 'boolean') {
         next = { ...next, planMode: ev.payload.enabled };
       } else {
@@ -326,7 +347,9 @@ export function registerDefaultProjections(registry: ProjectionRegistry): void {
       }
       const preset =
         next.sandboxMode === 'workspace-write' && next.approvalPolicy === 'ask'
-          ? 'review'
+          ? next.autoFastPath === false
+            ? 'strict'
+            : 'review'
           : next.sandboxMode === 'danger-full-access' && next.approvalPolicy === 'never'
             ? 'full'
             : 'custom';

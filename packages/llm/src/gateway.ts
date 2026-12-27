@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import http from 'node:http';
+import https from 'node:https';
 import type {
   ContentBlock,
   LlmMessage,
@@ -9,12 +11,166 @@ import type {
   ModelCatalogEntry,
   ProviderRouteConfig,
 } from './types.js';
-import { ContextOverflowError } from './types.js';
+import { ContextOverflowError, isTransientLlmError, TransientNetworkError } from './types.js';
 import { ProviderCatalog, resolveCompat } from './catalog.js';
 import { CredentialsVault } from './credentials.js';
 import { ImageHighWaterManager } from './image-budget.js';
 
 const PROMPT_DYNAMIC_BOUNDARY = '__LITE_AGENT_DYNAMIC_BOUNDARY__';
+
+/**
+ * Round-16 Item 1 (P0): Dedicated long-running HTTP/HTTPS Keep-Alive agents with ZERO hard
+ * 300s undici headersTimeout/bodyTimeout ceiling + OS TCP keep-alive probes every 15s.
+ */
+const LONG_RUN_HTTP_AGENT = new http.Agent({
+  keepAlive: true,
+  keepAliveMsecs: 15_000,
+  maxSockets: 16,
+  timeout: 0,
+});
+const LONG_RUN_HTTPS_AGENT = new https.Agent({
+  keepAlive: true,
+  keepAliveMsecs: 15_000,
+  maxSockets: 16,
+  timeout: 0,
+});
+
+export const LLM_SSE_IDLE_TIMEOUT_MS = 10 * 60 * 1000; // 10 minutes idle ceiling (reset on every byte/keep-alive comment)
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (!signal) {
+    return new Promise((r) => setTimeout(r, ms));
+  }
+  if (signal.aborted) {
+    const e = new Error('Aborted');
+    e.name = 'AbortError';
+    return Promise.reject(e);
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      const e = new Error('Aborted');
+      e.name = 'AbortError';
+      reject(e);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function openKeepAliveStreamPost(
+  rawUrl: string,
+  options: {
+    headers: Record<string, string>;
+    body: string;
+    signal?: AbortSignal;
+    redirectsLeft?: number;
+  }
+): Promise<http.IncomingMessage> {
+  return new Promise((resolve, reject) => {
+    if (options.signal?.aborted) {
+      const e = new Error('Aborted');
+      e.name = 'AbortError';
+      reject(e);
+      return;
+    }
+
+    const parsed = new URL(rawUrl);
+    const isHttps = parsed.protocol === 'https:';
+    const transport = isHttps ? https : http;
+    const bodyBuf = Buffer.from(options.body, 'utf8');
+    let settled = false;
+
+    const req = transport.request(
+      parsed,
+      {
+        method: 'POST',
+        agent: isHttps ? LONG_RUN_HTTPS_AGENT : LONG_RUN_HTTP_AGENT,
+        headers: {
+          ...options.headers,
+          Connection: 'keep-alive',
+          'Content-Length': String(bodyBuf.byteLength),
+        },
+        timeout: 0,
+      },
+      (res) => {
+        res.setTimeout(0);
+        const status = res.statusCode ?? 0;
+        const location = res.headers.location;
+        const redirectsLeft = options.redirectsLeft ?? 3;
+        if (
+          (status === 301 || status === 302 || status === 307 || status === 308) &&
+          location &&
+          redirectsLeft > 0
+        ) {
+          res.resume();
+          if (settled) return;
+          settled = true;
+          options.signal?.removeEventListener('abort', onAbort);
+          const nextUrl = new URL(location, parsed).toString();
+          openKeepAliveStreamPost(nextUrl, {
+            ...options,
+            redirectsLeft: redirectsLeft - 1,
+          }).then(resolve, reject);
+          return;
+        }
+        if (settled) return;
+        settled = true;
+        resolve(res);
+      }
+    );
+
+    req.setTimeout(0);
+    req.on('socket', (socket) => {
+      socket.setTimeout(0);
+      socket.setKeepAlive(true, 15_000);
+    });
+
+    const onAbort = () => {
+      req.destroy();
+      if (!settled) {
+        settled = true;
+        const e = new Error('Aborted');
+        e.name = 'AbortError';
+        reject(e);
+      }
+    };
+    options.signal?.addEventListener('abort', onAbort, { once: true });
+
+    req.on('error', (err: NodeJS.ErrnoException) => {
+      options.signal?.removeEventListener('abort', onAbort);
+      if (settled) return;
+      settled = true;
+      if (options.signal?.aborted) {
+        const e = new Error('Aborted');
+        e.name = 'AbortError';
+        reject(e);
+        return;
+      }
+      const code = String(err.code || 'NETWORK_DISCONNECT').toUpperCase();
+      reject(new TransientNetworkError(err.message || `HTTP stream connection failed (${code})`, code));
+    });
+
+    req.write(bodyBuf);
+    req.end();
+  });
+}
+
+async function readIncomingMessageText(res: http.IncomingMessage, maxBytes = 64_000): Promise<string> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of res) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    if (total < maxBytes) {
+      chunks.push(buf.subarray(0, Math.max(0, maxBytes - total)));
+    }
+    total += buf.byteLength;
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
 
 function splitSystemPromptSegments(raw: string): string[] {
   return raw
@@ -40,7 +196,7 @@ export class LlmGateway {
     this.catalog = options.catalog;
     this.credentials = options.credentials;
     this.imageManager = options.imageManager ?? new ImageHighWaterManager();
-    this.maxRetries = options.maxRetries ?? 3;
+    this.maxRetries = options.maxRetries ?? 5;
   }
 
   getContextWindow(providerId: LlmRequest['providerId'], modelId: string): number {
@@ -148,14 +304,21 @@ export class LlmGateway {
     }
 
     if (provider.protocol === 'anthropic') {
-      yield* this.streamWithRetry(() => this.streamAnthropic(preparedRequest, provider, model, apiKey));
+      yield* this.streamWithRetry(
+        () => this.streamAnthropic(preparedRequest, provider, model, apiKey),
+        preparedRequest.signal
+      );
     } else {
-      yield* this.streamWithRetry(() => this.streamOpenAICompat(preparedRequest, provider, model, apiKey));
+      yield* this.streamWithRetry(
+        () => this.streamOpenAICompat(preparedRequest, provider, model, apiKey),
+        preparedRequest.signal
+      );
     }
   }
 
   private async *streamWithRetry(
-    factory: () => AsyncGenerator<LlmStreamChunk>
+    factory: () => AsyncGenerator<LlmStreamChunk>,
+    signal?: AbortSignal
   ): AsyncGenerator<LlmStreamChunk> {
     let attempt = 0;
     while (true) {
@@ -170,15 +333,16 @@ export class LlmGateway {
         if (err instanceof ContextOverflowError) {
           throw err;
         }
-        if (err instanceof Error && err.name === 'AbortError') {
+        if (signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
           throw err;
         }
         attempt += 1;
-        if (yieldedAny || attempt > this.maxRetries) {
+        if (yieldedAny || attempt > this.maxRetries || !isTransientLlmError(err)) {
           throw err;
         }
-        const delayMs = Math.min(8000, 400 * Math.pow(2, attempt - 1)) + Math.floor(Math.random() * 200);
-        await new Promise((r) => setTimeout(r, delayMs));
+        const delayMs =
+          Math.min(16_000, 1000 * Math.pow(2, attempt - 1)) + Math.floor(Math.random() * 350);
+        await sleepAbortable(delayMs, signal);
       }
     }
   }
@@ -204,26 +368,35 @@ export class LlmGateway {
     });
 
     const url = `${provider.baseUrl.replace(/\/+$/, '')}/chat/completions`;
-    const response = await fetch(url, {
-      method: 'POST',
+    const response = await openKeepAliveStreamPost(url, {
       headers: {
         'Content-Type': 'application/json',
+        Accept: 'text/event-stream',
         Authorization: `Bearer ${apiKey}`,
       },
       body: JSON.stringify(body),
       signal: request.signal,
     });
 
-    if (response.status === 413) {
-      const txt = await response.text();
+    const status = response.statusCode ?? 0;
+    if (status === 413) {
+      const txt = await readIncomingMessageText(response);
       throw new ContextOverflowError(txt || 'Context length exceeded (HTTP 413)', 413);
     }
-    if (!response.ok) {
-      const txt = await response.text();
+    if (status < 200 || status >= 300) {
+      const txt = await readIncomingMessageText(response);
       if (/context_length_exceeded|maximum context length|too many tokens/i.test(txt)) {
-        throw new ContextOverflowError(txt, response.status);
+        throw new ContextOverflowError(txt, status);
       }
-      throw new Error(`LLM request failed (${response.status}): ${txt.slice(0, 400)}`);
+      if (status === 408 || status === 429 || (status >= 500 && status <= 599)) {
+        const code = status === 429 ? 'RATE_LIMIT_429' : `UPSTREAM_${status}`;
+        throw new TransientNetworkError(
+          `LLM request failed (${status}): ${txt.slice(0, 400)}`,
+          code,
+          status
+        );
+      }
+      throw new Error(`LLM request failed (${status}): ${txt.slice(0, 400)}`);
     }
 
     const usage: LlmUsage = {
@@ -236,7 +409,7 @@ export class LlmGateway {
     const activeTools = new Map<number, { id: string; name: string; args: string }>();
     let stopReason: LlmStopReason = 'end_turn';
 
-    for await (const dataLine of iterateSseData(response)) {
+    for await (const dataLine of iterateSseData(response, LLM_SSE_IDLE_TIMEOUT_MS, request.signal)) {
       if (dataLine === '[DONE]') break;
       let parsed: any;
       try {
@@ -470,10 +643,10 @@ export class LlmGateway {
     }
 
     const url = `${provider.baseUrl.replace(/\/+$/, '')}/messages`;
-    const response = await fetch(url, {
-      method: 'POST',
+    const response = await openKeepAliveStreamPost(url, {
       headers: {
         'Content-Type': 'application/json',
+        Accept: 'text/event-stream',
         'x-api-key': apiKey,
         'anthropic-version': '2023-06-01',
       },
@@ -481,15 +654,24 @@ export class LlmGateway {
       signal: request.signal,
     });
 
-    if (response.status === 413) {
-      throw new ContextOverflowError(await response.text(), 413);
+    const status = response.statusCode ?? 0;
+    if (status === 413) {
+      throw new ContextOverflowError(await readIncomingMessageText(response), 413);
     }
-    if (!response.ok) {
-      const txt = await response.text();
+    if (status < 200 || status >= 300) {
+      const txt = await readIncomingMessageText(response);
       if (/prompt is too long|context window/i.test(txt)) {
-        throw new ContextOverflowError(txt, response.status);
+        throw new ContextOverflowError(txt, status);
       }
-      throw new Error(`Anthropic request failed (${response.status}): ${txt.slice(0, 400)}`);
+      if (status === 408 || status === 429 || (status >= 500 && status <= 599)) {
+        const code = status === 429 ? 'RATE_LIMIT_429' : `UPSTREAM_${status}`;
+        throw new TransientNetworkError(
+          `Anthropic request failed (${status}): ${txt.slice(0, 400)}`,
+          code,
+          status
+        );
+      }
+      throw new Error(`Anthropic request failed (${status}): ${txt.slice(0, 400)}`);
     }
 
     const usage: LlmUsage = {
@@ -502,7 +684,7 @@ export class LlmGateway {
     const blocks = new Map<number, { type: string; id?: string; name?: string; args: string }>();
     let stopReason: LlmStopReason = 'end_turn';
 
-    for await (const dataLine of iterateSseData(response)) {
+    for await (const dataLine of iterateSseData(response, LLM_SSE_IDLE_TIMEOUT_MS, request.signal)) {
       let parsed: any;
       try {
         parsed = JSON.parse(dataLine);
@@ -723,27 +905,65 @@ export class LlmGateway {
   }
 }
 
-async function* iterateSseData(response: Response, idleTimeoutMs = 120_000): AsyncGenerator<string> {
-  if (!response.body) return;
-  const reader = response.body.getReader();
+async function* iterateSseData(
+  res: http.IncomingMessage,
+  idleTimeoutMs = LLM_SSE_IDLE_TIMEOUT_MS,
+  signal?: AbortSignal
+): AsyncGenerator<string> {
   const decoder = new TextDecoder();
   let buffer = '';
+  const iterator = res[Symbol.asyncIterator]();
+
+  const onAbort = () => {
+    res.destroy();
+  };
+  signal?.addEventListener('abort', onAbort, { once: true });
+
   try {
     while (true) {
+      if (signal?.aborted) {
+        const e = new Error('Aborted');
+        e.name = 'AbortError';
+        throw e;
+      }
       let timer: ReturnType<typeof setTimeout> | null = null;
-      const readResult = await Promise.race([
-        reader.read(),
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(() => {
-            reject(new Error(`LLM SSE stream stalled for ${Math.round(idleTimeoutMs / 1000)}s with no incoming chunks`));
-          }, idleTimeoutMs);
-        }),
-      ]).finally(() => {
+      let nextChunk: IteratorResult<Buffer | string>;
+      try {
+        nextChunk = await Promise.race([
+          iterator.next(),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => {
+              res.destroy();
+              reject(
+                new TransientNetworkError(
+                  `LLM SSE stream stalled for ${Math.round(idleTimeoutMs / 1000)}s with no incoming chunks`,
+                  'SSE_IDLE_TIMEOUT'
+                )
+              );
+            }, idleTimeoutMs);
+          }),
+        ]);
+      } catch (err: any) {
+        if (signal?.aborted) {
+          const e = new Error('Aborted');
+          e.name = 'AbortError';
+          throw e;
+        }
+        if (err instanceof TransientNetworkError) throw err;
+        const code = String(err?.code || 'NETWORK_DISCONNECT').toUpperCase();
+        throw new TransientNetworkError(
+          err instanceof Error ? err.message : String(err),
+          code
+        );
+      } finally {
         if (timer) clearTimeout(timer);
-      });
-      const { value, done } = readResult;
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
+      }
+
+      if (nextChunk.done) break;
+      const raw = nextChunk.value;
+      const decoded =
+        typeof raw === 'string' ? raw : decoder.decode(raw, { stream: true });
+      buffer += decoded;
       const lines = buffer.split(/\r?\n/);
       buffer = lines.pop() ?? '';
       for (const line of lines) {
@@ -753,13 +973,16 @@ async function* iterateSseData(response: Response, idleTimeoutMs = 120_000): Asy
         }
       }
     }
+    const tail = decoder.decode();
+    if (tail) buffer += tail;
     if (buffer.startsWith('data:')) {
       const data = buffer.slice(5).trim();
       if (data) yield data;
     }
   } finally {
+    signal?.removeEventListener('abort', onAbort);
     try {
-      reader.releaseLock();
+      await iterator.return?.();
     } catch {
       // ignore
     }

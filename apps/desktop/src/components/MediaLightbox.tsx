@@ -37,8 +37,30 @@ export const MediaLightbox: React.FC<MediaLightboxProps> = ({ item, onClose }) =
   const [dragging, setDragging] = useState(false);
   const [copied, setCopied] = useState(false);
   const [saved, setSaved] = useState(false);
+  const [closing, setClosing] = useState(false);
+  const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const dragOriginRef = useRef<{ x: number; y: number; panX: number; panY: number } | null>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
+
+  const requestAnimatedClose = useCallback(() => {
+    if (closing) return;
+    setClosing(true);
+    closeTimerRef.current = setTimeout(() => {
+      closeTimerRef.current = null;
+      setClosing(false);
+      onClose();
+    }, 150);
+  }, [closing, onClose]);
+
+  useEffect(() => {
+    setClosing(false);
+    return () => {
+      if (closeTimerRef.current) {
+        clearTimeout(closeTimerRef.current);
+        closeTimerRef.current = null;
+      }
+    };
+  }, [item?.id, item?.src]);
 
   // Round-11 Item 4: Release decoded HTML5 video buffers immediately on lightbox close/switch
   useEffect(() => {
@@ -83,7 +105,7 @@ export const MediaLightbox: React.FC<MediaLightboxProps> = ({ item, onClose }) =
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
-        onClose();
+        requestAnimatedClose();
       } else if (item.kind === 'image') {
         if (e.key === '+' || e.key === '=') {
           e.preventDefault();
@@ -99,7 +121,7 @@ export const MediaLightbox: React.FC<MediaLightboxProps> = ({ item, onClose }) =
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [item, onClose, zoomIn, zoomOut, resetZoom]);
+  }, [item, requestAnimatedClose, zoomIn, zoomOut, resetZoom]);
 
   const handleCopy = async () => {
     if (!item) return;
@@ -168,12 +190,12 @@ export const MediaLightbox: React.FC<MediaLightboxProps> = ({ item, onClose }) =
 
   return (
     <div
-      className="media-lightbox-scrim"
+      className={`media-lightbox-scrim ${closing ? 'closing' : ''}`}
       role="dialog"
       aria-modal="true"
       aria-label={item.name}
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (e.target === e.currentTarget) requestAnimatedClose();
       }}
       onWheel={(e) => {
         if (item.kind !== 'image') return;
@@ -211,7 +233,7 @@ export const MediaLightbox: React.FC<MediaLightboxProps> = ({ item, onClose }) =
             className="media-lightbox-btn"
             title={t('close')}
             aria-label={t('close')}
-            onClick={onClose}
+            onClick={requestAnimatedClose}
           >
             <X size={17} strokeWidth={1.85} />
           </button>
@@ -223,7 +245,7 @@ export const MediaLightbox: React.FC<MediaLightboxProps> = ({ item, onClose }) =
         className="media-lightbox-stage"
         onMouseDown={(e) => {
           if (e.target === e.currentTarget) {
-            onClose();
+            requestAnimatedClose();
           }
         }}
         onMouseMove={(e) => {
@@ -246,7 +268,7 @@ export const MediaLightbox: React.FC<MediaLightboxProps> = ({ item, onClose }) =
             src={item.src}
             alt={item.name}
             draggable={false}
-            className={`media-lightbox-image ${zoom > 100 ? (dragging ? 'grabbing' : 'grabbable') : ''}`}
+            className={`media-lightbox-image ${zoom > 100 ? (dragging ? 'grabbing' : 'grabbable') : ''} ${dragging ? 'dragging' : ''}`}
             style={{
               transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom / 100})`,
             }}

@@ -24,7 +24,8 @@ export interface RpcResponseEnvelope {
 export class HostRpcServer {
   readonly runtime: LiteAgentRuntime;
   private readonly host: string;
-  private readonly port: number;
+  private port: number;
+  private readonly onWakeWindow?: () => void;
   private httpServer: http.Server | null = null;
   private wss: WebSocketServer | null = null;
   private readonly clients = new Set<WebSocket>();
@@ -37,6 +38,7 @@ export class HostRpcServer {
       port?: number;
       pageCaptureHandler?: (req: PageCaptureRequest) => Promise<PageCaptureResult>;
       videoDecoder?: OffscreenVideoDecoder;
+      onWakeWindow?: () => void;
     } = {}
   ) {
     this.runtime =
@@ -47,6 +49,7 @@ export class HostRpcServer {
       });
     this.host = options.host ?? '127.0.0.1';
     this.port = options.port ?? this.runtime.settingsScope.getSnapshot().value.developer.rpcPort ?? 17321;
+    this.onWakeWindow = options.onWakeWindow;
   }
 
   get url(): string {
@@ -73,6 +76,12 @@ export class HostRpcServer {
       if (req.url === '/health') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: true, app: 'Lite Agent Host RPC', port: this.port }));
+        return;
+      }
+      if (req.url === '/wake' && req.method === 'POST') {
+        this.onWakeWindow?.();
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, woken: true }));
         return;
       }
       const parsedUrl = new URL(req.url || '/', `http://${this.host}:${this.port}`);
@@ -126,9 +135,26 @@ export class HostRpcServer {
       res.end('Not Found');
     });
 
-    this.wss = new WebSocketServer({ server: this.httpServer });
+    this.wss = new WebSocketServer({
+      server: this.httpServer,
+      maxPayload: 64 * 1024 * 1024,
+    });
+    // Prevent unhandled 'error' re-emission from ws when httpServer encounters EADDRINUSE
+    this.wss.on('error', () => {
+      // Handled via httpServer 'error' rejection below
+    });
     this.wss.on('connection', (ws) => {
       this.clients.add(ws);
+      // Guard per-client WS protocol errors (e.g. RangeError: Max payload size exceeded)
+      // so a single oversized frame NEVER crashes the Electron main process!
+      ws.on('error', () => {
+        this.clients.delete(ws);
+        try {
+          ws.terminate();
+        } catch {
+          // ignore
+        }
+      });
       ws.on('close', () => {
         this.clients.delete(ws);
       });
@@ -147,8 +173,25 @@ export class HostRpcServer {
     });
 
     await new Promise<void>((resolve, reject) => {
-      this.httpServer!.once('error', reject);
-      this.httpServer!.listen(this.port, this.host, () => resolve());
+      const onErr = (err: Error) => {
+        this.httpServer?.off('listening', onListen);
+        this.wss?.close();
+        this.wss = null;
+        this.httpServer = null;
+        reject(err);
+      };
+      const onListen = () => {
+        this.httpServer?.off('error', onErr);
+        const addr = this.httpServer?.address();
+        if (addr && typeof addr === 'object' && typeof addr.port === 'number' && addr.port > 0) {
+          this.port = addr.port;
+          this.runtime.setHttpBaseUrl(`http://${this.host}:${this.port}`);
+        }
+        resolve();
+      };
+      this.httpServer!.once('error', onErr);
+      this.httpServer!.once('listening', onListen);
+      this.httpServer!.listen(this.port, this.host);
     });
 
     return { host: this.host, port: this.port, wsUrl: this.url };
@@ -193,7 +236,34 @@ export class HostRpcServer {
       case 'workspace.unmount':
         return rt.unmountWorkspace(String(params.workspacePath ?? ''));
       case 'session.get':
-        return rt.getSessionDetailAsync(String(params.sessionId));
+        return rt.getSessionDetailAsync(String(params.sessionId), {
+          tailEvents: typeof params.tailEvents === 'number' ? params.tailEvents : undefined,
+          tailTurns: typeof params.tailTurns === 'number' ? params.tailTurns : undefined,
+        });
+      case 'session.getHistoryPage':
+        return rt.getSessionHistoryPageAsync(
+          String(params.sessionId),
+          Number(params.beforeSeq ?? 0),
+          typeof params.turns === 'number' || typeof params.targetSeq === 'number'
+            ? {
+                turns: typeof params.turns === 'number' ? params.turns : undefined,
+                targetSeq: typeof params.targetSeq === 'number' ? params.targetSeq : undefined,
+                limit: typeof params.limit === 'number' ? params.limit : undefined,
+              }
+            : typeof params.limit === 'number'
+              ? params.limit
+              : 80
+        );
+      case 'session.getTurnOutline':
+        return rt.getSessionTurnOutlineAsync(String(params.sessionId));
+      case 'session.getToolDiff':
+        return rt.getToolDiffAsync(
+          String(params.sessionId),
+          String(params.eventId ?? ''),
+          typeof params.beforeEventId === 'string' && params.beforeEventId
+            ? params.beforeEventId
+            : undefined
+        );
       case 'session.deleteImpact':
         return rt.getSessionDeleteImpact(String(params.sessionId));
       case 'session.delete':
@@ -214,6 +284,8 @@ export class HostRpcServer {
         return { cancelled: rt.cancelSession(String(params.sessionId)) };
       case 'session.search':
         return rt.searchSessions(String(params.query ?? ''), params.activeSessionId);
+      case 'analytics.getSummary':
+        return rt.getUsageAnalyticsAsync();
       case 'session.uploadAttachment':
         return rt.uploadAttachment(params as any);
       case 'attachment.importLocal':

@@ -33,6 +33,7 @@ export interface LiteAgentSettings extends Record<string, unknown> {
     fontSize: 'compact' | 'default' | 'comfortable';
     showThinkingProcess: boolean;
     autoOpenInspector: boolean;
+    reduceMotion?: boolean;
   };
   model: {
     activeProviderId: ProviderId | null;
@@ -44,7 +45,7 @@ export interface LiteAgentSettings extends Record<string, unknown> {
     providerOverrides: Record<string, { baseUrl?: string; enabled?: boolean }>;
   };
   permissions: {
-    defaultPreset: 'review' | 'full';
+    defaultPreset: 'strict' | 'review' | 'full';
     autoFastPath: boolean;
     strictInvariants: boolean;
   };
@@ -92,12 +93,13 @@ export function createDefaultSettings(): LiteAgentSettings {
       fontSize: 'default',
       showThinkingProcess: true,
       autoOpenInspector: false,
+      reduceMotion: false,
     },
     model: {
       activeProviderId: null,
       activeModelId: null,
       reasoningEffort: 'high',
-      multiAgentEnabled: true,
+      multiAgentEnabled: false,
       toolMode: 'native',
       configuredProviders: [],
       providerOverrides: {},
@@ -117,8 +119,8 @@ export function createDefaultSettings(): LiteAgentSettings {
       maxParallelToolCalls: 12,
     },
     memory: {
-      autoExtractMemories: true,
-      autoDreamEnabled: true,
+      autoExtractMemories: false,
+      autoDreamEnabled: false,
       fastModelPrefetch: false,
     },
     hooks: {

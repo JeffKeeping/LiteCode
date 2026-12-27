@@ -658,7 +658,7 @@ export function createBuiltinTools(): BuiltTool<any, any>[] {
   const todoWriteTool = buildTool({
     name: 'todo_write',
     description:
-      'Update the live task checklist shown above the user composer. Call INCREMENTALLY throughout a multi-step task: create the checklist up front, mark the current step `in_progress` before starting it, and mark each step `done` IMMEDIATELY when finished (never wait until the end to mark everything done at once). Set `merge: true` to patch individual item statuses by `id`, or omit `merge` to submit the full list.',
+      'Update the live task checklist shown above the user composer. Call INCREMENTALLY throughout a multi-step task: create the checklist up front, mark the current step `in_progress` before starting it, and mark each step `done` IMMEDIATELY when finished (never wait until the end to mark everything done at once). Set `merge: true` to patch individual item statuses by `id`, or omit `merge` to submit the full list. STRICT LANGUAGE RULE: Every todo item `text` MUST strictly match the user\'s conversation language (e.g. write concise, natural Simplified Chinese whenever the user writes in Chinese — never output English todos in a Chinese conversation, even if internal reasoning uses English).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -668,11 +668,17 @@ export function createBuiltinTools(): BuiltTool<any, any>[] {
         },
         todos: {
           type: 'array',
+          description:
+            'Checklist items shown directly to the user. Every item text MUST strictly match the user\'s conversation language (简体中文 for Chinese conversations).',
           items: {
             type: 'object',
             properties: {
               id: { type: 'string' },
-              text: { type: 'string' },
+              text: {
+                type: 'string',
+                description:
+                  'Concise task title displayed to the user. MUST strictly use the same language as the user\'s messages (e.g. concise Simplified Chinese when the user communicates in Chinese; never English in a Chinese session).',
+              },
               status: { type: 'string', enum: ['pending', 'in_progress', 'done'] },
             },
             required: ['id', 'status'],
@@ -875,11 +881,32 @@ export function createBuiltinTools(): BuiltTool<any, any>[] {
       const errs =
         (Array.isArray(meta?.consoleErrors) ? meta.consoleErrors.length : 0) +
         (Array.isArray(meta?.pageErrors) ? meta.pageErrors.length : 0);
+      const vw = Number(meta?.viewport?.width ?? 1280);
+      const vh = Number(meta?.viewport?.height ?? 800);
       const summary = meta?.ok
         ? errs === 0
-          ? `截图完成 · 无控制台报错 (${meta.viewport?.width ?? 1280}x${meta.viewport?.height ?? 800})`
+          ? `截图完成 · 无控制台报错 (${vw}x${vh})`
           : `截图完成 · 检测到 ${errs} 条报错`
         : String(meta?.error ?? '截图失败');
+      const cardMeta: Record<string, any> = {
+        width: vw,
+        height: vh,
+      };
+      if (typeof meta?.mimeType === 'string' && meta.mimeType) {
+        cardMeta.captureMimeType = meta.mimeType;
+      }
+      if (typeof meta?.captureAttachmentId === 'string' && meta.captureAttachmentId) {
+        cardMeta.captureAttachmentId = meta.captureAttachmentId;
+      }
+      if (typeof meta?.captureMediaUrl === 'string' && meta.captureMediaUrl) {
+        cardMeta.captureMediaUrl = meta.captureMediaUrl;
+      }
+      if (typeof meta?.captureLocalPath === 'string' && meta.captureLocalPath) {
+        cardMeta.captureLocalPath = meta.captureLocalPath;
+      }
+      if (typeof meta?.title === 'string' && meta.title) {
+        cardMeta.pageTitle = meta.title;
+      }
       return {
         kind: 'web',
         title: '静默视觉自检',
@@ -891,6 +918,7 @@ export function createBuiltinTools(): BuiltTool<any, any>[] {
           ...(Array.isArray(meta?.consoleErrors) ? meta.consoleErrors.map((e: string) => `[console.error] ${e}`) : []),
           ...(Array.isArray(meta?.pageErrors) ? meta.pageErrors.map((e: string) => `[pageerror] ${e}`) : []),
         ].join('\n'),
+        meta: cardMeta,
       };
     },
   });

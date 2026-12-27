@@ -40,17 +40,48 @@ export function formatTruncatedPercent2(part: number, total: number): string {
 export const ContextUsageRing: React.FC<ContextUsageRingProps> = React.memo(({ tokenMeter }) => {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
+  const [rendered, setRendered] = useState(false);
+  const [closing, setClosing] = useState(false);
   const wrapRef = useRef<HTMLDivElement>(null);
+  const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const openPopover = () => {
+    if (closeTimerRef.current) {
+      clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+    setClosing(false);
+    setRendered(true);
+    setOpen(true);
+  };
+
+  const closePopover = () => {
+    if (!open && !rendered) return;
+    setOpen(false);
+    setClosing(true);
+    if (closeTimerRef.current) clearTimeout(closeTimerRef.current);
+    closeTimerRef.current = setTimeout(() => {
+      closeTimerRef.current = null;
+      setRendered(false);
+      setClosing(false);
+    }, 125);
+  };
 
   useEffect(() => {
-    if (!open) return;
+    return () => {
+      if (closeTimerRef.current) clearTimeout(closeTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!rendered) return;
     const onDocClick = (e: MouseEvent) => {
       if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
-        setOpen(false);
+        closePopover();
       }
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false);
+      if (e.key === 'Escape') closePopover();
     };
     document.addEventListener('mousedown', onDocClick);
     document.addEventListener('keydown', onKey);
@@ -58,7 +89,7 @@ export const ContextUsageRing: React.FC<ContextUsageRingProps> = React.memo(({ t
       document.removeEventListener('mousedown', onDocClick);
       document.removeEventListener('keydown', onKey);
     };
-  }, [open]);
+  }, [rendered, open]);
 
   const meter = tokenMeter ?? DEFAULT_METER;
   const rawUtil = Number.isFinite(meter.utilization) ? meter.utilization : 0;
@@ -101,7 +132,7 @@ export const ContextUsageRing: React.FC<ContextUsageRingProps> = React.memo(({ t
         aria-expanded={open}
         aria-label={`${t('inspectorContext')} ${pct}%`}
         title={`${t('inspectorContext')}: ${pct}%`}
-        onClick={() => setOpen((v) => !v)}
+        onClick={() => (open ? closePopover() : openPopover())}
       >
         <svg
           className="context-ring-svg"
@@ -135,8 +166,13 @@ export const ContextUsageRing: React.FC<ContextUsageRingProps> = React.memo(({ t
         <span className="context-ring-pct">{pct}%</span>
       </button>
 
-      {open && (
-        <div className="usage-popover" role="dialog" aria-label={t('inspectorContext')}>
+      {rendered && (
+        <div
+          className="usage-popover"
+          data-state={closing ? 'closing' : 'open'}
+          role="dialog"
+          aria-label={t('inspectorContext')}
+        >
           <div className="usage-popover-head">
             <span className="usage-popover-title">{t('inspectorContext')}</span>
             <span className={`usage-popover-pct ${toneClass}`}>

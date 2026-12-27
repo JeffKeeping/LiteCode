@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { CheckCircle2, ChevronDown, ChevronUp, Circle, ListTodo } from 'lucide-react';
+import { CheckCircle2, ChevronUp, Circle, ListTodo } from 'lucide-react';
 import { useI18n } from '../i18n';
 import type { TodoItem } from '../types';
 import { BrandTimerIcon } from './BrandIcons';
@@ -53,6 +53,7 @@ export const FloatingTodoBar: React.FC<FloatingTodoBarProps> = React.memo(({ tod
     if (normalized.length === 0) {
       wasActiveRef.current = false;
       setPhase('hidden');
+      setExpanded(false);
       return;
     }
 
@@ -118,33 +119,37 @@ export const FloatingTodoBar: React.FC<FloatingTodoBarProps> = React.memo(({ tod
           <span className="floating-todo-mini-bar" aria-hidden="true">
             <span
               className="floating-todo-mini-fill"
-              style={{ width: `${summary.pct}%` }}
+              style={{ transform: `scaleX(${Math.max(0, Math.min(1, summary.pct / 100))})` }}
             />
           </span>
-          {expanded ? (
-            <ChevronDown size={14} strokeWidth={1.7} />
-          ) : (
-            <ChevronUp size={14} strokeWidth={1.7} />
-          )}
+          <ChevronUp
+            size={14}
+            strokeWidth={1.7}
+            className={`floating-todo-chevron ${expanded ? 'open' : ''}`}
+          />
         </span>
       </button>
 
-      {expanded && (
-        <div className="floating-todo-list">
-          {normalized.map((item) => (
-            <div className={`floating-todo-row ${item.status}`} key={item.id}>
-              {item.status === 'done' ? (
-                <CheckCircle2 size={14} color="var(--status-ok)" strokeWidth={1.8} />
-              ) : item.status === 'in_progress' ? (
-                <BrandTimerIcon size={14} color="var(--accent)" strokeWidth={1.7} />
-              ) : (
-                <Circle size={14} color="var(--text-muted)" strokeWidth={1.5} />
-              )}
-              <span className="floating-todo-text">{item.text}</span>
-            </div>
-          ))}
+      <div className={`accordion-grid ${expanded ? 'open' : 'closed'}`}>
+        <div className="accordion-grid-inner">
+          <div className="floating-todo-list">
+            {normalized.map((item) => (
+              <div className={`floating-todo-row ${item.status}`} key={item.id}>
+                <span className={`floating-todo-check-icon ${item.status}`} aria-hidden="true">
+                  {item.status === 'done' ? (
+                    <CheckCircle2 size={14} color="var(--status-ok)" strokeWidth={1.8} />
+                  ) : item.status === 'in_progress' ? (
+                    <BrandTimerIcon size={14} color="var(--accent)" strokeWidth={1.7} />
+                  ) : (
+                    <Circle size={14} color="var(--text-muted)" strokeWidth={1.5} />
+                  )}
+                </span>
+                <span className="floating-todo-text">{item.text}</span>
+              </div>
+            ))}
+          </div>
         </div>
-      )}
+      </div>
     </div>
   );
 });

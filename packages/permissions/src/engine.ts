@@ -32,7 +32,15 @@ export function presetToAxes(
       sandboxMode: 'danger-full-access',
       approvalPolicy: 'never',
       planMode,
-      autoFastPath,
+      autoFastPath: true,
+    };
+  }
+  if (preset === 'strict') {
+    return {
+      sandboxMode: 'workspace-write',
+      approvalPolicy: 'ask',
+      planMode,
+      autoFastPath: false,
     };
   }
   return {
@@ -43,8 +51,12 @@ export function presetToAxes(
   };
 }
 
-export function axesToPreset(axes: Pick<PermissionAxes, 'sandboxMode' | 'approvalPolicy'>): PermissionPreset {
-  if (axes.sandboxMode === 'workspace-write' && axes.approvalPolicy === 'ask') return 'review';
+export function axesToPreset(
+  axes: Pick<PermissionAxes, 'sandboxMode' | 'approvalPolicy'> & { autoFastPath?: boolean }
+): PermissionPreset {
+  if (axes.sandboxMode === 'workspace-write' && axes.approvalPolicy === 'ask') {
+    return axes.autoFastPath === false ? 'strict' : 'review';
+  }
   if (axes.sandboxMode === 'danger-full-access' && axes.approvalPolicy === 'never') return 'full';
   return 'custom';
 }
@@ -87,7 +99,7 @@ export class PermissionEngine {
 
   applyPreset(sessionId: string, preset: Exclude<PermissionPreset, 'custom'>): PermissionAxes {
     const current = this.getAxes(sessionId);
-    const next = presetToAxes(preset, current.planMode, current.autoFastPath);
+    const next = presetToAxes(preset, current.planMode, preset !== 'strict');
     this.sessionAxes.set(sessionId, next);
     return { ...next };
   }

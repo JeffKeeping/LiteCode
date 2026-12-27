@@ -9,7 +9,6 @@ import {
 import { useI18n } from '../i18n';
 import {
   BrandModelCoreIcon,
-  BrandMultiAgentIcon,
   BrandReasoningTierIcon,
 } from './BrandIcons';
 import type {
@@ -23,44 +22,79 @@ interface CompositeStatusTriggerProps {
   activeProviderId: ProviderId | null;
   activeModelId: string | null;
   reasoningEffort: ReasoningEffort;
-  multiAgentEnabled: boolean;
-  activeSubagentCount: number;
   onSelectModel: (providerId: ProviderId, modelId: string, nextEffort: ReasoningEffort) => void;
   onSelectEffort: (effort: ReasoningEffort) => void;
-  onToggleMultiAgent: (enabled: boolean) => void;
   onScanProvider: (providerId: ProviderId) => Promise<void>;
   onOpenModelSettings: () => void;
 }
+
+const POPOVER_EXIT_MS = 125;
 
 export const CompositeStatusTrigger: React.FC<CompositeStatusTriggerProps> = ({
   providers,
   activeProviderId,
   activeModelId,
   reasoningEffort,
-  multiAgentEnabled,
-  activeSubagentCount,
   onSelectModel,
   onSelectEffort,
-  onToggleMultiAgent,
   onScanProvider,
   onOpenModelSettings,
 }) => {
   const { t, effortLabel } = useI18n();
   const [open, setOpen] = useState(false);
+  const [rendered, setRendered] = useState(false);
+  const [closing, setClosing] = useState(false);
   const [submenu, setSubmenu] = useState<'models' | 'effort' | null>(null);
   const [scanningId, setScanningId] = useState<ProviderId | null>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
+  const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const openPopover = () => {
+    if (closeTimerRef.current) {
+      clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+    setClosing(false);
+    setRendered(true);
+    setOpen(true);
+  };
+
+  const closePopover = () => {
+    if (!open && !rendered) return;
+    setOpen(false);
+    setSubmenu(null);
+    setClosing(true);
+    if (closeTimerRef.current) clearTimeout(closeTimerRef.current);
+    closeTimerRef.current = setTimeout(() => {
+      closeTimerRef.current = null;
+      setRendered(false);
+      setClosing(false);
+    }, POPOVER_EXIT_MS);
+  };
 
   useEffect(() => {
+    return () => {
+      if (closeTimerRef.current) clearTimeout(closeTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!rendered) return;
     const onDocClick = (e: MouseEvent) => {
       if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
-        setOpen(false);
-        setSubmenu(null);
+        closePopover();
       }
     };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') closePopover();
+    };
     document.addEventListener('mousedown', onDocClick);
-    return () => document.removeEventListener('mousedown', onDocClick);
-  }, []);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDocClick);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [rendered, open]);
 
   const currentProvider = activeProviderId
     ? providers.find((p) => p.id === activeProviderId)
@@ -76,26 +110,16 @@ export const CompositeStatusTrigger: React.FC<CompositeStatusTriggerProps> = ({
 
   return (
     <div className="composite-trigger-wrap" ref={wrapRef}>
-      {/* Item 5 & 7: Inline Model Selector beside Submit button — no version badge (1214), shows "请选择模型" when unconfigured */}
       <button
         type="button"
         className={`model-trigger-inline ${open ? 'open' : ''} ${!isConfigured ? 'placeholder' : ''}`}
         aria-haspopup="menu"
         aria-expanded={open}
-        onClick={() => {
-          setOpen((v) => !v);
-          if (open) setSubmenu(null);
-        }}
+        onClick={() => (open ? closePopover() : openPopover())}
       >
         {isConfigured ? (
           <>
             <span className="composite-model-name">{currentModel!.name}</span>
-            {multiAgentEnabled && (
-              <span className="composite-blue-flag" title={t('multiAgent')}>
-                <BrandMultiAgentIcon size={13.5} strokeWidth={1.65} />
-                {activeSubagentCount > 0 && <span>{activeSubagentCount}</span>}
-              </span>
-            )}
             <span className="composite-blue-flag">{effortText}</span>
           </>
         ) : (
@@ -108,10 +132,10 @@ export const CompositeStatusTrigger: React.FC<CompositeStatusTriggerProps> = ({
         />
       </button>
 
-      {/* Item 6: Pruned Model Popover — "工具模式" removed; "多智能体" upgraded to inline Toggle Switch */}
-      {open && (
+      {rendered && (
         <div
           className="cascading-root-popover"
+          data-state={closing ? 'closing' : 'open'}
           style={{ left: 'auto', right: 0 }}
           role="menu"
         >
@@ -146,8 +170,7 @@ export const CompositeStatusTrigger: React.FC<CompositeStatusTriggerProps> = ({
                       className="btn-pill-primary"
                       style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 5 }}
                       onClick={() => {
-                        setOpen(false);
-                        setSubmenu(null);
+                        closePopover();
                         onOpenModelSettings();
                       }}
                     >
@@ -167,6 +190,7 @@ export const CompositeStatusTrigger: React.FC<CompositeStatusTriggerProps> = ({
                             className="icon-btn"
                             style={{ width: 20, height: 20 }}
                             title={t('scanModels')}
+                            disabled={scanningId === provider.id}
                             onClick={async (e) => {
                               e.stopPropagation();
                               setScanningId(provider.id);
@@ -193,8 +217,7 @@ export const CompositeStatusTrigger: React.FC<CompositeStatusTriggerProps> = ({
                                   ? reasoningEffort
                                   : m.defaultEffort;
                                 onSelectModel(provider.id, m.id, nextEffort);
-                                setOpen(false);
-                                setSubmenu(null);
+                                closePopover();
                               }}
                             >
                               <span>{m.name}</span>
@@ -213,8 +236,7 @@ export const CompositeStatusTrigger: React.FC<CompositeStatusTriggerProps> = ({
                       type="button"
                       className="popover-item"
                       onClick={() => {
-                        setOpen(false);
-                        setSubmenu(null);
+                        closePopover();
                         onOpenModelSettings();
                       }}
                     >
@@ -262,8 +284,7 @@ export const CompositeStatusTrigger: React.FC<CompositeStatusTriggerProps> = ({
                         className="popover-item"
                         onClick={() => {
                           onSelectEffort(tier);
-                          setOpen(false);
-                          setSubmenu(null);
+                          closePopover();
                         }}
                       >
                         <span>{effortLabel(tier)}</span>
@@ -279,32 +300,6 @@ export const CompositeStatusTrigger: React.FC<CompositeStatusTriggerProps> = ({
               )}
             </div>
           )}
-
-          {/* Row 3: Multi-Agent with Inline Toggle Switch (Item 6) */}
-          <div
-            className="popover-item"
-            style={{ cursor: 'pointer' }}
-            onMouseEnter={() => setSubmenu(null)}
-            onClick={() => onToggleMultiAgent(!multiAgentEnabled)}
-          >
-            <span className="popover-item-left">
-              <BrandMultiAgentIcon size={14.5} strokeWidth={1.65} />
-              <span>{t('multiAgent')}</span>
-            </span>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={multiAgentEnabled}
-              aria-label={t('multiAgent')}
-              className={`toggle-switch sm ${multiAgentEnabled ? 'on' : ''}`}
-              onClick={(e) => {
-                e.stopPropagation();
-                onToggleMultiAgent(!multiAgentEnabled);
-              }}
-            >
-              <span className="toggle-thumb" />
-            </button>
-          </div>
         </div>
       )}
     </div>

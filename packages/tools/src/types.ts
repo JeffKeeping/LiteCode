@@ -69,6 +69,9 @@ export interface PageCaptureResult {
   viewport: { width: number; height: number };
   imageBase64?: string;
   mimeType?: string;
+  captureAttachmentId?: string;
+  captureMediaUrl?: string;
+  captureLocalPath?: string;
   consoleErrors: string[];
   pageErrors: string[];
   consoleWarnings: string[];

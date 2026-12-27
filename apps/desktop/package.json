@@ -1,6 +1,6 @@
 {
   "name": "@lite-agent/desktop",
-  "version": "0.2.8",
+  "version": "0.2.18",
   "private": true,
   "description": "Lite Agent - Minimalist Microkernel Multi-Model AI Desktop Agent",
   "author": "Lite Agent",

@@ -6,6 +6,7 @@ import {
   ChevronDown,
   Play,
   Plus,
+  ShieldAlert,
   Square,
   X,
 } from 'lucide-react';
@@ -45,8 +46,6 @@ interface PromptComposerProps {
   activeProviderId: ProviderId | null;
   activeModelId: string | null;
   reasoningEffort: ReasoningEffort;
-  multiAgentEnabled: boolean;
-  activeSubagentCount: number;
   inbox: InboxQueueState;
   guardError: string | null;
   onDismissGuardError: () => void;
@@ -55,11 +54,11 @@ interface PromptComposerProps {
   onCancelQueued: (id: string) => void;
   onImportLocalFiles: (filePaths: string[]) => Promise<AttachmentMeta[]>;
   onUploadAttachment: (file: File) => Promise<AttachmentMeta>;
+  onDropError?: (message: string) => void;
   onOpenMediaLightbox: (item: LightboxMediaItem) => void;
-  onSelectPermissionPreset: (preset: 'review' | 'full') => void;
+  onSelectPermissionPreset: (preset: 'strict' | 'review' | 'full') => void;
   onSelectModel: (providerId: ProviderId, modelId: string, nextEffort: ReasoningEffort) => void;
   onSelectEffort: (effort: ReasoningEffort) => void;
-  onToggleMultiAgent: (enabled: boolean) => void;
   onScanProvider: (providerId: ProviderId) => Promise<void>;
   onOpenModelSettings: () => void;
 }
@@ -157,8 +156,6 @@ export const PromptComposer: React.FC<PromptComposerProps> = ({
   activeProviderId,
   activeModelId,
   reasoningEffort,
-  multiAgentEnabled,
-  activeSubagentCount,
   inbox,
   guardError,
   onDismissGuardError,
@@ -167,18 +164,22 @@ export const PromptComposer: React.FC<PromptComposerProps> = ({
   onCancelQueued,
   onImportLocalFiles,
   onUploadAttachment,
+  onDropError,
   onOpenMediaLightbox,
   onSelectPermissionPreset,
   onSelectModel,
   onSelectEffort,
-  onToggleMultiAgent,
   onScanProvider,
   onOpenModelSettings,
 }) => {
   const { t } = useI18n();
   const [mediaAttachments, setMediaAttachments] = useState<AttachmentMeta[]>([]);
+  const [removingAttIds, setRemovingAttIds] = useState<Record<string, boolean>>({});
   const [hasEditorContent, setHasEditorContent] = useState(false);
   const [permMenuOpen, setPermMenuOpen] = useState(false);
+  const [permMenuRendered, setPermMenuRendered] = useState(false);
+  const [permMenuClosing, setPermMenuClosing] = useState(false);
+  const permCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [dragActive, setDragActive] = useState(false);
   const permRef = useRef<HTMLDivElement>(null);
   const editorRef = useRef<HTMLDivElement>(null);
@@ -342,13 +343,48 @@ export const PromptComposer: React.FC<PromptComposerProps> = ({
     });
   }, [draftOverride, onConsumeDraftOverride, syncEditorState]);
 
+  const openPermMenu = useCallback(() => {
+    if (permCloseTimerRef.current) {
+      clearTimeout(permCloseTimerRef.current);
+      permCloseTimerRef.current = null;
+    }
+    setPermMenuClosing(false);
+    setPermMenuRendered(true);
+    setPermMenuOpen(true);
+  }, []);
+
+  const closePermMenu = useCallback(() => {
+    setPermMenuOpen(false);
+    setPermMenuClosing(true);
+    if (permCloseTimerRef.current) clearTimeout(permCloseTimerRef.current);
+    permCloseTimerRef.current = setTimeout(() => {
+      permCloseTimerRef.current = null;
+      setPermMenuRendered(false);
+      setPermMenuClosing(false);
+    }, 125);
+  }, []);
+
   useEffect(() => {
+    return () => {
+      if (permCloseTimerRef.current) clearTimeout(permCloseTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!permMenuRendered) return;
     const onDocClick = (e: MouseEvent) => {
-      if (permRef.current && !permRef.current.contains(e.target as Node)) setPermMenuOpen(false);
+      if (permRef.current && !permRef.current.contains(e.target as Node)) closePermMenu();
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') closePermMenu();
     };
     document.addEventListener('mousedown', onDocClick);
-    return () => document.removeEventListener('mousedown', onDocClick);
-  }, []);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDocClick);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [permMenuRendered, closePermMenu]);
 
   const extractEditorPayload = useCallback((): { text: string; docAttachments: AttachmentMeta[] } => {
     const editor = editorRef.current;
@@ -434,22 +470,33 @@ export const PromptComposer: React.FC<PromptComposerProps> = ({
     if (!files || files.length === 0) return;
     const localPaths: string[] = [];
     const fallbackFiles: File[] = [];
+    const MAX_FALLBACK_WS_BYTES = 12 * 1024 * 1024;
+    let rejectedOversize = false;
 
     for (const file of Array.from(files)) {
-      const electronPath = (file as File & { path?: string }).path;
+      const electronPath =
+        window.liteAgentElectron?.getPathForFile?.(file) ||
+        (file as File & { path?: string }).path ||
+        '';
       if (electronPath && typeof electronPath === 'string' && electronPath.trim()) {
         localPaths.push(electronPath);
+      } else if (file.size > MAX_FALLBACK_WS_BYTES) {
+        rejectedOversize = true;
       } else {
         fallbackFiles.push(file);
       }
+    }
+
+    if (rejectedOversize) {
+      onDropError?.(t('fileDropTooLarge'));
     }
 
     if (localPaths.length > 0) {
       try {
         const metas = await onImportLocalFiles(localPaths);
         routeImportedAttachments(metas);
-      } catch {
-        // ignore import errors
+      } catch (err) {
+        onDropError?.(err instanceof Error ? err.message : t('fileDropTooLarge'));
       }
     }
 
@@ -457,8 +504,8 @@ export const PromptComposer: React.FC<PromptComposerProps> = ({
       try {
         const meta = await onUploadAttachment(file);
         routeImportedAttachments([meta]);
-      } catch {
-        // ignore upload errors
+      } catch (err) {
+        onDropError?.(err instanceof Error ? err.message : t('fileDropTooLarge'));
       }
     }
   };
@@ -671,7 +718,11 @@ export const PromptComposer: React.FC<PromptComposerProps> = ({
               const kind = getMediaKind(att);
               const src = att.previewDataUrl || att.mediaUrl || '';
               return (
-                <div className="media-thumb-tile" key={att.id} role="listitem">
+                <div
+                  className={`media-thumb-tile ${removingAttIds[att.id] ? 'removing' : ''}`}
+                  key={att.id}
+                  role="listitem"
+                >
                   <button
                     type="button"
                     className="media-thumb-preview-btn"
@@ -715,7 +766,15 @@ export const PromptComposer: React.FC<PromptComposerProps> = ({
                     aria-label={t('removeAttachment')}
                     onClick={(e) => {
                       e.stopPropagation();
-                      setMediaAttachments((prev) => prev.filter((a) => a.id !== att.id));
+                      setRemovingAttIds((prev) => ({ ...prev, [att.id]: true }));
+                      setTimeout(() => {
+                        setMediaAttachments((prev) => prev.filter((a) => a.id !== att.id));
+                        setRemovingAttIds((prev) => {
+                          const next = { ...prev };
+                          delete next[att.id];
+                          return next;
+                        });
+                      }, 145);
                     }}
                   >
                     <X size={10} strokeWidth={2.4} />
@@ -769,16 +828,24 @@ export const PromptComposer: React.FC<PromptComposerProps> = ({
             <div className="mode-chip-wrap" ref={permRef}>
               <button
                 type="button"
-                className={`mode-chip inner-perm-chip ${permissionPreset === 'full' ? 'full' : ''}`}
-                onClick={() => setPermMenuOpen((v) => !v)}
+                className={`mode-chip inner-perm-chip ${permissionPreset === 'full' ? 'full' : permissionPreset === 'strict' ? 'strict' : ''}`}
+                aria-haspopup="menu"
+                aria-expanded={permMenuOpen}
+                onClick={() => (permMenuOpen ? closePermMenu() : openPermMenu())}
               >
                 {permissionPreset === 'full' ? (
                   <BrandShieldFullIcon size={14} strokeWidth={1.65} />
+                ) : permissionPreset === 'strict' ? (
+                  <ShieldAlert size={14} strokeWidth={1.65} />
                 ) : (
                   <BrandShieldReviewIcon size={14} strokeWidth={1.65} />
                 )}
                 <span>
-                  {permissionPreset === 'full' ? t('permissionFull') : t('permissionReview')}
+                  {permissionPreset === 'full'
+                    ? t('permissionFull')
+                    : permissionPreset === 'strict'
+                      ? t('permissionStrict')
+                      : t('permissionReview')}
                 </span>
                 <ChevronDown
                   size={13}
@@ -787,34 +854,64 @@ export const PromptComposer: React.FC<PromptComposerProps> = ({
                 />
               </button>
 
-              {permMenuOpen && (
+              {permMenuRendered && (
                 <div
-                  className="cascading-root-popover"
-                  style={{ left: 0, right: 'auto', minWidth: 164 }}
+                  className="perm-menu-popover"
+                  data-state={permMenuClosing ? 'closing' : 'open'}
                   role="menu"
                 >
-                  <button
-                    type="button"
-                    className="popover-item"
-                    onClick={() => {
-                      onSelectPermissionPreset('review');
-                      setPermMenuOpen(false);
-                    }}
-                  >
-                    <span>{t('permissionReview')}</span>
-                    {permissionPreset === 'review' && <Check size={14} strokeWidth={2} />}
-                  </button>
-                  <button
-                    type="button"
-                    className="popover-item"
-                    onClick={() => {
-                      onSelectPermissionPreset('full');
-                      setPermMenuOpen(false);
-                    }}
-                  >
-                    <span>{t('permissionFull')}</span>
-                    {permissionPreset === 'full' && <Check size={14} strokeWidth={2} />}
-                  </button>
+                  {(
+                    [
+                      {
+                        preset: 'strict' as const,
+                        title: t('permissionStrict'),
+                        desc: t('permissionStrictDesc'),
+                        icon: <ShieldAlert size={15} strokeWidth={1.65} />,
+                      },
+                      {
+                        preset: 'review' as const,
+                        title: t('permissionReview'),
+                        desc: t('permissionReviewDesc'),
+                        icon: <BrandShieldReviewIcon size={15} strokeWidth={1.65} />,
+                      },
+                      {
+                        preset: 'full' as const,
+                        title: t('permissionFull'),
+                        desc: t('permissionFullDesc'),
+                        icon: <BrandShieldFullIcon size={15} strokeWidth={1.65} />,
+                      },
+                    ]
+                  ).map((opt) => {
+                    const selected =
+                      permissionPreset === opt.preset ||
+                      (opt.preset === 'review' && permissionPreset === 'custom');
+                    return (
+                      <button
+                        key={opt.preset}
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={selected}
+                        className={`perm-menu-option ${selected ? 'selected' : ''}`}
+                        onClick={() => {
+                          onSelectPermissionPreset(opt.preset);
+                          closePermMenu();
+                        }}
+                      >
+                        <span className="perm-menu-left">
+                          <span className="perm-menu-icon">{opt.icon}</span>
+                          <span className="perm-menu-copy">
+                            <span className="perm-menu-title">{opt.title}</span>
+                            <span className="perm-menu-desc">{opt.desc}</span>
+                          </span>
+                        </span>
+                        {selected && (
+                          <span className="perm-menu-check">
+                            <Check size={14} strokeWidth={2} />
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -834,11 +931,8 @@ export const PromptComposer: React.FC<PromptComposerProps> = ({
               activeProviderId={activeProviderId}
               activeModelId={activeModelId}
               reasoningEffort={reasoningEffort}
-              multiAgentEnabled={multiAgentEnabled}
-              activeSubagentCount={activeSubagentCount}
               onSelectModel={onSelectModel}
               onSelectEffort={onSelectEffort}
-              onToggleMultiAgent={onToggleMultiAgent}
               onScanProvider={onScanProvider}
               onOpenModelSettings={onOpenModelSettings}
             />
@@ -853,28 +947,36 @@ export const PromptComposer: React.FC<PromptComposerProps> = ({
               </button>
             )}
 
-            {running && !canSubmit ? (
-              <button
-                type="button"
-                className="submit-icon-btn stop"
-                title={t('stopRun')}
-                aria-label={t('stopRun')}
-                onClick={onCancel}
-              >
-                <Square size={13} fill="currentColor" strokeWidth={0} />
-              </button>
-            ) : (
-              <button
-                type="button"
-                className="submit-icon-btn"
-                disabled={!canSubmit}
-                title={t('send')}
-                aria-label={t('send')}
-                onClick={() => handleSend(running ? 'followup' : 'auto')}
-              >
-                <ArrowUp size={16} strokeWidth={2} />
-              </button>
-            )}
+            {/* Round-18 Section 4(1): In-place morphing Send <-> Stop button with smooth icon cross-fade */}
+            {(() => {
+              const isStopMode = running && !canSubmit;
+              return (
+                <button
+                  type="button"
+                  className={`submit-icon-btn ${isStopMode ? 'stop' : ''}`}
+                  disabled={!isStopMode && !canSubmit}
+                  title={isStopMode ? t('stopRun') : t('send')}
+                  aria-label={isStopMode ? t('stopRun') : t('send')}
+                  onClick={() => {
+                    if (isStopMode) onCancel();
+                    else handleSend(running ? 'followup' : 'auto');
+                  }}
+                >
+                  <span
+                    className={`submit-icon-layer ${isStopMode ? 'hidden' : 'visible'}`}
+                    aria-hidden={isStopMode}
+                  >
+                    <ArrowUp size={16} strokeWidth={2} />
+                  </span>
+                  <span
+                    className={`submit-icon-layer ${isStopMode ? 'visible' : 'hidden'}`}
+                    aria-hidden={!isStopMode}
+                  >
+                    <Square size={12.5} fill="currentColor" strokeWidth={0} />
+                  </span>
+                </button>
+              );
+            })()}
           </div>
         </div>
       </div>

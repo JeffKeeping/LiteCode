@@ -3,10 +3,12 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import readline from 'node:readline';
 import { createKernel, type LiteContext } from '@lite-agent/kernel';
 import {
   checkpointPolicyPlugin,
   ContentAddressedAttachmentStore,
+  extractTurnOutlineFromEvents,
   JsonlSessionStore,
   ProjectionRegistry,
   registerDefaultProjections,
@@ -18,6 +20,7 @@ import {
 } from '@lite-agent/session';
 import {
   BUILTIN_PROVIDERS,
+  classifyLlmErrorCode,
   CredentialsVault,
   inferMaxModelCapabilities,
   LlmGateway,
@@ -124,12 +127,35 @@ export function sanitizeEventForClient(event: SessionEvent): SessionEvent {
         const { base64: _drop, ...rest } = block;
         return { ...rest, omittedForUi: true };
       }
+      if (
+        event.type === 'tool/result' &&
+        block &&
+        typeof block === 'object' &&
+        block.type === 'text' &&
+        typeof block.text === 'string' &&
+        block.text.length > 16_384
+      ) {
+        contentChanged = true;
+        return { ...block, text: `${block.text.slice(0, 16_384)}\n… (truncated for viewport)` };
+      }
       return block;
     });
     if (contentChanged) {
       nextPayload.content = stripped;
       changed = true;
     }
+  } else if (
+    event.type === 'tool/result' &&
+    typeof payload.content === 'string' &&
+    payload.content.length > 16_384
+  ) {
+    nextPayload.content = `${payload.content.slice(0, 16_384)}\n… (truncated for viewport)`;
+    changed = true;
+  }
+
+  if (event.type === 'tool/result' && Array.isArray(payload.modelBlocks) && payload.modelBlocks.length > 0) {
+    nextPayload.modelBlocks = undefined;
+    changed = true;
   }
 
   if (Array.isArray(payload.attachments)) {
@@ -151,6 +177,44 @@ export function sanitizeEventForClient(event: SessionEvent): SessionEvent {
     });
     if (attsChanged) {
       nextPayload.attachments = nextAtts;
+      changed = true;
+    }
+  }
+
+  if (
+    payload.resultCard &&
+    typeof payload.resultCard === 'object' &&
+    !Array.isArray(payload.resultCard)
+  ) {
+    const rc = payload.resultCard as Record<string, any>;
+    const beforeLen = typeof rc.before === 'string' ? rc.before.length : 0;
+    const afterLen = typeof rc.after === 'string' ? rc.after.length : 0;
+    const contentLen = typeof rc.content === 'string' ? rc.content.length : 0;
+    const stdoutLen = typeof rc.stdout === 'string' ? rc.stdout.length : 0;
+    const stderrLen = typeof rc.stderr === 'string' ? rc.stderr.length : 0;
+
+    // Round-13 Item 2: Defer bulky >4KB full-file diff snapshots off the initial session-switch payload
+    // so switching into long 3D/code editing sessions transfers ~25KB instead of 15MB!
+    if (beforeLen > 4096 || afterLen > 4096 || contentLen > 16_384 || stdoutLen > 16_384 || stderrLen > 16_384) {
+      const nextRc: Record<string, any> = { ...rc };
+      if (beforeLen > 4096 || afterLen > 4096) {
+        nextRc.before = '';
+        nextRc.after = '';
+        nextRc.meta = {
+          ...(rc.meta && typeof rc.meta === 'object' ? rc.meta : {}),
+          deferredDiffEventId: event.id,
+        };
+      }
+      if (contentLen > 16_384) {
+        nextRc.content = `${(rc.content as string).slice(0, 16_384)}\n… (truncated for viewport)`;
+      }
+      if (stdoutLen > 16_384) {
+        nextRc.stdout = `${(rc.stdout as string).slice(0, 16_384)}\n… (truncated for viewport)`;
+      }
+      if (stderrLen > 16_384) {
+        nextRc.stderr = `${(rc.stderr as string).slice(0, 16_384)}\n… (truncated for viewport)`;
+      }
+      nextPayload.resultCard = nextRc;
       changed = true;
     }
   }
@@ -205,6 +269,17 @@ export function summarizeSessionTitleHeuristic(rawPrompt: string): string {
   return shortEn.length <= 28 ? shortEn : shortEn.slice(0, 28).trim();
 }
 
+export interface StreamingEditState {
+  toolCallId: string;
+  toolName: string;
+  path?: string;
+  created?: boolean;
+  bytesWritten: number;
+  addedLines: number;
+  removedLines: number;
+  updatedAt: number;
+}
+
 export interface LiveSessionStream {
   stepNumber: number;
   startedAt: number;
@@ -213,6 +288,7 @@ export interface LiveSessionStream {
   outputTokens?: number;
   decodeDurationMs?: number;
   tokensPerSec?: number;
+  streamingEdits?: Record<string, StreamingEditState>;
   updatedAt: number;
 }
 
@@ -344,6 +420,12 @@ export class LiteAgentRuntime {
         if (live) {
           live.thinking = '';
           live.text = '';
+          live.updatedAt = Date.now();
+        }
+      } else if (event.type === 'tool/result' && typeof event.payload?.toolCallId === 'string') {
+        const live = this.activeStreams.get(event.sessionId);
+        if (live?.streamingEdits && event.payload.toolCallId in live.streamingEdits) {
+          delete live.streamingEdits[event.payload.toolCallId];
           live.updatedAt = Date.now();
         }
       }
@@ -538,7 +620,7 @@ export class LiteAgentRuntime {
     const availableTerminals = this.getDetectedTerminals(true);
     return {
       appName: 'Lite Agent',
-      version: '0.2.8',
+      version: '0.2.18',
       homeDir: this.homeDir,
       sandbox: probeSandboxCapabilities(),
       availableTerminals,
@@ -581,6 +663,7 @@ export class LiteAgentRuntime {
             sandboxMode: PermissionAxes['sandboxMode'];
             approvalPolicy: PermissionAxes['approvalPolicy'];
             planMode: boolean;
+            autoFastPath?: boolean;
           }
         | undefined;
       if (snapPerms) {
@@ -588,20 +671,25 @@ export class LiteAgentRuntime {
           sandboxMode: snapPerms.sandboxMode,
           approvalPolicy: snapPerms.approvalPolicy,
           planMode: Boolean(snapPerms.planMode),
-          autoFastPath: settings.permissions.autoFastPath,
+          autoFastPath:
+            typeof snapPerms.autoFastPath === 'boolean'
+              ? snapPerms.autoFastPath
+              : settings.permissions.autoFastPath,
         });
       }
     }
 
     const meta = this.store.getMetadata(sessionId);
     const preset: Exclude<PermissionPreset, 'custom'> =
-      meta?.permissionPreset === 'full' || meta?.permissionPreset === 'review'
+      meta?.permissionPreset === 'full' ||
+      meta?.permissionPreset === 'review' ||
+      meta?.permissionPreset === 'strict'
         ? meta.permissionPreset
         : settings.permissions.defaultPreset;
     const axes = this.permissions.applyPreset(sessionId, preset);
     return this.permissions.setAxes(sessionId, {
       ...axes,
-      autoFastPath: settings.permissions.autoFastPath,
+      autoFastPath: preset === 'strict' ? false : preset === 'full' ? true : settings.permissions.autoFastPath,
     });
   }
 
@@ -626,7 +714,8 @@ export class LiteAgentRuntime {
     });
     const defaultPreset = settings.permissions.defaultPreset;
     const axes = this.permissions.applyPreset(meta.id, defaultPreset);
-    this.permissions.setAxes(meta.id, { autoFastPath: settings.permissions.autoFastPath });
+    const resolvedFastPath = defaultPreset === 'strict' ? false : defaultPreset === 'full' ? true : settings.permissions.autoFastPath;
+    this.permissions.setAxes(meta.id, { autoFastPath: resolvedFastPath });
     if (meta.permissionPreset !== defaultPreset) {
       this.store.append(meta.id, {
         type: 'sandbox/mode',
@@ -636,7 +725,7 @@ export class LiteAgentRuntime {
       this.store.append(meta.id, {
         type: 'approval/policy',
         source: 'system',
-        payload: { policy: axes.approvalPolicy },
+        payload: { policy: axes.approvalPolicy, autoFastPath: resolvedFastPath },
       });
       this.store.updateMetadata(meta.id, { permissionPreset: defaultPreset });
       this.store.flush(meta.id);
@@ -649,7 +738,9 @@ export class LiteAgentRuntime {
   getSessionDetail(sessionId: string) {
     const meta = this.store.getMetadata(sessionId);
     if (!meta) throw new Error(`Session "${sessionId}" not found`);
-    const events = this.store.getEvents(sessionId).map(sanitizeEventForClient);
+    const rawEvents = this.store.getEvents(sessionId);
+    const events = rawEvents.map(sanitizeEventForClient);
+    const turnOutline = extractTurnOutlineFromEvents(rawEvents);
     const axes = this.syncSessionPermissionsFromStore(sessionId);
     const rawSnapshot = this.projections.getSnapshot(sessionId);
     const snapshot: ProjectionSnapshot = {
@@ -668,6 +759,10 @@ export class LiteAgentRuntime {
     return {
       metadata: meta,
       events,
+      hasMoreBefore: false,
+      oldestSeq: events[0]?.seq ?? 0,
+      turnOutline,
+      turnOutlineComplete: true,
       projection: snapshot,
       running: this.activeControllers.has(sessionId),
       liveStream: live ? { ...live } : null,
@@ -675,11 +770,124 @@ export class LiteAgentRuntime {
     };
   }
 
-  async getSessionDetailAsync(sessionId: string) {
+  async getSessionDetailAsync(
+    sessionId: string,
+    options: { tailEvents?: number; tailTurns?: number } = {}
+  ) {
     const meta = this.store.getMetadata(sessionId);
     if (!meta) throw new Error(`Session "${sessionId}" not found`);
-    await this.store.ensureHandleAsync(sessionId);
-    return this.getSessionDetail(sessionId);
+
+    const tail = await this.store.readTailWindowAsync(sessionId, {
+      tailEvents: options.tailEvents,
+      tailTurns: options.tailTurns,
+    });
+    const settings = this.settingsScope.getSnapshot().value;
+    let axes: PermissionAxes;
+    if (this.permissions.hasSessionAxes(sessionId)) {
+      axes = this.permissions.getAxes(sessionId);
+    } else if (!tail.fromTailScan) {
+      axes = this.syncSessionPermissionsFromStore(sessionId);
+    } else {
+      // Cold tail-scan fast path: hydrate directly from tail events or persisted metadata/settings
+      const hasTailPerm = tail.events.some(
+        (ev) => ev.type === 'sandbox/mode' || ev.type === 'approval/policy' || ev.type === 'plan/mode'
+      );
+      if (hasTailPerm && tail.projection.values.permissions) {
+        const tp = tail.projection.values.permissions as {
+          sandboxMode: PermissionAxes['sandboxMode'];
+          approvalPolicy: PermissionAxes['approvalPolicy'];
+          planMode: boolean;
+        };
+        axes = this.permissions.setAxes(sessionId, {
+          sandboxMode: tp.sandboxMode,
+          approvalPolicy: tp.approvalPolicy,
+          planMode: Boolean(tp.planMode),
+          autoFastPath: settings.permissions.autoFastPath,
+        });
+      } else {
+        const preset: Exclude<PermissionPreset, 'custom'> =
+          meta.permissionPreset === 'full' ||
+          meta.permissionPreset === 'review' ||
+          meta.permissionPreset === 'strict'
+            ? meta.permissionPreset
+            : settings.permissions.defaultPreset;
+        const applied = this.permissions.applyPreset(sessionId, preset);
+        axes = this.permissions.setAxes(sessionId, {
+          ...applied,
+          autoFastPath: preset === 'strict' ? false : preset === 'full' ? true : settings.permissions.autoFastPath,
+        });
+      }
+    }
+
+    const snapshot: ProjectionSnapshot = {
+      ...tail.projection,
+      values: {
+        ...tail.projection.values,
+        permissions: {
+          sandboxMode: axes.sandboxMode,
+          approvalPolicy: axes.approvalPolicy,
+          planMode: axes.planMode,
+          preset: axesToPreset(axes),
+        },
+      },
+    };
+    const live = this.activeStreams.get(sessionId);
+    return {
+      metadata: meta,
+      events: tail.events.map(sanitizeEventForClient),
+      hasMoreBefore: tail.hasMoreBefore,
+      oldestSeq: tail.oldestSeq,
+      turnOutline: tail.turnOutline,
+      turnOutlineComplete: tail.turnOutlineComplete,
+      projection: snapshot,
+      running: this.activeControllers.has(sessionId),
+      liveStream: live ? { ...live } : null,
+      inbox: this.getOrCreateInbox(sessionId).snapshot(),
+    };
+  }
+
+  async getSessionHistoryPageAsync(
+    sessionId: string,
+    beforeSeq: number,
+    optionsOrLimit: number | { limit?: number; turns?: number; targetSeq?: number } = 80
+  ) {
+    const page = await this.store.readHistoryPageBeforeAsync(sessionId, beforeSeq, optionsOrLimit);
+    return {
+      events: page.events.map(sanitizeEventForClient),
+      hasMoreBefore: page.hasMoreBefore,
+      oldestSeq: page.oldestSeq,
+      loadedTurns: page.loadedTurns,
+      turnOutline: page.turnOutline,
+    };
+  }
+
+  async getSessionTurnOutlineAsync(sessionId: string) {
+    const turns = await this.store.readTurnOutlineAsync(sessionId);
+    return { turns };
+  }
+
+  async getToolDiffAsync(sessionId: string, eventId: string, beforeEventId?: string) {
+    const ev = await this.store.getEventByIdAsync(sessionId, eventId);
+    const rc = ev?.payload?.resultCard as Record<string, any> | undefined;
+    if (!rc) {
+      return { found: false, before: '', after: '' };
+    }
+    let before = String(rc.before ?? '');
+    if (beforeEventId && beforeEventId !== eventId) {
+      const beforeEv = await this.store.getEventByIdAsync(sessionId, beforeEventId);
+      const beforeRc = beforeEv?.payload?.resultCard as Record<string, any> | undefined;
+      if (beforeRc && typeof beforeRc.before === 'string') {
+        before = beforeRc.before;
+      }
+    }
+    return {
+      found: true,
+      path: String(rc.path ?? ''),
+      before,
+      after: String(rc.after ?? ''),
+      addedLines: typeof rc.addedLines === 'number' ? rc.addedLines : undefined,
+      removedLines: typeof rc.removedLines === 'number' ? rc.removedLines : undefined,
+    };
   }
 
   getSessionDeleteImpact(sessionId: string) {
@@ -817,18 +1025,22 @@ export class LiteAgentRuntime {
     this.store.append(sessionId, {
       type: 'approval/policy',
       source: 'user',
-      payload: { policy: axes.approvalPolicy },
+      payload: { policy: axes.approvalPolicy, autoFastPath: axes.autoFastPath },
     });
     this.store.updateMetadata(sessionId, { permissionPreset: preset });
     this.store.flush(sessionId);
 
     // Persist as single source of truth in settings.yaml so restarts & new sessions match UI
     const snap = this.settingsScope.getSnapshot();
-    if (snap.value.permissions.defaultPreset !== preset) {
+    if (
+      snap.value.permissions.defaultPreset !== preset ||
+      snap.value.permissions.autoFastPath !== axes.autoFastPath
+    ) {
       this.settingsScope.patch(snap.revision, {
         permissions: {
           ...snap.value.permissions,
           defaultPreset: preset,
+          autoFastPath: axes.autoFastPath,
         },
       });
     }
@@ -1373,6 +1585,260 @@ export class LiteAgentRuntime {
     return this.fts5.search({ query, activeSessionId, limit: 25 });
   }
 
+  /**
+   * Round-17 Item 14: Aggregates local usage analytics across all persisted JSONL sessions
+   * (KPIs, 180-day daily activity heatmap series, and per-model call/token breakdown).
+   */
+  async getUsageAnalyticsAsync(): Promise<{
+    totalTokens: number;
+    totalInputTokens: number;
+    totalOutputTokens: number;
+    totalCachedTokens: number;
+    totalTurns: number;
+    peakDailyTokens: number;
+    peakTurnTokens: number;
+    longestSessionDurationMs: number;
+    currentStreakDays: number;
+    longestStreakDays: number;
+    dailySeries: Array<{
+      date: string;
+      tokens: number;
+      inputTokens: number;
+      outputTokens: number;
+      turns: number;
+      durationMs: number;
+    }>;
+    modelBreakdown: Array<{
+      modelId: string;
+      providerId: string;
+      calls: number;
+      tokens: number;
+      inputTokens: number;
+      outputTokens: number;
+      sharePct: number;
+    }>;
+  }> {
+    this.store.flushAll();
+    const sessionsDir = path.join(this.homeDir, 'sessions');
+    const dailyMap = new Map<
+      string,
+      { tokens: number; inputTokens: number; outputTokens: number; turns: number; durationMs: number }
+    >();
+    const modelMap = new Map<
+      string,
+      { modelId: string; providerId: string; calls: number; tokens: number; inputTokens: number; outputTokens: number }
+    >();
+
+    let totalInputTokens = 0;
+    let totalOutputTokens = 0;
+    let totalCachedTokens = 0;
+    let totalTurns = 0;
+    let peakTurnTokens = 0;
+    let longestSessionDurationMs = 0;
+
+    const toDateKey = (ts: number): string => {
+      const d = new Date(ts);
+      const y = d.getFullYear();
+      const m = String(d.getMonth() + 1).padStart(2, '0');
+      const day = String(d.getDate()).padStart(2, '0');
+      return `${y}-${m}-${day}`;
+    };
+
+    const sessions = this.store.listSessions();
+    for (const meta of sessions) {
+      const logPath = path.join(sessionsDir, `${meta.id}.jsonl`);
+      if (!fs.existsSync(logPath)) continue;
+
+      let activeModel = meta.modelId || 'unknown';
+      let activeProvider = meta.providerId || '';
+      let sessionDurationMs = 0;
+      let currentTurnTokens = 0;
+
+      const stream = fs.createReadStream(logPath, { encoding: 'utf8' });
+      const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
+      try {
+        for await (const line of rl) {
+          if (
+            !line ||
+            (!line.includes('"turn/start"') &&
+              !line.includes('"turn/end"') &&
+              !line.includes('"assistant/message"'))
+          ) {
+            continue;
+          }
+          let ev: any;
+          try {
+            ev = JSON.parse(line);
+          } catch {
+            continue;
+          }
+          const ts = typeof ev.timestamp === 'number' && ev.timestamp > 0 ? ev.timestamp : meta.updatedAt;
+          const dateKey = toDateKey(ts);
+
+          if (ev.type === 'turn/start') {
+            if (typeof ev.payload?.modelId === 'string' && ev.payload.modelId) {
+              activeModel = ev.payload.modelId;
+            }
+            if (typeof ev.payload?.providerId === 'string' && ev.payload.providerId) {
+              activeProvider = ev.payload.providerId;
+            }
+            currentTurnTokens = 0;
+          } else if (ev.type === 'assistant/message' && ev.payload?.usage) {
+            const u = ev.payload.usage as {
+              inputTokens?: number;
+              outputTokens?: number;
+              cachedTokens?: number;
+            };
+            const inTok = Math.max(0, Number(u.inputTokens ?? 0));
+            const outTok = Math.max(0, Number(u.outputTokens ?? 0));
+            const cacheTok = Math.max(0, Number(u.cachedTokens ?? 0));
+            const sumTok = inTok + outTok;
+            if (sumTok > 0) {
+              totalInputTokens += inTok;
+              totalOutputTokens += outTok;
+              totalCachedTokens += cacheTok;
+              currentTurnTokens += sumTok;
+              if (currentTurnTokens > peakTurnTokens) peakTurnTokens = currentTurnTokens;
+
+              const dSlot = dailyMap.get(dateKey) ?? {
+                tokens: 0,
+                inputTokens: 0,
+                outputTokens: 0,
+                turns: 0,
+                durationMs: 0,
+              };
+              dSlot.tokens += sumTok;
+              dSlot.inputTokens += inTok;
+              dSlot.outputTokens += outTok;
+              dailyMap.set(dateKey, dSlot);
+
+              const mKey = `${activeProvider}:${activeModel}`;
+              const mSlot = modelMap.get(mKey) ?? {
+                modelId: activeModel,
+                providerId: activeProvider,
+                calls: 0,
+                tokens: 0,
+                inputTokens: 0,
+                outputTokens: 0,
+              };
+              mSlot.calls += 1;
+              mSlot.tokens += sumTok;
+              mSlot.inputTokens += inTok;
+              mSlot.outputTokens += outTok;
+              modelMap.set(mKey, mSlot);
+            }
+          } else if (ev.type === 'turn/end') {
+            totalTurns += 1;
+            const dur = Math.max(0, Number(ev.payload?.durationMs ?? 0));
+            sessionDurationMs += dur;
+            const dSlot = dailyMap.get(dateKey) ?? {
+              tokens: 0,
+              inputTokens: 0,
+              outputTokens: 0,
+              turns: 0,
+              durationMs: 0,
+            };
+            dSlot.turns += 1;
+            dSlot.durationMs += dur;
+            dailyMap.set(dateKey, dSlot);
+          }
+        }
+      } finally {
+        rl.close();
+        stream.destroy();
+      }
+
+      if (sessionDurationMs > longestSessionDurationMs) {
+        longestSessionDurationMs = sessionDurationMs;
+      }
+    }
+
+    // Build contiguous 180-day series ending today
+    const now = new Date();
+    const todayMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const dailySeries: Array<{
+      date: string;
+      tokens: number;
+      inputTokens: number;
+      outputTokens: number;
+      turns: number;
+      durationMs: number;
+    }> = [];
+    let peakDailyTokens = 0;
+
+    for (let offset = 179; offset >= 0; offset--) {
+      const d = new Date(todayMidnight.getTime() - offset * 86_400_000);
+      const key = toDateKey(d.getTime());
+      const slot = dailyMap.get(key) ?? {
+        tokens: 0,
+        inputTokens: 0,
+        outputTokens: 0,
+        turns: 0,
+        durationMs: 0,
+      };
+      if (slot.tokens > peakDailyTokens) peakDailyTokens = slot.tokens;
+      dailySeries.push({ date: key, ...slot });
+    }
+
+    // Compute current & longest active streak days across all active dates
+    const activeDates = Array.from(dailyMap.entries())
+      .filter(([, v]) => v.tokens > 0 || v.turns > 0)
+      .map(([k]) => k)
+      .sort();
+
+    let longestStreakDays = 0;
+    let run = 0;
+    let prevDayMs: number | null = null;
+    for (const dateStr of activeDates) {
+      const [y, m, day] = dateStr.split('-').map(Number);
+      const ms = new Date(y!, (m! || 1) - 1, day!).getTime();
+      if (prevDayMs !== null && Math.round((ms - prevDayMs) / 86_400_000) === 1) {
+        run += 1;
+      } else {
+        run = 1;
+      }
+      if (run > longestStreakDays) longestStreakDays = run;
+      prevDayMs = ms;
+    }
+
+    let currentStreakDays = 0;
+    const activeSet = new Set(activeDates);
+    const todayKey = toDateKey(todayMidnight.getTime());
+    const yesterdayKey = toDateKey(todayMidnight.getTime() - 86_400_000);
+    let cursorMs = activeSet.has(todayKey)
+      ? todayMidnight.getTime()
+      : activeSet.has(yesterdayKey)
+        ? todayMidnight.getTime() - 86_400_000
+        : -1;
+    while (cursorMs >= 0 && activeSet.has(toDateKey(cursorMs))) {
+      currentStreakDays += 1;
+      cursorMs -= 86_400_000;
+    }
+
+    const totalTokens = totalInputTokens + totalOutputTokens;
+    const modelBreakdown = Array.from(modelMap.values())
+      .sort((a, b) => b.tokens - a.tokens)
+      .map((m) => ({
+        ...m,
+        sharePct: totalTokens > 0 ? Math.round((m.tokens / totalTokens) * 1000) / 10 : 0,
+      }));
+
+    return {
+      totalTokens,
+      totalInputTokens,
+      totalOutputTokens,
+      totalCachedTokens,
+      totalTurns,
+      peakDailyTokens,
+      peakTurnTokens,
+      longestSessionDurationMs,
+      currentStreakDays,
+      longestStreakDays,
+      dailySeries,
+      modelBreakdown,
+    };
+  }
+
   async scanProvider(providerId: ProviderId): Promise<{ scannedCount: number; models: ProviderRouteConfig['models']; error?: string }> {
     const provider = this.catalog.getProvider(providerId);
     const key = provider ? this.credentials.resolve(provider.apiKeyEnv) : undefined;
@@ -1768,7 +2234,11 @@ export class LiteAgentRuntime {
     });
   }
 
-  buildSystemPrompt(toolMode: ToolsPresentationMode, settings: LiteAgentSettings): string {
+  buildSystemPrompt(
+    toolMode: ToolsPresentationMode,
+    settings: LiteAgentSettings,
+    reasoningEffort?: ReasoningEffort
+  ): string {
     const terminal = this.resolveActiveTerminal(settings);
     const codeModeSdk =
       toolMode === 'code' || toolMode === 'both'
@@ -1780,6 +2250,7 @@ export class LiteAgentRuntime {
       terminal,
       codeModeSdk,
       multiAgentEnabled: settings.model.multiAgentEnabled,
+      reasoningEffort: reasoningEffort ?? settings.model.reasoningEffort,
     }).fullPrompt;
   }
 
@@ -2074,7 +2545,7 @@ export class LiteAgentRuntime {
             providerId,
             modelId,
             reasoningEffort,
-            systemPrompt: this.buildSystemPrompt(toolMode, settings),
+            systemPrompt: this.buildSystemPrompt(toolMode, settings, reasoningEffort),
             workspacePath,
             toolMode,
             turnPermissionAxes,
@@ -2086,7 +2557,8 @@ export class LiteAgentRuntime {
               syntaxHint: activeTerminal.syntaxHint,
             },
             maxParallelToolCalls: settings.compaction.maxParallelToolCalls,
-            maxStepsPerTurn: 120,
+            // Round-16 Item 1: 0 = unlimited productive steps (no 30-min / 120-step cutoff)
+            maxStepsPerTurn: 0,
             guards,
             deps: {
               kernel: this.kernel,
@@ -2099,7 +2571,9 @@ export class LiteAgentRuntime {
               inbox,
               runtimeContext: this.runtimeContext,
               getCleanEnv: () => this.credentials.sanitizeChildEnv(process.env),
-              capturePage: this.pageCaptureHandler,
+              capturePage: this.pageCaptureHandler
+                ? (req) => this.capturePageWithPersistence(req)
+                : undefined,
             },
           },
           controller.signal
@@ -2124,6 +2598,7 @@ export class LiteAgentRuntime {
               outputTokens: cur.outputTokens,
               decodeDurationMs: cur.decodeDurationMs,
               tokensPerSec: cur.tokensPerSec,
+              streamingEdits: {},
               updatedAt: Date.now(),
             });
             this.broadcast({ type: 'session/stream', sessionId, event: ev });
@@ -2137,6 +2612,23 @@ export class LiteAgentRuntime {
             cur.updatedAt = Date.now();
             this.activeStreams.set(sessionId, cur);
             this.enqueueCoalescedDelta(sessionId, 'text_delta', ev.text);
+          } else if (ev.type === 'tool_call_progress') {
+            this.flushCoalescedDeltas(sessionId);
+            const nextEdits = { ...(cur.streamingEdits ?? {}) };
+            nextEdits[ev.toolCallId] = {
+              toolCallId: ev.toolCallId,
+              toolName: ev.toolName,
+              path: ev.path,
+              created: ev.created,
+              bytesWritten: ev.bytesWritten,
+              addedLines: ev.addedLines,
+              removedLines: ev.removedLines,
+              updatedAt: Date.now(),
+            };
+            cur.streamingEdits = nextEdits;
+            cur.updatedAt = Date.now();
+            this.activeStreams.set(sessionId, cur);
+            this.broadcast({ type: 'session/stream', sessionId, event: ev });
           } else if (ev.type === 'throughput') {
             cur.outputTokens = ev.outputTokens;
             cur.decodeDurationMs = ev.decodeDurationMs;
@@ -2153,16 +2645,17 @@ export class LiteAgentRuntime {
           }
         }
         this.flushCoalescedDeltas(sessionId);
-
-        if (settings.memory.autoExtractMemories && lastAssistantText) {
-          this.memory.extractMemoriesFromTurn(currentText, lastAssistantText);
-        }
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
+        const errorCode = classifyLlmErrorCode(err);
         this.store.append(sessionId, {
           type: 'assistant/message',
           source: 'system',
-          payload: { text: `执行出错：${message}`, error: message },
+          payload: {
+            text: `任务已中止（错误码：${errorCode}）：${message}`,
+            error: message,
+            errorCode,
+          },
         });
       } finally {
         this.flushCoalescedDeltas(sessionId);
@@ -2183,6 +2676,55 @@ export class LiteAgentRuntime {
         currentText = undefined;
       }
     }
+  }
+
+  /**
+   * Round-15 Item 2: Persists headless preview_page_capture screenshots into the local CAS
+   * attachment store so the renderer can display crisp thumbnails and full-screen Lightbox previews
+   * over /media/:id without bloating session JSONL with base64 blobs.
+   */
+  async capturePageWithPersistence(req: PageCaptureRequest): Promise<PageCaptureResult> {
+    if (!this.pageCaptureHandler) {
+      return {
+        ok: false,
+        url: req.target,
+        viewport: { width: req.width ?? 1280, height: req.height ?? 800 },
+        consoleErrors: [],
+        pageErrors: [],
+        consoleWarnings: [],
+        error: 'Headless page capture requires the Electron desktop host runtime.',
+      };
+    }
+
+    const cap = await this.pageCaptureHandler(req);
+    if (cap.ok && typeof cap.imageBase64 === 'string' && cap.imageBase64.length > 0 && !cap.captureMediaUrl) {
+      try {
+        const mimeType = cap.mimeType || 'image/jpeg';
+        const ext = mimeType.includes('png') ? '.png' : mimeType.includes('webp') ? '.webp' : '.jpg';
+        const baseName = path
+          .basename(String(req.target || 'preview').replace(/[?#].*$/, ''))
+          .replace(/[^a-zA-Z0-9._-]/g, '_') || 'preview';
+        const filename = `${baseName}_capture${ext}`;
+        const buf = Buffer.from(cap.imageBase64, 'base64');
+        const stored = this.attachments.put(buf, {
+          name: filename,
+          mimeType,
+          kind: 'image',
+          width: cap.viewport?.width,
+          height: cap.viewport?.height,
+        });
+        const fullPath = this.attachments.getFullPath(stored.id) ?? undefined;
+        return {
+          ...cap,
+          captureAttachmentId: stored.id,
+          captureMediaUrl: `${this.httpBaseUrl}/media/${encodeURIComponent(stored.id)}`,
+          captureLocalPath: fullPath,
+        };
+      } catch {
+        // Non-fatal: still return screenshot to model even if disk preview persistence fails
+      }
+    }
+    return cap;
   }
 
   async dispose(): Promise<void> {

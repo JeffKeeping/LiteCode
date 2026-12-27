@@ -9,6 +9,7 @@ import {
   Menu,
   nativeImage,
   nativeTheme,
+  powerSaveBlocker,
   shell,
   Tray,
 } from 'electron';
@@ -19,70 +20,124 @@ import {
   type PageCaptureResult,
   type VideoIngestionResult,
 } from '@lite-agent/host-rpc';
+import { GitHubReleaseUpdater, type AppUpdateState } from './updater.js';
+
+// Round-13 Item 1 (P0 First-Line Single-Instance Lock):
+// MUST execute before ANY port binding, IPC registration, or app.whenReady() hook.
+// When a second instance starts (e.g. double-clicking desktop icon while minimized to tray),
+// terminate immediately without touching port 17321 so EADDRINUSE can NEVER occur.
+if (process.platform === 'win32') {
+  app.setAppUserModelId('com.liteagent.desktop');
+}
+
+const gotTheLock = app.requestSingleInstanceLock();
+if (!gotTheLock) {
+  app.quit();
+  app.exit(0);
+}
 
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let rpcServer: HostRpcServer | null = null;
+let updater: GitHubReleaseUpdater | null = null;
 let rpcWsUrl = 'ws://127.0.0.1:17321';
 let isQuitting = false;
 let quitPromptOpen = false;
+let powerBlockerId: number | null = null;
+let unsubscribePowerGuard: (() => void) | null = null;
+
+function releasePowerSaveBlocker(): void {
+  if (powerBlockerId !== null) {
+    try {
+      if (powerSaveBlocker.isStarted(powerBlockerId)) {
+        powerSaveBlocker.stop(powerBlockerId);
+      }
+    } catch {
+      // ignore
+    }
+    powerBlockerId = null;
+  }
+}
+
+/**
+ * Round-16 Item 1 (P0): Keep OS from suspending Electron while long-running agent tasks execute,
+ * and release the power-save lock immediately when all tasks finish or app quits.
+ */
+function syncPowerSaveBlocker(): void {
+  const active = Boolean(rpcServer?.runtime.hasActiveTasks());
+  if (active && powerBlockerId === null) {
+    try {
+      powerBlockerId = powerSaveBlocker.start('prevent-app-suspension');
+    } catch {
+      powerBlockerId = null;
+    }
+  } else if (!active && powerBlockerId !== null) {
+    releasePowerSaveBlocker();
+  }
+}
 
 // Round-12 Item 4: Prevent Chromium Windows native occlusion from evicting the GPU framebuffer
 // while minimized or hidden, eliminating the 0.5-1s pure white flash upon taskbar restore.
 app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
 
-if (process.platform === 'win32') {
-  app.setAppUserModelId('com.liteagent.desktop');
-}
-
 function resolveThemeBgColor(theme?: string): string {
-  if (theme === 'dark') return '#141416';
-  if (theme === 'system' && nativeTheme.shouldUseDarkColors) return '#141416';
+  if (theme === 'dark') return '#111118';
+  if (theme === 'system' && nativeTheme.shouldUseDarkColors) return '#111118';
   return '#ffffff';
 }
 
 function showAndFocusMainWindow(): void {
   if (!mainWindow || mainWindow.isDestroyed()) return;
-  if (mainWindow.isMinimized()) {
-    mainWindow.restore();
-  }
   if (!mainWindow.isVisible()) {
     mainWindow.show();
+  }
+  if (mainWindow.isMinimized()) {
+    mainWindow.restore();
   }
   mainWindow.focus();
 }
 
-async function requestSafeAppQuit(): Promise<void> {
-  if (isQuitting || quitPromptOpen) return;
+async function confirmQuitIfTasksRunning(): Promise<boolean> {
+  if (quitPromptOpen) return false;
   const hasRunningTasks = Boolean(rpcServer?.runtime.hasActiveTasks());
+  if (!hasRunningTasks) return true;
 
-  if (hasRunningTasks) {
-    quitPromptOpen = true;
-    try {
-      const parentWin =
-        mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() ? mainWindow : undefined;
-      const options: Electron.MessageBoxOptions = {
-        type: 'warning',
-        title: 'Lite Agent',
-        message: '工作任务正在执行，关闭会中断任务，是否确认?',
-        buttons: ['取消', '确认退出'],
-        defaultId: 0,
-        cancelId: 0,
-        noLink: true,
-      };
-      const res = parentWin
-        ? await dialog.showMessageBox(parentWin, options)
-        : await dialog.showMessageBox(options);
-      if (res.response !== 1) {
-        return;
-      }
-      rpcServer?.runtime.cancelAllSessions();
-    } finally {
-      quitPromptOpen = false;
+  quitPromptOpen = true;
+  try {
+    const parentWin =
+      mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() ? mainWindow : undefined;
+    const options: Electron.MessageBoxOptions = {
+      type: 'warning',
+      title: 'Lite Agent',
+      message: '工作任务正在执行，关闭会中断任务，是否确认?',
+      buttons: ['取消', '确认退出'],
+      defaultId: 0,
+      cancelId: 0,
+      noLink: true,
+    };
+    const res = parentWin
+      ? await dialog.showMessageBox(parentWin, options)
+      : await dialog.showMessageBox(options);
+    if (res.response !== 1) {
+      return false;
     }
+    rpcServer?.runtime.cancelAllSessions();
+    return true;
+  } finally {
+    quitPromptOpen = false;
   }
+}
+
+async function requestSafeAppQuit(afterConfirm?: () => void): Promise<void> {
+  if (isQuitting) return;
+  const confirmed = await confirmQuitIfTasksRunning();
+  if (!confirmed) return;
 
   isQuitting = true;
+  updater?.stop();
+  unsubscribePowerGuard?.();
+  unsubscribePowerGuard = null;
+  releasePowerSaveBlocker();
   if (tray && !tray.isDestroyed()) {
     tray.destroy();
     tray = null;
@@ -95,6 +150,7 @@ async function requestSafeAppQuit(): Promise<void> {
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.destroy();
   }
+  afterConfirm?.();
   app.quit();
 }
 
@@ -126,11 +182,7 @@ function ensureSystemTray(iconPath: string): void {
   }
 }
 
-// Single instance lock so launching Lite Agent twice restores/focuses existing window
-const gotLock = app.requestSingleInstanceLock();
-if (!gotLock) {
-  app.quit();
-} else {
+if (gotTheLock) {
   app.on('second-instance', () => {
     showAndFocusMainWindow();
   });
@@ -454,17 +506,41 @@ async function decodeVideoOffscreen(req: OffscreenVideoDecodeRequest): Promise<V
 }
 
 async function createMainWindow(): Promise<void> {
+  if (!gotTheLock) return;
   const port = Number(process.env.LITE_AGENT_PORT ?? 17321);
   if (!process.env.LITE_AGENT_EXTERNAL_HOST) {
     rpcServer = new HostRpcServer({
       port,
       pageCaptureHandler: captureHeadlessPage,
       videoDecoder: decodeVideoOffscreen,
+      onWakeWindow: showAndFocusMainWindow,
     });
     try {
       const started = await rpcServer.start();
       rpcWsUrl = started.wsUrl;
-    } catch {
+      unsubscribePowerGuard?.();
+      unsubscribePowerGuard = rpcServer.runtime.subscribe((msg) => {
+        if (msg.type === 'session/status') {
+          syncPowerSaveBlocker();
+        }
+      });
+    } catch (err: any) {
+      // Cross-install fallback: if another Lite Agent binary already owns the local RPC port,
+      // wake its existing tray window cleanly and exit without showing EADDRINUSE!
+      if (err?.code === 'EADDRINUSE') {
+        try {
+          await fetch(`http://127.0.0.1:${port}/wake`, {
+            method: 'POST',
+            signal: AbortSignal.timeout(1500),
+          });
+        } catch {
+          // ignore
+        }
+        isQuitting = true;
+        app.quit();
+        app.exit(0);
+        return;
+      }
       rpcWsUrl = `ws://127.0.0.1:${port}`;
     }
   } else {
@@ -533,6 +609,17 @@ async function createMainWindow(): Promise<void> {
   } else {
     await mainWindow.loadFile(path.join(appRoot, 'dist', 'index.html'));
   }
+
+  // Round-13 Item 3: Silent background GitHub Releases update checker (delayed 6s)
+  updater = new GitHubReleaseUpdater({
+    currentVersion: app.getVersion(),
+    onStateChange: (nextState: AppUpdateState) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('updater:state', nextState);
+      }
+    },
+  });
+  updater.startBackgroundChecks();
 }
 
 ipcMain.handle('window:minimize', () => mainWindow?.minimize());
@@ -632,27 +719,53 @@ ipcMain.handle('shell:show-in-folder', (_ev, targetPath: string) => {
   }
   return false;
 });
-
-app.whenReady().then(createMainWindow);
-
-app.on('before-quit', () => {
-  isQuitting = true;
+ipcMain.handle('updater:get-state', () => {
+  return updater?.getState() ?? { status: 'idle', currentVersion: app.getVersion() };
 });
-
-app.on('window-all-closed', () => {
-  if (!isQuitting) {
-    // Stay resident in system tray until user explicitly clicks Tray -> Quit
-    return;
-  }
-  void rpcServer?.stop().finally(() => {
-    if (process.platform !== 'darwin') app.quit();
+ipcMain.handle('updater:check', async () => {
+  if (!updater) return { status: 'idle', currentVersion: app.getVersion() };
+  return updater.checkForUpdates();
+});
+ipcMain.handle('updater:download', async () => {
+  if (!updater) return { status: 'idle', currentVersion: app.getVersion() };
+  return updater.downloadUpdate();
+});
+ipcMain.handle('updater:install', async () => {
+  if (!updater) return false;
+  const st = updater.getState();
+  if (st.status !== 'ready') return false;
+  await requestSafeAppQuit(() => {
+    updater?.launchDownloadedInstaller();
   });
+  return true;
 });
 
-app.on('activate', () => {
-  if (BrowserWindow.getAllWindows().length === 0) {
-    void createMainWindow();
-  } else {
-    showAndFocusMainWindow();
-  }
-});
+if (gotTheLock) {
+  app.whenReady().then(createMainWindow);
+
+  app.on('before-quit', () => {
+    isQuitting = true;
+    updater?.stop();
+    unsubscribePowerGuard?.();
+    unsubscribePowerGuard = null;
+    releasePowerSaveBlocker();
+  });
+
+  app.on('window-all-closed', () => {
+    if (!isQuitting) {
+      // Stay resident in system tray until user explicitly clicks Tray -> Quit
+      return;
+    }
+    void rpcServer?.stop().finally(() => {
+      if (process.platform !== 'darwin') app.quit();
+    });
+  });
+
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) {
+      void createMainWindow();
+    } else {
+      showAndFocusMainWindow();
+    }
+  });
+}

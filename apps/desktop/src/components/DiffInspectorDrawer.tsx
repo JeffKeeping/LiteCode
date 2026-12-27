@@ -11,6 +11,9 @@ export interface DiffDrawerTarget {
   after: string;
   addedLines?: number;
   removedLines?: number;
+  deferredDiffEventId?: string;
+  beforeDiffEventId?: string;
+  needsHydration?: boolean;
 }
 
 interface DiffLine {
@@ -158,6 +161,20 @@ function computeUnifiedDiff(beforeRaw: string, afterRaw: string): DiffLine[] {
   return result;
 }
 
+export function countUnifiedDiffLines(beforeRaw: string, afterRaw: string): {
+  added: number;
+  removed: number;
+} {
+  const lines = computeUnifiedDiff(beforeRaw, afterRaw);
+  let added = 0;
+  let removed = 0;
+  for (const l of lines) {
+    if (l.kind === 'add') added++;
+    else if (l.kind === 'del') removed++;
+  }
+  return { added, removed };
+}
+
 /**
  * Collapses long stretches of unchanged context lines outside the +/- 3 line hunk margin.
  */
@@ -285,16 +302,19 @@ export const DiffInspectorDrawer: React.FC<{
   const chunks = useMemo(() => buildFoldedChunks(diffLines), [diffLines]);
 
   const stats = useMemo(() => {
+    if (diffLines.length === 0) {
+      return {
+        added: target?.addedLines ?? 0,
+        removed: target?.removedLines ?? 0,
+      };
+    }
     let added = 0;
     let removed = 0;
     for (const l of diffLines) {
       if (l.kind === 'add') added++;
       else if (l.kind === 'del') removed++;
     }
-    return {
-      added: target?.addedLines !== undefined && added === 0 ? target.addedLines : added,
-      removed: target?.removedLines !== undefined && removed === 0 ? target.removedLines : removed,
-    };
+    return { added, removed };
   }, [diffLines, target?.addedLines, target?.removedLines]);
 
   if (!target) return null;

@@ -4,7 +4,7 @@ export type ApprovalPolicy = 'ask' | 'never';
 
 export type PermissionDecision = 'deny' | 'ask' | 'allow';
 
-export type PermissionPreset = 'review' | 'full' | 'custom';
+export type PermissionPreset = 'strict' | 'review' | 'full' | 'custom';
 
 export const DECISION_RANK: Record<PermissionDecision, number> = {
   deny: 0,
