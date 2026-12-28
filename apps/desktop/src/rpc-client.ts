@@ -51,7 +51,7 @@ export class LiteAgentRpcClient {
       ws.onerror = () => {
         if (!resolved) {
           resolved = true;
-          reject(new Error(`Unable to connect to Lite Agent Host RPC at ${this.url}`));
+          reject(new Error(`Unable to connect to Lite Code Host RPC at ${this.url}`));
         }
       };
 

@@ -742,7 +742,7 @@ export class LlmGateway {
   }
 
   /**
-   * Local zero-key interactive runtime: exercises the REAL Lite Agent loop,
+   * Local zero-key interactive runtime: exercises the REAL Lite Code loop,
    * StreamingToolExecutor, permissions, approval cards, and tool cards even before
    * the user saves a remote API key in Settings.
    */
@@ -886,7 +886,7 @@ export class LlmGateway {
     const answer = [
       `收到你的指令：**「${userText.slice(0, 80)}」**`,
       '',
-      `当前运行在 **Lite Agent** 微内核本地演练通道（选中模型：\`${provider.label} / ${model.name}\`，推理档位：\`${request.reasoningEffort}\`，KV Cache 静态前缀已锁定）。`,
+      `当前运行在 **Lite Code** 微内核本地演练通道（选中模型：\`${provider.label} / ${model.name}\`，推理档位：\`${request.reasoningEffort}\`，KV Cache 静态前缀已锁定）。`,
       '',
       '你可以立即体验以下真实内核闭环：',
       '- 输入「**列出当前目录文件**」触发 `list_dir` 并发只读工具卡片',

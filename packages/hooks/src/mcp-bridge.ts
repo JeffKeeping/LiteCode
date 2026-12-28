@@ -30,7 +30,7 @@ interface ActiveMcpServer {
 /**
  * Standard MCP JSON-RPC 2.0 Client Bridge.
  * Discovers external MCP tools and registers them through buildTool() so every MCP tool
- * automatically obeys Lite Agent's 6-fold Fail-Closed defaults, permission engine, and spill policy.
+ * automatically obeys Lite Code's 6-fold Fail-Closed defaults, permission engine, and spill policy.
  */
 export class McpClientBridge {
   private readonly servers = new Map<string, ActiveMcpServer>();

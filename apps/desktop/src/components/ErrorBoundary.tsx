@@ -30,7 +30,7 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
 
   componentDidCatch(error: unknown): void {
     // Kept localized to boundary state without crashing parent tree
-    console.error('[Lite Agent ErrorBoundary]', error);
+    console.error('[Lite Code ErrorBoundary]', error);
   }
 
   private handleReset = () => {

@@ -7,10 +7,10 @@ const server = new HostRpcServer({ port });
 server
   .start()
   .then((info) => {
-    console.log(`[Lite Agent Host RPC] listening on ${info.wsUrl}`);
+    console.log(`[Lite Code Host RPC] listening on ${info.wsUrl}`);
   })
   .catch((err) => {
-    console.error('[Lite Agent Host RPC] failed to start:', err);
+    console.error('[Lite Code Host RPC] failed to start:', err);
     process.exit(1);
   });
 

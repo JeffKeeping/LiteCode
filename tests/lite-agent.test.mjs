@@ -552,7 +552,7 @@ test('8. Host RPC Server end-to-end WebSocket RPC + SettingsScope optimistic loc
     });
 
   const boot = await call('app.bootstrap');
-  assert.equal(boot.appName, 'Lite Agent');
+  assert.equal(boot.appName, 'Lite Code');
   assert.equal(boot.providers.length, 0); // Zero preset providers on fresh install
   assert.equal(boot.settings.account.signedIn, false);
 
@@ -925,7 +925,7 @@ test('12. Round-4 Regressions: Workspace sandboxing, atomic message recall, max-
   const runtime = new LiteAgentRuntime({ homeDir });
   try {
     const boot = runtime.getBootstrapState();
-    assert.equal(boot.version, '0.2.18');
+    assert.equal(boot.version, '0.3.0');
     assert.ok(boot.settings.compaction.maxParallelToolCalls >= 12);
     assert.equal(boot.settings.developer.workspaceDefault, '');
 
@@ -3177,7 +3177,7 @@ test('26. Round-17 Polish Regressions: strict sessionId search deduplication, 3-
   try {
     // 1) Pruned defaults (multi-agent & background memory extraction/dream/prefetch off by default, reduceMotion off by default)
     const boot = rt.getBootstrapState();
-    assert.equal(boot.version, '0.2.18');
+    assert.equal(boot.version, '0.3.0');
     assert.equal(boot.settings.appearance.reduceMotion, false);
     assert.equal(boot.settings.model.multiAgentEnabled, false);
     assert.equal(boot.settings.memory.autoExtractMemories, false);

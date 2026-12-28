@@ -108,7 +108,7 @@ async function confirmQuitIfTasksRunning(): Promise<boolean> {
       mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() ? mainWindow : undefined;
     const options: Electron.MessageBoxOptions = {
       type: 'warning',
-      title: 'Lite Agent',
+      title: 'Lite Code',
       message: '工作任务正在执行，关闭会中断任务，是否确认?',
       buttons: ['取消', '确认退出'],
       defaultId: 0,
@@ -159,11 +159,11 @@ function ensureSystemTray(iconPath: string): void {
   try {
     const img = nativeImage.createFromPath(iconPath);
     tray = new Tray(img.isEmpty() ? iconPath : img);
-    tray.setToolTip('Lite Agent');
+    tray.setToolTip('Lite Code');
 
     const contextMenu = Menu.buildFromTemplate([
       {
-        label: '显示 Lite Agent',
+        label: '显示 Lite Code',
         click: () => showAndFocusMainWindow(),
       },
       { type: 'separator' },
@@ -178,7 +178,7 @@ function ensureSystemTray(iconPath: string): void {
     tray.on('click', () => showAndFocusMainWindow());
     tray.on('double-click', () => showAndFocusMainWindow());
   } catch (err) {
-    console.error('[Lite Agent] Failed to initialize system tray:', err);
+    console.error('[Lite Code] Failed to initialize system tray:', err);
   }
 }
 
@@ -562,7 +562,7 @@ async function createMainWindow(): Promise<void> {
     height: 820,
     minWidth: 900,
     minHeight: 620,
-    title: 'Lite Agent',
+    title: 'Lite Code',
     icon: iconPath,
     frame: false,
     backgroundColor: initialBgColor,
@@ -588,7 +588,7 @@ async function createMainWindow(): Promise<void> {
 
   // Auto-recover renderer process if Chromium GPU/OOM reset occurs while backgrounded
   mainWindow.webContents.on('render-process-gone', (_ev, details) => {
-    console.error('[Lite Agent] render-process-gone:', details.reason);
+    console.error('[Lite Code] render-process-gone:', details.reason);
     if (mainWindow && !mainWindow.isDestroyed()) {
       const devUrl = process.env.LITE_AGENT_DEV_URL;
       if (devUrl) void mainWindow.loadURL(devUrl);

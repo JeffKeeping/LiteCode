@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { useI18n } from '../i18n';
+import { CrispTooltip } from './CrispTooltip';
 import type { TokenMeterState } from '../types';
 
 interface ContextUsageRingProps {
@@ -125,15 +126,20 @@ export const ContextUsageRing: React.FC<ContextUsageRingProps> = React.memo(({ t
 
   return (
     <div className="context-ring-wrap" ref={wrapRef}>
-      <button
-        type="button"
-        className={`context-ring-trigger ${toneClass} ${open ? 'open' : ''}`}
-        aria-haspopup="dialog"
-        aria-expanded={open}
-        aria-label={`${t('inspectorContext')} ${pct}%`}
-        title={`${t('inspectorContext')}: ${pct}%`}
-        onClick={() => (open ? closePopover() : openPopover())}
+      <CrispTooltip
+        label={t('inspectorContext')}
+        sublabel={`${pct}%`}
+        placement="top"
+        disabled={open}
       >
+        <button
+          type="button"
+          className={`context-ring-trigger ${toneClass} ${open ? 'open' : ''}`}
+          aria-haspopup="dialog"
+          aria-expanded={open}
+          aria-label={`${t('inspectorContext')} ${pct}%`}
+          onClick={() => (open ? closePopover() : openPopover())}
+        >
         <svg
           className="context-ring-svg"
           width="20"
@@ -165,6 +171,7 @@ export const ContextUsageRing: React.FC<ContextUsageRingProps> = React.memo(({ t
         </svg>
         <span className="context-ring-pct">{pct}%</span>
       </button>
+      </CrispTooltip>
 
       {rendered && (
         <div

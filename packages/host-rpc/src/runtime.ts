@@ -619,8 +619,8 @@ export class LiteAgentRuntime {
     const providers = this.catalog.listConfigurableProviders();
     const availableTerminals = this.getDetectedTerminals(true);
     return {
-      appName: 'Lite Agent',
-      version: '0.2.18',
+      appName: 'Lite Code',
+      version: '0.3.0',
       homeDir: this.homeDir,
       sandbox: probeSandboxCapabilities(),
       availableTerminals,
@@ -1329,11 +1329,12 @@ export class LiteAgentRuntime {
       // Check if candidate is the app executable directory or contains Lite Agent.exe / resources/app.asar
       const execDir = path.resolve(path.dirname(process.execPath));
       const normExec = process.platform === 'win32' ? execDir.toLowerCase() : execDir;
-      const isPackagedExe = /lite\s*agent\.exe$/i.test(path.basename(process.execPath));
+      const isPackagedExe = /lite\s*(?:code|agent)\.exe$/i.test(path.basename(process.execPath));
       if (isPackagedExe && (norm === normExec || norm.startsWith(normExec + path.sep))) {
         return true;
       }
       if (
+        fs.existsSync(path.join(resolved, 'Lite Code.exe')) ||
         fs.existsSync(path.join(resolved, 'Lite Agent.exe')) ||
         fs.existsSync(path.join(resolved, 'resources', 'app.asar'))
       ) {

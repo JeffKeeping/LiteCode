@@ -31,7 +31,7 @@ export interface AppUpdateState {
 }
 
 /**
- * Round-13 Item 3: Native GitHub Releases Auto-Updater for Lite Agent.
+ * Round-13 Item 3: Native GitHub Releases Auto-Updater for Lite Code.
  * - Quietly checks latest GitHub Release after startup delay & periodic interval
  * - Streams Windows Setup / Portable installer with live progress without blocking UI
  * - Supports one-click install & restart (guarded by active-task quit check)
@@ -105,7 +105,7 @@ export class GitHubReleaseUpdater {
       const resp = await fetch(url, {
         headers: {
           Accept: 'application/vnd.github+json',
-          'User-Agent': `Lite-Agent/${this.currentVersion}`,
+          'User-Agent': `Lite-Code/${this.currentVersion}`,
         },
         signal: AbortSignal.timeout(10_000),
       });
@@ -179,7 +179,7 @@ export class GitHubReleaseUpdater {
 
     try {
       const resp = await fetch(downloadUrl, {
-        headers: { 'User-Agent': `Lite-Agent/${this.currentVersion}` },
+        headers: { 'User-Agent': `Lite-Code/${this.currentVersion}` },
         redirect: 'follow',
         signal: ctrl.signal,
       });

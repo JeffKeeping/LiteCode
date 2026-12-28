@@ -75,7 +75,7 @@ export function generateTypeScriptSdk(tools: readonly BuiltTool<any, any>[]): st
   );
 
   return [
-    '// Deterministic Lite Agent Code Mode TypeScript SDK',
+    '// Deterministic Lite Code Code Mode TypeScript SDK',
     'export interface ToolArgsMap {',
     ...argsEntries,
     '}',
@@ -99,7 +99,7 @@ export function generatePythonSdk(tools: readonly BuiltTool<any, any>[]): string
     .sort((a, b) => a.name.localeCompare(b.name));
 
   const lines: string[] = [
-    '# Deterministic Lite Agent Code Mode Python SDK',
+    '# Deterministic Lite Code Code Mode Python SDK',
     'from typing import Any, TypedDict',
     '',
   ];

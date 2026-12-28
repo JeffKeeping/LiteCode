@@ -233,7 +233,7 @@ export function applyTodoUpdatePayload(
 }
 
 /**
- * Registers the standard Lite Agent projections consumed by the desktop Inspector & UI.
+ * Registers the standard Lite Code projections consumed by the desktop Inspector & UI.
  */
 export function registerDefaultProjections(registry: ProjectionRegistry): void {
   registry.register<TodoItem[]>({

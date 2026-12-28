@@ -12,7 +12,7 @@ interface BrandFolderIconProps extends BrandIconProps {
 }
 
 /**
- * Lite Agent Original Brand Iconography System
+ * Lite Code Original Brand Iconography System
  * Uniform 24x24 geometric grid, consistent 1.65px linear stroke, rounded caps & joins,
  * distinctive faceted/orbital minimal language with zero third-party template reuse.
  */

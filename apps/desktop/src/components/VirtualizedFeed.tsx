@@ -1,7 +1,13 @@
 import React, { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
+import { smoothScrollTo } from '../utils/smoothScroll';
+
+export interface ScrollToItemOptions {
+  onStart?: () => void;
+  onEnd?: (interrupted: boolean) => void;
+}
 
 export interface VirtualizedFeedHandle {
-  scrollToItemId: (id: string, behavior?: ScrollBehavior) => boolean;
+  scrollToItemId: (id: string, options?: ScrollToItemOptions) => boolean;
 }
 
 interface VirtualizedFeedProps<T extends { id: string }> {
@@ -181,9 +187,14 @@ function VirtualizedFeedInner<T extends { id: string }>(
   useImperativeHandle(
     ref,
     () => ({
-      scrollToItemId(id: string, behavior: ScrollBehavior = 'smooth'): boolean {
+      scrollToItemId(id: string, options?: ScrollToItemOptions): boolean {
         const container = scrollContainerRef.current;
         if (!container) return false;
+
+        if (refineTimerRef.current) {
+          clearTimeout(refineTimerRef.current);
+          refineTimerRef.current = null;
+        }
 
         const escapeId =
           typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
@@ -194,7 +205,10 @@ function VirtualizedFeedInner<T extends { id: string }>(
           const containerRect = container.getBoundingClientRect();
           const elRect = directEl.getBoundingClientRect();
           const targetTop = Math.max(0, container.scrollTop + (elRect.top - containerRect.top) - 18);
-          container.scrollTo({ top: targetTop, behavior });
+          smoothScrollTo(container, targetTop, {
+            onStart: options?.onStart,
+            onEnd: options?.onEnd,
+          });
           return true;
         }
 
@@ -211,31 +225,27 @@ function VirtualizedFeedInner<T extends { id: string }>(
         const approxTop = Math.max(0, estimatedOffset + topPadding - 18);
 
         setViewport((prev) => ({ ...prev, scrollTop: approxTop }));
-        container.scrollTo({ top: approxTop, behavior });
-
-        // Once the virtualized row mounts in the DOM, apply a single settled correction
-        // (avoid firing a competing smooth scroll mid-flight, which causes visible snap-back)
-        if (refineTimerRef.current) clearTimeout(refineTimerRef.current);
-        let attempts = 0;
-        const refine = () => {
-          attempts++;
-          const c = scrollContainerRef.current;
-          if (!c) return;
-          const mounted = c.querySelector<HTMLElement>(`[data-seg-id="${escapeId}"]`);
-          if (mounted) {
-            const cRect = c.getBoundingClientRect();
-            const mRect = mounted.getBoundingClientRect();
-            const delta = mRect.top - cRect.top - 18;
-            if (Math.abs(delta) > 12) {
-              c.scrollTop = Math.max(0, c.scrollTop + delta);
+        smoothScrollTo(container, approxTop, {
+          onStart: options?.onStart,
+          onEnd: (interrupted) => {
+            if (interrupted) {
+              options?.onEnd?.(true);
+              return;
             }
-            return;
-          }
-          if (attempts < 8) {
-            refineTimerRef.current = setTimeout(refine, 80);
-          }
-        };
-        refineTimerRef.current = setTimeout(refine, 360);
+            // If virtualized target mounted slightly offset due to height estimation, settle cleanly once
+            const c = scrollContainerRef.current;
+            const mounted = c?.querySelector<HTMLElement>(`[data-seg-id="${escapeId}"]`);
+            if (c && mounted) {
+              const cRect = c.getBoundingClientRect();
+              const mRect = mounted.getBoundingClientRect();
+              const delta = mRect.top - cRect.top - 18;
+              if (Math.abs(delta) > 12) {
+                c.scrollTop = Math.max(0, c.scrollTop + delta);
+              }
+            }
+            options?.onEnd?.(false);
+          },
+        });
         return true;
       },
     }),

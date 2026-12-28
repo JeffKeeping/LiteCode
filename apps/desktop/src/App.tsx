@@ -1,5 +1,5 @@
 import React, { startTransition, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ArrowDown, Check, Copy, Pencil, Play, Undo2 } from 'lucide-react';
+import { ArrowDown, Check, Copy, Loader2, Pencil, Play, Undo2 } from 'lucide-react';
 import { LiteAgentRpcClient } from './rpc-client';
 import { I18nProvider, useI18n, useRotatingHeroHeadline } from './i18n';
 import type {
@@ -45,6 +45,7 @@ import {
   type ChangedFileEntry,
 } from './components/ChangedFilesSummaryCard';
 import { VirtualizedFeed, type VirtualizedFeedHandle } from './components/VirtualizedFeed';
+import { cancelSmoothScroll, smoothScrollTo } from './utils/smoothScroll';
 import { FloatingTurnMinimap } from './components/FloatingTurnMinimap';
 import { MarkdownRenderer } from './components/MarkdownRenderer';
 import { InspectorPane } from './components/InspectorPane';
@@ -54,6 +55,7 @@ import {
   type DiffDrawerTarget,
 } from './components/DiffInspectorDrawer';
 import { SettingsModal, type SettingsSectionId } from './components/SettingsModal';
+import { ToastHost, type ToastItem } from './components/ToastHost';
 import { ErrorBoundary } from './components/ErrorBoundary';
 
 const DEFAULT_SETTINGS: LiteAgentSettings = {
@@ -311,11 +313,41 @@ const PinnedExecutionTimer: React.FC<{
 
 const DeleteSessionDialog: React.FC<{
   impact: SessionDeleteImpact | null;
+  deleting: boolean;
   onCancel: () => void;
   onConfirm: (sessionId: string) => void;
-}> = ({ impact, onCancel, onConfirm }) => {
+}> = ({ impact, deleting, onCancel, onConfirm }) => {
   const { t } = useI18n();
-  if (!impact) return null;
+  const [renderedImpact, setRenderedImpact] = useState<SessionDeleteImpact | null>(impact);
+  const [closing, setClosing] = useState(false);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    if (impact) {
+      if (timerRef.current) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+      setClosing(false);
+      setRenderedImpact(impact);
+    } else if (renderedImpact) {
+      setClosing(true);
+      if (timerRef.current) clearTimeout(timerRef.current);
+      timerRef.current = setTimeout(() => {
+        timerRef.current = null;
+        setRenderedImpact(null);
+        setClosing(false);
+      }, 145);
+    }
+  }, [impact, renderedImpact]);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current) clearTimeout(timerRef.current);
+    };
+  }, []);
+
+  if (!renderedImpact) return null;
 
   const formatKind = (kind: SessionDeleteImpact['files'][number]['kind']) => {
     if (kind === 'session_log') return t('fileKindSessionLog');
@@ -325,17 +357,18 @@ const DeleteSessionDialog: React.FC<{
 
   const formatSize = (bytes: number) => {
     if (bytes < 1024) return `${bytes} B`;
-    return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${Math.max(1, Math.round(bytes / 1024))} KB`;
   };
 
   return (
     <div
       className="modal-scrim"
+      data-state={closing ? 'closing' : 'open'}
       role="alertdialog"
       aria-modal="true"
       aria-labelledby="delete-dialog-title"
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onCancel();
+        if (e.target === e.currentTarget && !deleting) onCancel();
       }}
     >
       <div className="alert-dialog">
@@ -348,10 +381,10 @@ const DeleteSessionDialog: React.FC<{
           {t('deleteDialogFilesTitle')}
         </div>
         <div className="affected-files-box">
-          {impact.files.length === 0 ? (
+          {renderedImpact.files.length === 0 ? (
             <div className="muted-note">{t('deleteDialogNoFiles')}</div>
           ) : (
-            impact.files.map((f) => (
+            renderedImpact.files.map((f) => (
               <div className="affected-file-row" key={f.path}>
                 <span className="tonal-meta-chip">{formatKind(f.kind)}</span>
                 <span className="affected-file-path" title={f.path}>
@@ -366,15 +399,22 @@ const DeleteSessionDialog: React.FC<{
         </div>
 
         <div className="alert-dialog-footer">
-          <button type="button" className="btn-outline" onClick={onCancel}>
+          <button
+            type="button"
+            className="btn-outline"
+            disabled={deleting}
+            onClick={onCancel}
+          >
             {t('cancel')}
           </button>
           <button
             type="button"
-            className="btn-destructive"
-            onClick={() => onConfirm(impact.sessionId)}
+            className={`btn-destructive ${deleting ? 'loading' : ''}`}
+            disabled={deleting}
+            onClick={() => onConfirm(renderedImpact.sessionId)}
           >
-            {t('confirm')}
+            {deleting && <Loader2 size={13.5} strokeWidth={2.2} className="btn-spin" />}
+            <span>{deleting ? t('deletingLabel') : t('confirm')}</span>
           </button>
         </div>
       </div>
@@ -402,9 +442,10 @@ const UserMessageRow: React.FC<{
   freshLaunch?: boolean;
   onEdit: (eventId: string, text: string, attachments?: AttachmentMeta[]) => void;
   onRecall: (eventId: string) => void;
+  onCopied?: () => void;
   onOpenFilePreview: (filePath: string) => void;
   onOpenMediaLightbox: (item: LightboxMediaItem) => void;
-}> = React.memo(({ eventId, text, attachments, disabled, freshLaunch, onEdit, onRecall, onOpenFilePreview, onOpenMediaLightbox }) => {
+}> = React.memo(({ eventId, text, attachments, disabled, freshLaunch, onEdit, onRecall, onCopied, onOpenFilePreview, onOpenMediaLightbox }) => {
   const { t } = useI18n();
   const [copied, setCopied] = useState(false);
 
@@ -463,6 +504,7 @@ const UserMessageRow: React.FC<{
     if (!copyVal) return;
     void navigator.clipboard?.writeText(copyVal).then(() => {
       setCopied(true);
+      onCopied?.();
       setTimeout(() => setCopied(false), 1500);
     });
   };
@@ -982,7 +1024,21 @@ const LiteAgentShell: React.FC<ShellProps> = ({
   const [settingsInitialSection, setSettingsInitialSection] =
     useState<SettingsSectionId>('appearance');
   const [deleteImpact, setDeleteImpact] = useState<SessionDeleteImpact | null>(null);
+  const [deletingSession, setDeletingSession] = useState(false);
+  const [exitingSessionIds, setExitingSessionIds] = useState<Record<string, boolean>>({});
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [guardError, setGuardError] = useState<string | null>(null);
+
+  const pushToast = useCallback((tone: ToastItem['tone'], message: string) => {
+    const id = `toast_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
+    setToasts((prev) => [...prev.slice(-2), { id, tone, message, closing: false }]);
+    setTimeout(() => {
+      setToasts((prev) => prev.map((it) => (it.id === id ? { ...it, closing: true } : it)));
+      setTimeout(() => {
+        setToasts((prev) => prev.filter((it) => it.id !== id));
+      }, 170);
+    }, 2200);
+  }, []);
   const [previewFile, setPreviewFile] = useState<FilePreviewData | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [diffTarget, setDiffTarget] = useState<DiffDrawerTarget | null>(null);
@@ -1029,49 +1085,44 @@ const LiteAgentShell: React.FC<ShellProps> = ({
     });
   }, []);
 
-  // Round-20 Item 4: Programmatic Scroll Lock — disables overflow-anchor, pauses IO & auto-scroll during jump
-  const beginProgrammaticScrollLock = useCallback((durationMs = 560) => {
-    const el = scrollContainerRef.current;
-    if (scrollRafRef.current !== null) {
-      cancelAnimationFrame(scrollRafRef.current);
-      scrollRafRef.current = null;
-    }
+  // Round-20 Item 4 + Round-21 Item 2: Programmatic Scroll Lock synced directly with rAF easeInOutCubic lifecycle
+  const releaseProgrammaticScrollLock = useCallback(() => {
     if (programmaticScrollTimerRef.current) {
       clearTimeout(programmaticScrollTimerRef.current);
       programmaticScrollTimerRef.current = null;
     }
     programmaticScrollEndCleanupRef.current?.();
     programmaticScrollEndCleanupRef.current = null;
+    isProgrammaticScrollingRef.current = false;
+    const curEl = scrollContainerRef.current;
+    if (curEl) {
+      curEl.classList.remove('programmatic-scrolling');
+      lastScrollTopRef.current = curEl.scrollTop;
+    }
+  }, []);
 
-    isProgrammaticScrollingRef.current = true;
-    isPinnedToBottomRef.current = false;
-    upwardLockUntilRef.current = Date.now() + Math.max(durationMs + 400, 1100);
-    el?.classList.add('programmatic-scrolling');
-
-    const release = () => {
+  const beginProgrammaticScrollLock = useCallback(
+    (fallbackMs = 680) => {
+      const el = scrollContainerRef.current;
+      if (scrollRafRef.current !== null) {
+        cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = null;
+      }
       if (programmaticScrollTimerRef.current) {
         clearTimeout(programmaticScrollTimerRef.current);
         programmaticScrollTimerRef.current = null;
       }
       programmaticScrollEndCleanupRef.current?.();
       programmaticScrollEndCleanupRef.current = null;
-      isProgrammaticScrollingRef.current = false;
-      const curEl = scrollContainerRef.current;
-      if (curEl) {
-        curEl.classList.remove('programmatic-scrolling');
-        lastScrollTopRef.current = curEl.scrollTop;
-      }
-    };
 
-    if (el) {
-      const onScrollEnd = () => release();
-      el.addEventListener('scrollend', onScrollEnd, { once: true });
-      programmaticScrollEndCleanupRef.current = () => {
-        el.removeEventListener('scrollend', onScrollEnd);
-      };
-    }
-    programmaticScrollTimerRef.current = setTimeout(release, durationMs);
-  }, []);
+      isProgrammaticScrollingRef.current = true;
+      isPinnedToBottomRef.current = false;
+      upwardLockUntilRef.current = Date.now() + Math.max(fallbackMs + 400, 1100);
+      el?.classList.add('programmatic-scrolling');
+      programmaticScrollTimerRef.current = setTimeout(releaseProgrammaticScrollLock, fallbackMs);
+    },
+    [releaseProgrammaticScrollLock]
+  );
 
   const handleOpenDiffDrawer = useCallback(
     (target: DiffDrawerTarget) => {
@@ -1385,9 +1436,13 @@ const LiteAgentShell: React.FC<ShellProps> = ({
   };
 
   const handleWheelViewport = (e: React.WheelEvent<HTMLDivElement>) => {
+    const el = scrollContainerRef.current;
+    if (isProgrammaticScrollingRef.current && el) {
+      cancelSmoothScroll(el);
+      releaseProgrammaticScrollLock();
+    }
     // Immediate zero-interference detach on ANY upward user wheel gesture
     if (e.deltaY < 0) {
-      const el = scrollContainerRef.current;
       if (el && el.scrollHeight > el.clientHeight + 12) {
         isPinnedToBottomRef.current = false;
         upwardLockUntilRef.current = Date.now() + 450;
@@ -1399,12 +1454,17 @@ const LiteAgentShell: React.FC<ShellProps> = ({
   const jumpToBottom = () => {
     const el = scrollContainerRef.current;
     upwardLockUntilRef.current = 0;
-    isPinnedToBottomRef.current = true;
-    setShowJumpToBottom(false);
-    if (el) {
-      el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
-      lastScrollTopRef.current = el.scrollHeight;
-    }
+    if (!el) return;
+    beginProgrammaticScrollLock(680);
+    smoothScrollTo(el, el.scrollHeight, {
+      onEnd: (interrupted) => {
+        releaseProgrammaticScrollLock();
+        if (!interrupted) {
+          isPinnedToBottomRef.current = true;
+          setShowJumpToBottom(false);
+        }
+      },
+    });
   };
 
   const ensureActiveSession = useCallback(async (): Promise<string> => {
@@ -1486,13 +1546,29 @@ const LiteAgentShell: React.FC<ShellProps> = ({
 
   const handleConfirmDeleteSession = useCallback(
     async (sessionId: string) => {
-      setDeleteImpact(null);
-      await clientRef.current?.call('session.delete', { sessionId });
-      if (sessionId === activeSessionId) {
-        onResetSessionState();
+      if (deletingSession) return;
+      setDeletingSession(true);
+      try {
+        // Show inline loading state briefly, then smoothly collapse row and emit top pill toast
+        await new Promise((r) => setTimeout(r, 200));
+        setDeleteImpact(null);
+        setExitingSessionIds((prev) => ({ ...prev, [sessionId]: true }));
+        await new Promise((r) => setTimeout(r, 185));
+        await clientRef.current?.call('session.delete', { sessionId });
+        if (sessionId === activeSessionId) {
+          onResetSessionState();
+        }
+        pushToast('success', t('toastSessionDeleted'));
+      } finally {
+        setDeletingSession(false);
+        setExitingSessionIds((prev) => {
+          const next = { ...prev };
+          delete next[sessionId];
+          return next;
+        });
       }
     },
-    [activeSessionId, clientRef, onResetSessionState]
+    [activeSessionId, clientRef, deletingSession, onResetSessionState, pushToast, t]
   );
 
   const handleRenameSession = useCallback(
@@ -1714,22 +1790,27 @@ const LiteAgentShell: React.FC<ShellProps> = ({
     if (!segments.some((s) => s.kind === 'user' && s.id === pendingId)) return;
     pendingJumpTurnIdRef.current = null;
     setJumpingTurnId(null);
-    beginProgrammaticScrollLock(560);
+    beginProgrammaticScrollLock(680);
     requestAnimationFrame(() => {
-      feedRef.current?.scrollToItemId(pendingId, 'smooth');
+      feedRef.current?.scrollToItemId(pendingId, {
+        onEnd: () => releaseProgrammaticScrollLock(),
+      });
     });
-  }, [beginProgrammaticScrollLock, segments]);
+  }, [beginProgrammaticScrollLock, releaseProgrammaticScrollLock, segments]);
 
   const handleJumpToTurn = useCallback(
     (turn: TurnOutlineItem) => {
-      beginProgrammaticScrollLock(560);
+      beginProgrammaticScrollLock(680);
       setShowJumpToBottom(true);
 
       const alreadyLoaded = segments.some((s) => s.kind === 'user' && s.id === turn.id);
       if (alreadyLoaded) {
         pendingJumpTurnIdRef.current = null;
         setJumpingTurnId(null);
-        feedRef.current?.scrollToItemId(turn.id, 'smooth');
+        const ok = feedRef.current?.scrollToItemId(turn.id, {
+          onEnd: () => releaseProgrammaticScrollLock(),
+        });
+        if (!ok) releaseProgrammaticScrollLock();
         return;
       }
 
@@ -1742,16 +1823,18 @@ const LiteAgentShell: React.FC<ShellProps> = ({
           if (loaded === 0 && pendingJumpTurnIdRef.current === turn.id) {
             pendingJumpTurnIdRef.current = null;
             setJumpingTurnId(null);
+            releaseProgrammaticScrollLock();
           }
         })
         .catch(() => {
           if (pendingJumpTurnIdRef.current === turn.id) {
             pendingJumpTurnIdRef.current = null;
             setJumpingTurnId(null);
+            releaseProgrammaticScrollLock();
           }
         });
     },
-    [beginProgrammaticScrollLock, onLoadOlderHistory, segments]
+    [beginProgrammaticScrollLock, onLoadOlderHistory, releaseProgrammaticScrollLock, segments]
   );
 
   const renderConversationSegment = useCallback(
@@ -1766,6 +1849,7 @@ const LiteAgentShell: React.FC<ShellProps> = ({
             freshLaunch={freshLaunchTurnId === seg.id}
             onEdit={(id, txt, atts) => void handleRecallMessage(id, txt, atts)}
             onRecall={(id) => void handleRecallMessage(id)}
+            onCopied={() => pushToast('success', t('toastCopied'))}
             onOpenFilePreview={handleOpenFilePreview}
             onOpenMediaLightbox={(item) => setLightboxMedia(item)}
           />
@@ -1895,10 +1979,13 @@ const LiteAgentShell: React.FC<ShellProps> = ({
         onToggleCollapse={() => setSidebarCollapsed(true)}
         sessionGroups={sessionGroups}
         activeSessionId={loadingSessionId ?? activeSessionId}
+        exitingSessionIds={exitingSessionIds}
         onNewTask={(wsPath) => void handleNewTask(wsPath)}
         onSelectSession={(id) => void onLoadSession(id)}
         onRenameSession={(id, title) => void handleRenameSession(id, title)}
         onRequestDeleteSession={(id) => void handleRequestDeleteSession(id)}
+        onOpenSessionFolder={(wsPath) => handleRevealInExplorer(wsPath)}
+        onNotify={pushToast}
         onMountWorkspace={handleMountWorkspace}
         onCreateWorkspaceFolder={handleCreateWorkspaceFolder}
         onUnmountWorkspace={handleUnmountWorkspace}
@@ -2067,9 +2154,12 @@ const LiteAgentShell: React.FC<ShellProps> = ({
 
       <DeleteSessionDialog
         impact={deleteImpact}
+        deleting={deletingSession}
         onCancel={() => setDeleteImpact(null)}
         onConfirm={(id) => void handleConfirmDeleteSession(id)}
       />
+
+      <ToastHost toasts={toasts} />
 
       <MediaLightbox item={lightboxMedia} onClose={() => setLightboxMedia(null)} />
     </div>

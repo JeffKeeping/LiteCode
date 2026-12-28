@@ -1,6 +1,6 @@
-appId: com.liteagent.desktop
-productName: Lite Agent
-copyright: Copyright © 2026 Lite Agent
+appId: com.litecode.desktop
+productName: Lite Code
+copyright: Copyright © 2026 Lite Code
 asar: true
 npmRebuild: false
 nodeGypRebuild: false
@@ -17,7 +17,7 @@ files:
   - "!node_modules/**/*"
 win:
   icon: build/icon.ico
-  executableName: Lite Agent
+  executableName: Lite Code
   target:
     - target: nsis
       arch:
@@ -31,10 +31,10 @@ nsis:
   allowToChangeInstallationDirectory: true
   createDesktopShortcut: true
   createStartMenuShortcut: true
-  shortcutName: Lite Agent
+  shortcutName: Lite Code
   installerIcon: build/icon.ico
   uninstallerIcon: build/icon.ico
   installerHeaderIcon: build/icon.ico
-  artifactName: "Lite-Agent-Setup-${version}.exe"
+  artifactName: "Lite-Code-Setup-${version}.exe"
 portable:
-  artifactName: "Lite-Agent-Portable-${version}.exe"
+  artifactName: "Lite-Code-Portable-${version}.exe"

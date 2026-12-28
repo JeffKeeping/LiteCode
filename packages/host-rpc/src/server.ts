@@ -75,7 +75,7 @@ export class HostRpcServer {
       }
       if (req.url === '/health') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: true, app: 'Lite Agent Host RPC', port: this.port }));
+        res.end(JSON.stringify({ ok: true, app: 'Lite Code Host RPC', port: this.port }));
         return;
       }
       if (req.url === '/wake' && req.method === 'POST') {

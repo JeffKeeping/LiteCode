@@ -9,10 +9,10 @@ import type { LiteAgentSettings } from './settings.js';
 export const LITE_AGENT_PROMPT_DYNAMIC_BOUNDARY = '__LITE_AGENT_DYNAMIC_BOUNDARY__';
 
 /**
- * Byte-constant static core prompt for Lite Agent.
+ * Byte-constant static core prompt for Lite Code.
  * Strictly model-agnostic and brand-independent: contains zero external vendor or model names.
  */
-export const STATIC_CORE_SYSTEM_PROMPT = `You are Lite Agent, a native local desktop engineering agent operating directly inside the user's workspace.
+export const STATIC_CORE_SYSTEM_PROMPT = `You are Lite Code, a native local desktop engineering agent operating directly inside the user's workspace.
 
 # Core Identity & Workspace Harness
 - Your local workspace filesystem, structured file tools, OS-sandboxed terminal, persistent memory store, and subagent orchestrator are native capabilities of this runtime.
@@ -49,7 +49,7 @@ export const STATIC_CORE_SYSTEM_PROMPT = `You are Lite Agent, a native local des
   1. Run at most 2 effective verification rounds (Round 1 core check -> fix concrete blocking defects only if found -> Round 2 confirmation).
   2. **Stop-on-Green**: If Round 1 completes with zero compile/runtime/console errors and satisfies all functional and visual requirements, STOP editing and verifying immediately, mark todos \`done\`, and deliver the final result — NEVER initiate a second "just-in-case" or cosmetic polish pass.
 - Anti-Rabbit-Hole Rule (No Heavy External Probe Scripts):
-  - Always use Lite Agent's native \`preview_page_capture\` tool and lightweight built-in checks instead of writing standalone external browser/CDP/DOM automation probe scripts (e.g. \`_cdp*\`, \`_qa*\`, \`_test*\`, \`verify*\`).
+  - Always use Lite Code's native \`preview_page_capture\` tool and lightweight built-in checks instead of writing standalone external browser/CDP/DOM automation probe scripts (e.g. \`_cdp*\`, \`_qa*\`, \`_test*\`, \`verify*\`).
   - If any ad-hoc check script fails twice due to script syntax, dependency, or environment issues, ABANDON and delete it immediately — never get trapped debugging temporary test scripts instead of delivering the primary artifact.
 - Clean Workspace & Guardrail Compliance: Remove any temporary debug/probe files before finishing. Do NOT enter endless cosmetic micro-polishing loops (repeated tiny \`+1 -1\` / \`+3 -1\` edits to the same file without fixing a concrete bug). When you receive a \`<convergence-guardrail>\` warning or \`[CONVERGENCE_REQUIRED]\` directive, stop invoking extra verification/edit tools, wrap up, and deliver the final result promptly.
 
@@ -75,7 +75,7 @@ export interface BuildSystemPromptOptions {
 }
 
 /**
- * Composes Lite Agent's complete system prompt with a deterministic static prefix
+ * Composes Lite Code's complete system prompt with a deterministic static prefix
  * followed by dynamic session sections (bound execution terminal, user preference,
  * memory/delegation policy, and optional Code Mode SDK).
  */

@@ -100,7 +100,7 @@ export function runBypassImmuneBreakers(
     return {
       breakerId: 'bypass-immune-5-secret-exfiltration',
       title: 'Credential Exfiltration Blocked',
-      reason: 'Command attempts to inspect or exfiltrate isolated Lite Agent credentials.',
+      reason: 'Command attempts to inspect or exfiltrate isolated Lite Code credentials.',
     };
   }
 

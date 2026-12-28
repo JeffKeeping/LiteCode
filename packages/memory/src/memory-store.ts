@@ -35,7 +35,7 @@ const SESSION_RECALL_CAP_BYTES = 60 * 1024;
 export const MEMORY_EXTRACTION_PROMPT = `Review the most recent conversation turns and extract only durable, non-obvious information worth remembering across future sessions into four categories: user (role/preferences), feedback (corrections and validated approaches with rationale), project (ongoing constraints, goals, and absolute dates), and reference (external pointers).
 Skip code structure, git history, debugging recipes already reflected in code, and ephemeral single-turn task state. If nothing durable emerged, reply with "Nothing to save."`;
 
-export const MEMORY_DISTILLATION_PROMPT = `Perform a four-phase consolidation pass over the Lite Agent memory store:
+export const MEMORY_DISTILLATION_PROMPT = `Perform a four-phase consolidation pass over the Lite Code memory store:
 1. Orient: inspect existing category files and MEMORY.md index.
 2. Gather: identify entries whose facts drifted from current workspace state.
 3. Consolidate: merge near-duplicates by topic, convert relative dates to absolute ISO dates, and remove disproved facts.
@@ -61,7 +61,7 @@ export class HybridMemoryStore {
       fs.mkdirSync(path.join(this.memoryDir, cat), { recursive: true });
     }
     if (!fs.existsSync(this.indexPath)) {
-      fs.writeFileSync(this.indexPath, '# Lite Agent MEMORY Index\n\n', 'utf8');
+      fs.writeFileSync(this.indexPath, '# Lite Code MEMORY Index\n\n', 'utf8');
     }
   }
 
@@ -140,7 +140,7 @@ export class HybridMemoryStore {
    */
   rebuildMemoryIndex(): void {
     const all = this.listAll();
-    const lines: string[] = ['# Lite Agent MEMORY Index', ''];
+    const lines: string[] = ['# Lite Code MEMORY Index', ''];
     let bytes = Buffer.byteLength(lines.join('\n'), 'utf8');
 
     for (const rec of all) {

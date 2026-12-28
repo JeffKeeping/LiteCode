@@ -23,6 +23,7 @@ import type {
 } from '../types';
 import { CompositeStatusTrigger } from './CompositeStatusTrigger';
 import { ContextUsageRing } from './ContextUsageRing';
+import { CrispTooltip } from './CrispTooltip';
 import { FloatingTodoBar } from './FloatingTodoBar';
 import { BrandShieldFullIcon, BrandShieldReviewIcon } from './BrandIcons';
 import type { LightboxMediaItem } from './MediaLightbox';
@@ -810,29 +811,35 @@ export const PromptComposer: React.FC<PromptComposerProps> = ({
         {/* Round-10 Item 3: Bottom-left `+` File Import Trigger replaces legacy `无文件夹 v` */}
         <div className="omni-footer-row">
           <div className="omni-footer-left">
-            <button
-              type="button"
-              className="composer-import-btn"
-              title={t('importFilesTooltip')}
-              aria-label={t('importFiles')}
-              onMouseDown={(e) => {
-                // Preserve editor cursor range before opening native file dialog
-                e.preventDefault();
-                saveSelectionRange();
-              }}
-              onClick={() => void handleClickImportButton()}
-            >
-              <Plus size={16} strokeWidth={1.9} />
-            </button>
-
-            <div className="mode-chip-wrap" ref={permRef}>
+            <CrispTooltip label={t('importFiles')} sublabel={t('shortcutImport')} placement="top">
               <button
                 type="button"
-                className={`mode-chip inner-perm-chip ${permissionPreset === 'full' ? 'full' : permissionPreset === 'strict' ? 'strict' : ''}`}
-                aria-haspopup="menu"
-                aria-expanded={permMenuOpen}
-                onClick={() => (permMenuOpen ? closePermMenu() : openPermMenu())}
+                className="composer-import-btn"
+                aria-label={t('importFiles')}
+                onMouseDown={(e) => {
+                  // Preserve editor cursor range before opening native file dialog
+                  e.preventDefault();
+                  saveSelectionRange();
+                }}
+                onClick={() => void handleClickImportButton()}
               >
+                <Plus size={16} strokeWidth={1.9} />
+              </button>
+            </CrispTooltip>
+
+            <div className="mode-chip-wrap" ref={permRef}>
+              <CrispTooltip
+                label={t('shortcutPermission')}
+                placement="top"
+                disabled={permMenuOpen}
+              >
+                <button
+                  type="button"
+                  className={`mode-chip inner-perm-chip ${permissionPreset === 'full' ? 'full' : permissionPreset === 'strict' ? 'strict' : ''}`}
+                  aria-haspopup="menu"
+                  aria-expanded={permMenuOpen}
+                  onClick={() => (permMenuOpen ? closePermMenu() : openPermMenu())}
+                >
                 {permissionPreset === 'full' ? (
                   <BrandShieldFullIcon size={14} strokeWidth={1.65} />
                 ) : permissionPreset === 'strict' ? (
@@ -853,6 +860,7 @@ export const PromptComposer: React.FC<PromptComposerProps> = ({
                   className={`caret-rotate ${permMenuOpen ? 'inverted' : ''}`}
                 />
               </button>
+              </CrispTooltip>
 
               {permMenuRendered && (
                 <div
@@ -947,34 +955,39 @@ export const PromptComposer: React.FC<PromptComposerProps> = ({
               </button>
             )}
 
-            {/* Round-18 Section 4(1): In-place morphing Send <-> Stop button with smooth icon cross-fade */}
+            {/* Round-18 Section 4(1) + Round-22 Section 3: Morphing Send <-> Stop button with CrispTooltip */}
             {(() => {
               const isStopMode = running && !canSubmit;
               return (
-                <button
-                  type="button"
-                  className={`submit-icon-btn ${isStopMode ? 'stop' : ''}`}
-                  disabled={!isStopMode && !canSubmit}
-                  title={isStopMode ? t('stopRun') : t('send')}
-                  aria-label={isStopMode ? t('stopRun') : t('send')}
-                  onClick={() => {
-                    if (isStopMode) onCancel();
-                    else handleSend(running ? 'followup' : 'auto');
-                  }}
+                <CrispTooltip
+                  label={isStopMode ? t('stopRun') : t('send')}
+                  sublabel={isStopMode ? t('shortcutStop') : t('shortcutSend')}
+                  placement="top"
                 >
-                  <span
-                    className={`submit-icon-layer ${isStopMode ? 'hidden' : 'visible'}`}
-                    aria-hidden={isStopMode}
+                  <button
+                    type="button"
+                    className={`submit-icon-btn ${isStopMode ? 'stop' : ''}`}
+                    disabled={!isStopMode && !canSubmit}
+                    aria-label={isStopMode ? t('stopRun') : t('send')}
+                    onClick={() => {
+                      if (isStopMode) onCancel();
+                      else handleSend(running ? 'followup' : 'auto');
+                    }}
                   >
-                    <ArrowUp size={16} strokeWidth={2} />
-                  </span>
-                  <span
-                    className={`submit-icon-layer ${isStopMode ? 'visible' : 'hidden'}`}
-                    aria-hidden={!isStopMode}
-                  >
-                    <Square size={12.5} fill="currentColor" strokeWidth={0} />
-                  </span>
-                </button>
+                    <span
+                      className={`submit-icon-layer ${isStopMode ? 'hidden' : 'visible'}`}
+                      aria-hidden={isStopMode}
+                    >
+                      <ArrowUp size={16} strokeWidth={2} />
+                    </span>
+                    <span
+                      className={`submit-icon-layer ${isStopMode ? 'visible' : 'hidden'}`}
+                      aria-hidden={!isStopMode}
+                    >
+                      <Square size={12.5} fill="currentColor" strokeWidth={0} />
+                    </span>
+                  </button>
+                </CrispTooltip>
               );
             })()}
           </div>

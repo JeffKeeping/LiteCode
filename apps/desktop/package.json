@@ -1,9 +1,9 @@
 {
   "name": "@lite-agent/desktop",
-  "version": "0.2.18",
+  "version": "0.3.0",
   "private": true,
-  "description": "Lite Agent - Minimalist Microkernel Multi-Model AI Desktop Agent",
-  "author": "Lite Agent",
+  "description": "Lite Code - Minimalist Microkernel Multi-Model AI Desktop Coding Agent",
+  "author": "Lite Code",
   "type": "module",
   "main": "dist-electron/main.cjs",
   "scripts": {
