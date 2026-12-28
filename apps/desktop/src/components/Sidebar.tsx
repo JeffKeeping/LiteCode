@@ -25,6 +25,7 @@ import {
   BrandStepSearchIcon,
 } from './BrandIcons';
 import { CrispTooltip } from './CrispTooltip';
+import { useActivePopover, usePresence } from './Presence';
 import type {
   AppUpdateState,
   SearchHit,
@@ -55,6 +56,30 @@ interface SidebarProps {
 }
 
 const PINNED_STORAGE_KEY = 'litecode_pinned_sessions';
+const SIDEBAR_WIDTH_STORAGE_KEY = 'litecode_sidebar_width';
+const SIDEBAR_MIN_WIDTH = 200;
+const SIDEBAR_MAX_WIDTH = 420;
+const SIDEBAR_DEFAULT_WIDTH = 260;
+
+function loadSidebarWidth(): number {
+  try {
+    const raw = window.localStorage.getItem(SIDEBAR_WIDTH_STORAGE_KEY);
+    if (!raw) return SIDEBAR_DEFAULT_WIDTH;
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed)) return SIDEBAR_DEFAULT_WIDTH;
+    return Math.min(SIDEBAR_MAX_WIDTH, Math.max(SIDEBAR_MIN_WIDTH, Math.round(parsed)));
+  } catch {
+    return SIDEBAR_DEFAULT_WIDTH;
+  }
+}
+
+function saveSidebarWidth(width: number): void {
+  try {
+    window.localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(Math.round(width)));
+  } catch {
+    // ignore storage quota errors
+  }
+}
 
 function loadPinnedIds(): Record<string, boolean> {
   try {
@@ -79,10 +104,9 @@ interface SessionCtxMenuState {
   session: SessionMetadata;
   top: number;
   left: number;
-  closing?: boolean;
 }
 
-export const Sidebar: React.FC<SidebarProps> = ({
+export const Sidebar: React.FC<SidebarProps> = React.memo(({
   collapsed,
   onToggleCollapse,
   sessionGroups,
@@ -111,13 +135,58 @@ export const Sidebar: React.FC<SidebarProps> = ({
   });
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
+  const renameInputRef = useRef<HTMLInputElement>(null);
   const [pinnedIds, setPinnedIds] = useState<Record<string, boolean>>(() => loadPinnedIds());
-  const [ctxMenu, setCtxMenu] = useState<SessionCtxMenuState | null>(null);
-  const ctxMenuRef = useRef<HTMLDivElement>(null);
-  const ctxCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [sidebarWidth, setSidebarWidth] = useState<number>(() => loadSidebarWidth());
+  const [isResizing, setIsResizing] = useState(false);
+  const resizeStartXRef = useRef(0);
+  const resizeStartWidthRef = useRef(SIDEBAR_DEFAULT_WIDTH);
+  const latestWidthRef = useRef(sidebarWidth);
+  latestWidthRef.current = sidebarWidth;
 
-  // Round-11 Item 1: Workspace Add/Create Folder Popover
-  const [wsMenuOpen, setWsMenuOpen] = useState(false);
+  const handleResizeMouseDown = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    resizeStartXRef.current = e.clientX;
+    resizeStartWidthRef.current = latestWidthRef.current;
+    setIsResizing(true);
+    document.body.classList.add('sidebar-resizing');
+
+    const onMouseMove = (moveEv: MouseEvent) => {
+      const delta = moveEv.clientX - resizeStartXRef.current;
+      const next = Math.min(
+        SIDEBAR_MAX_WIDTH,
+        Math.max(SIDEBAR_MIN_WIDTH, Math.round(resizeStartWidthRef.current + delta))
+      );
+      setSidebarWidth(next);
+    };
+
+    const onMouseUp = () => {
+      window.removeEventListener('mousemove', onMouseMove);
+      window.removeEventListener('mouseup', onMouseUp);
+      document.body.classList.remove('sidebar-resizing');
+      setIsResizing(false);
+      saveSidebarWidth(latestWidthRef.current);
+    };
+
+    window.addEventListener('mousemove', onMouseMove);
+    window.addEventListener('mouseup', onMouseUp);
+  }, []);
+
+  const handleResizeDoubleClick = useCallback(() => {
+    setSidebarWidth(SIDEBAR_DEFAULT_WIDTH);
+    saveSidebarWidth(SIDEBAR_DEFAULT_WIDTH);
+  }, []);
+  const { open: ctxPopoverOpen, setOpen: setCtxPopoverOpen } = useActivePopover('session-ctx');
+  const [ctxMenu, setCtxMenu] = useState<SessionCtxMenuState | null>(null);
+  const ctxPresence = usePresence(ctxPopoverOpen && ctxMenu !== null, 130);
+  const ctxMenuRef = useRef<HTMLDivElement>(null);
+  const ctxTriggerRef = useRef<HTMLElement | null>(null);
+
+  // Round-11 Item 1 + Round-23 Item 9: Workspace Add/Create Folder Popover coordinated globally
+  const { open: wsMenuOpen, setOpen: setWsMenuOpen, toggle: toggleWsMenu } =
+    useActivePopover('workspace-add');
+  const wsPresence = usePresence(wsMenuOpen, 130);
   const [wsMenuMode, setWsMenuMode] = useState<'menu' | 'create' | 'manualPath'>('menu');
   const [folderDraft, setFolderDraft] = useState('');
   const [wsError, setWsError] = useState('');
@@ -140,32 +209,39 @@ export const Sidebar: React.FC<SidebarProps> = ({
   );
 
   const closeCtxMenu = useCallback(() => {
-    setCtxMenu((prev) => {
-      if (!prev || prev.closing) return prev;
-      return { ...prev, closing: true };
-    });
-    if (ctxCloseTimerRef.current) clearTimeout(ctxCloseTimerRef.current);
-    ctxCloseTimerRef.current = setTimeout(() => {
-      ctxCloseTimerRef.current = null;
-      setCtxMenu(null);
-    }, 125);
-  }, []);
+    setCtxPopoverOpen(false);
+    ctxTriggerRef.current = null;
+  }, [setCtxPopoverOpen]);
 
-  const openCtxMenu = useCallback((sess: SessionMetadata, anchorEl: HTMLElement) => {
-    if (ctxCloseTimerRef.current) {
-      clearTimeout(ctxCloseTimerRef.current);
-      ctxCloseTimerRef.current = null;
-    }
-    const rect = anchorEl.getBoundingClientRect();
-    const menuWidth = 176;
-    const estHeight = sess.workspacePath ? 156 : 122;
-    const left = Math.min(window.innerWidth - menuWidth - 8, Math.max(8, rect.left - menuWidth + rect.width + 6));
-    const top =
-      rect.bottom + 6 + estHeight > window.innerHeight
-        ? Math.max(8, rect.top - estHeight - 6)
-        : rect.bottom + 6;
-    setCtxMenu({ session: sess, top, left, closing: false });
-  }, []);
+  const openCtxMenu = useCallback(
+    (sess: SessionMetadata, anchorEl: HTMLElement) => {
+      const rect = anchorEl.getBoundingClientRect();
+      const menuWidth = 176;
+      const estHeight = sess.workspacePath ? 156 : 122;
+      // Anchor top-left near the `...` trigger button without overflowing viewport
+      const left = Math.min(window.innerWidth - menuWidth - 8, Math.max(8, rect.left));
+      const top =
+        rect.bottom + 6 + estHeight > window.innerHeight
+          ? Math.max(8, rect.top - estHeight - 6)
+          : rect.bottom + 6;
+      ctxTriggerRef.current = anchorEl;
+      setCtxMenu({ session: sess, top, left });
+      setCtxPopoverOpen(true);
+    },
+    [setCtxPopoverOpen]
+  );
+
+  // Auto-focus and select all text when entering rename mode via `... -> 重命名`
+  useEffect(() => {
+    if (!renamingId) return;
+    requestAnimationFrame(() => {
+      const input = renameInputRef.current;
+      if (input) {
+        input.focus();
+        input.select();
+      }
+    });
+  }, [renamingId]);
 
   const togglePin = useCallback(
     (sessionId: string) => {
@@ -190,18 +266,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
     }
   };
 
+  // Round-23 Item 3: Exclude BOTH menu panel AND `...` trigger button from click-outside so 2nd click closes cleanly!
   useEffect(() => {
-    return () => {
-      if (ctxCloseTimerRef.current) clearTimeout(ctxCloseTimerRef.current);
-    };
-  }, []);
-
-  useEffect(() => {
-    if (!ctxMenu) return;
+    if (!ctxPopoverOpen) return;
     const onDocDown = (e: MouseEvent) => {
-      if (ctxMenuRef.current && !ctxMenuRef.current.contains(e.target as Node)) {
-        closeCtxMenu();
+      const target = e.target as Node;
+      if (ctxMenuRef.current?.contains(target) || ctxTriggerRef.current?.contains(target)) {
+        return;
       }
+      closeCtxMenu();
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') closeCtxMenu();
@@ -212,7 +285,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       document.removeEventListener('mousedown', onDocDown);
       document.removeEventListener('keydown', onKey);
     };
-  }, [ctxMenu, closeCtxMenu]);
+  }, [ctxPopoverOpen, closeCtxMenu]);
 
   useEffect(() => {
     if (!wsMenuOpen) return;
@@ -226,7 +299,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     };
     document.addEventListener('mousedown', onDocMouseDown);
     return () => document.removeEventListener('mousedown', onDocMouseDown);
-  }, [wsMenuOpen]);
+  }, [wsMenuOpen, setWsMenuOpen]);
 
   useEffect(() => {
     let cancelled = false;
@@ -289,10 +362,19 @@ export const Sidebar: React.FC<SidebarProps> = ({
     }
   };
 
-  const totalSessions = sessionGroups.reduce((acc, g) => acc + g.sessions.length, 0);
+  const isVisibleSidebarSession = (sess: SessionMetadata) =>
+    !(sess.blank && sess.messageCount === 0 && sess.id !== activeSessionId);
+
+  const totalSessions = sessionGroups.reduce(
+    (acc, g) => acc + g.sessions.filter(isVisibleSidebarSession).length,
+    0
+  );
 
   return (
-    <aside className="sidebar">
+    <aside
+      className={`sidebar ${isResizing ? 'resizing' : ''}`}
+      style={{ '--sidebar-width': `${sidebarWidth}px` } as React.CSSProperties}
+    >
       <div className="sidebar-top-bar">
         <div className="sidebar-brand">
           <img
@@ -323,12 +405,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
             onNewTask(null);
           }}
         >
-          <Plus size={15.5} strokeWidth={1.75} />
+          <Plus size={14} strokeWidth={1.5} />
           <span>{t('newTask')}</span>
         </button>
 
         <div className="sidebar-search-box">
-          <BrandStepSearchIcon size={14.5} strokeWidth={1.65} className="sidebar-search-icon" />
+          <BrandStepSearchIcon size={14} strokeWidth={1.5} className="sidebar-search-icon" />
           <input
             type="text"
             className="sidebar-search-input"
@@ -369,7 +451,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             aria-label={t('addWorkspaceTooltip')}
             aria-expanded={wsMenuOpen}
             onClick={() => {
-              setWsMenuOpen((v) => !v);
+              toggleWsMenu();
               setWsMenuMode('menu');
               setFolderDraft('');
               setWsError('');
@@ -378,8 +460,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <BrandFolderPlusIcon size={15} strokeWidth={1.5} />
           </button>
 
-          {wsMenuOpen && (
-            <div className="workspace-add-popover" role="menu">
+          {wsPresence.present && (
+            <div
+              className="workspace-add-popover"
+              data-state={wsPresence.state}
+              onAnimationEnd={wsPresence.onAnimationEnd}
+              role="menu"
+            >
               {wsMenuMode === 'menu' ? (
                 <>
                   <button
@@ -518,7 +605,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
               const isOpen = expandedGroups[group.groupKey] ?? true;
               const isNoFolder = group.groupKey === '__no_folder__';
               const groupLabel = isNoFolder ? t('noFolder') : group.label;
-              const sortedSessions = [...group.sessions].sort((a, b) => {
+              const visibleGroupSessions = group.sessions.filter(isVisibleSidebarSession);
+              const sortedSessions = [...visibleGroupSessions].sort((a, b) => {
                 const aPin = pinnedIds[a.id] ? 1 : 0;
                 const bPin = pinnedIds[b.id] ? 1 : 0;
                 if (aPin !== bPin) return bPin - aPin;
@@ -558,7 +646,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                           >
                             <Plus size={12.5} strokeWidth={1.8} />
                           </button>
-                          {group.sessions.length === 0 && (
+                          {visibleGroupSessions.length === 0 && (
                             <button
                               type="button"
                               className="history-item-del"
@@ -592,7 +680,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                         sortedSessions.map((sess) => {
                           const isPinned = Boolean(pinnedIds[sess.id]);
                           const isExiting = Boolean(exitingSessionIds?.[sess.id]);
-                          const isCtxOpen = ctxMenu?.session.id === sess.id && !ctxMenu.closing;
+                          const isCtxOpen = ctxPopoverOpen && ctxMenu?.session.id === sess.id;
                           return (
                             <div
                               key={sess.id}
@@ -603,7 +691,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                                   label={sess.title}
                                   sublabel={formatRelativeTime(sess.updatedAt)}
                                   placement="right"
-                                  delayMs={300}
+                                  delayMs={200}
                                   disabled={renamingId === sess.id || isCtxOpen || isExiting}
                                 >
                                   <div
@@ -614,11 +702,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
                                       if (renamingId === sess.id) return;
                                       onSelectSession(sess.id);
                                     }}
-                                    onDoubleClick={(e) => {
-                                      e.stopPropagation();
-                                      setRenamingId(sess.id);
-                                      setRenameDraft(sess.title);
-                                    }}
                                     onKeyDown={(e) => {
                                       if (renamingId === sess.id) return;
                                       if (e.key === 'Enter' || e.key === ' ') {
@@ -628,10 +711,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
                                   >
                                     {renamingId === sess.id ? (
                                       <input
+                                        ref={renameInputRef}
                                         type="text"
                                         className="history-rename-input"
                                         value={renameDraft}
-                                        autoFocus
                                         onClick={(e) => e.stopPropagation()}
                                         onChange={(e) => setRenameDraft(e.target.value)}
                                         onBlur={() => commitRename(sess.id)}
@@ -692,14 +775,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
         )}
       </div>
 
-      {/* Round-22 Section 4: Floating Context Menu for Session Rows */}
-      {ctxMenu &&
+      {/* Round-22 & Round-23 Section 4/6/7: Presence-driven Floating Context Menu for Session Rows */}
+      {ctxPresence.present &&
+        ctxMenu &&
         typeof document !== 'undefined' &&
         createPortal(
           <div
             ref={ctxMenuRef}
             className="session-ctx-menu"
-            data-state={ctxMenu.closing ? 'closing' : 'open'}
+            data-state={ctxPresence.state}
+            onAnimationEnd={ctxPresence.onAnimationEnd}
             role="menu"
             style={{ top: ctxMenu.top, left: ctxMenu.left }}
           >
@@ -840,6 +925,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
             )}
         </div>
       </div>
+      {/* Round-25/26 P1: Draggable sidebar divider starting strictly below the 44px topbar */}
+      <div
+        className={`sidebar-resize-handle ${isResizing ? 'dragging' : ''}`}
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize sidebar"
+        onMouseDown={handleResizeMouseDown}
+        onDoubleClick={handleResizeDoubleClick}
+      />
     </aside>
   );
-};
+});

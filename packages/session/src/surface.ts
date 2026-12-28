@@ -108,6 +108,14 @@ export class SessionSurface {
             role: 'assistant',
             content: hasBlocks ? blocks : text,
             source: 'assistant',
+            sourceProviderId:
+              typeof ev.payload.sourceProviderId === 'string'
+                ? ev.payload.sourceProviderId
+                : undefined,
+            sourceModelId:
+              typeof ev.payload.sourceModelId === 'string'
+                ? ev.payload.sourceModelId
+                : undefined,
             interrupted: Boolean(ev.payload.interrupted),
           });
           break;

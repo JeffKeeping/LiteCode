@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
@@ -36,15 +37,62 @@ if (!gotTheLock) {
   app.exit(0);
 }
 
+// Round-31 P0 Stability Redline: Global process-level crash guard + disk crash logging.
+// Ensures a single upstream HTTP timeout, socket reset, or stream error NEVER crashes Electron.
+function appendCrashLog(kind: string, detail: unknown): void {
+  try {
+    const home = process.env.LITE_AGENT_HOME ?? path.join(os.homedir(), '.lite-agent');
+    const logDir = path.join(home, 'logs');
+    fs.mkdirSync(logDir, { recursive: true });
+    const stack =
+      detail instanceof Error
+        ? `${detail.name}: ${detail.message}\n${detail.stack ?? ''}`
+        : typeof detail === 'string'
+          ? detail
+          : JSON.stringify(detail);
+    const entry = `[${new Date().toISOString()}] [${kind}] ${stack}\n\n`;
+    fs.appendFileSync(path.join(logDir, 'crash.log'), entry, 'utf8');
+  } catch {
+    // ignore crash log write failure
+  }
+}
+
+process.on('uncaughtException', (err) => {
+  console.error('[Lite Code][UncaughtException]', err);
+  appendCrashLog('uncaughtException', err);
+});
+
+process.on('unhandledRejection', (reason) => {
+  console.error('[Lite Code][UnhandledRejection]', reason);
+  appendCrashLog('unhandledRejection', reason);
+});
+
+const BOOT_T0 = Date.now();
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let rpcServer: HostRpcServer | null = null;
+let rpcStartPromise: Promise<string> | null = null;
 let updater: GitHubReleaseUpdater | null = null;
 let rpcWsUrl = 'ws://127.0.0.1:17321';
 let isQuitting = false;
 let quitPromptOpen = false;
 let powerBlockerId: number | null = null;
 let unsubscribePowerGuard: (() => void) | null = null;
+
+function readFastInitialThemeHint(): 'light' | 'dark' | 'system' {
+  try {
+    const home = process.env.LITE_AGENT_HOME ?? path.join(os.homedir(), '.lite-agent');
+    const cfgPath = path.join(home, 'settings.yaml');
+    if (fs.existsSync(cfgPath)) {
+      const head = fs.readFileSync(cfgPath, 'utf8').slice(0, 1200);
+      const m = head.match(/\btheme:\s*['"]?(dark|light|system)['"]?/);
+      if (m?.[1] === 'dark' || m?.[1] === 'light' || m?.[1] === 'system') return m[1];
+    }
+  } catch {
+    // ignore fast hint failure
+  }
+  return 'light';
+}
 
 function releasePowerSaveBlocker(): void {
   if (powerBlockerId !== null) {
@@ -81,8 +129,8 @@ function syncPowerSaveBlocker(): void {
 app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
 
 function resolveThemeBgColor(theme?: string): string {
-  if (theme === 'dark') return '#111118';
-  if (theme === 'system' && nativeTheme.shouldUseDarkColors) return '#111118';
+  if (theme === 'dark') return '#121212';
+  if (theme === 'system' && nativeTheme.shouldUseDarkColors) return '#121212';
   return '#ffffff';
 }
 
@@ -507,44 +555,56 @@ async function decodeVideoOffscreen(req: OffscreenVideoDecodeRequest): Promise<V
 
 async function createMainWindow(): Promise<void> {
   if (!gotTheLock) return;
+  const tReady = Date.now() - BOOT_T0;
   const port = Number(process.env.LITE_AGENT_PORT ?? 17321);
+  rpcWsUrl = process.env.LITE_AGENT_RPC_URL ?? `ws://127.0.0.1:${port}`;
+
+  // Round-26 P0 (Instant Window Paint): Start local Host RPC server CONCURRENTLY with BrowserWindow
+  // creation & HTML load instead of blocking window paint on backend initialization!
+  const browserExtensionSourceDir = app.isPackaged
+    ? path.join(process.resourcesPath, 'browser-extension')
+    : path.resolve(app.getAppPath(), '..', '..', 'packages', 'browser-extension');
+
   if (!process.env.LITE_AGENT_EXTERNAL_HOST) {
-    rpcServer = new HostRpcServer({
-      port,
-      pageCaptureHandler: captureHeadlessPage,
-      videoDecoder: decodeVideoOffscreen,
-      onWakeWindow: showAndFocusMainWindow,
-    });
-    try {
-      const started = await rpcServer.start();
-      rpcWsUrl = started.wsUrl;
-      unsubscribePowerGuard?.();
-      unsubscribePowerGuard = rpcServer.runtime.subscribe((msg) => {
-        if (msg.type === 'session/status') {
-          syncPowerSaveBlocker();
-        }
+    rpcStartPromise = (async () => {
+      rpcServer = new HostRpcServer({
+        port,
+        pageCaptureHandler: captureHeadlessPage,
+        videoDecoder: decodeVideoOffscreen,
+        browserExtensionSourceDir,
+        onWakeWindow: showAndFocusMainWindow,
       });
-    } catch (err: any) {
-      // Cross-install fallback: if another Lite Agent binary already owns the local RPC port,
-      // wake its existing tray window cleanly and exit without showing EADDRINUSE!
-      if (err?.code === 'EADDRINUSE') {
-        try {
-          await fetch(`http://127.0.0.1:${port}/wake`, {
-            method: 'POST',
-            signal: AbortSignal.timeout(1500),
-          });
-        } catch {
-          // ignore
+      try {
+        const started = await rpcServer.start();
+        rpcWsUrl = started.wsUrl;
+        unsubscribePowerGuard?.();
+        unsubscribePowerGuard = rpcServer.runtime.subscribe((msg) => {
+          if (msg.type === 'session/status') {
+            syncPowerSaveBlocker();
+          }
+        });
+        console.info(`[LiteCode][ColdStart] rpcReady=${Date.now() - BOOT_T0}ms`);
+        return rpcWsUrl;
+      } catch (err: any) {
+        if (err?.code === 'EADDRINUSE') {
+          try {
+            await fetch(`http://127.0.0.1:${port}/wake`, {
+              method: 'POST',
+              signal: AbortSignal.timeout(1500),
+            });
+          } catch {
+            // ignore
+          }
+          isQuitting = true;
+          app.quit();
+          app.exit(0);
+          return rpcWsUrl;
         }
-        isQuitting = true;
-        app.quit();
-        app.exit(0);
-        return;
+        return rpcWsUrl;
       }
-      rpcWsUrl = `ws://127.0.0.1:${port}`;
-    }
+    })();
   } else {
-    rpcWsUrl = process.env.LITE_AGENT_RPC_URL ?? `ws://127.0.0.1:${port}`;
+    rpcStartPromise = Promise.resolve(rpcWsUrl);
   }
 
   const appRoot = app.getAppPath();
@@ -554,7 +614,7 @@ async function createMainWindow(): Promise<void> {
     'build',
     process.platform === 'win32' ? 'icon.ico' : 'icon.png'
   );
-  const initialTheme = rpcServer?.runtime.settingsScope.getSnapshot().value.appearance?.theme;
+  const initialTheme = readFastInitialThemeHint();
   const initialBgColor = resolveThemeBgColor(initialTheme);
 
   mainWindow = new BrowserWindow({
@@ -566,7 +626,7 @@ async function createMainWindow(): Promise<void> {
     icon: iconPath,
     frame: false,
     backgroundColor: initialBgColor,
-    show: false,
+    show: true,
     webPreferences: {
       preload: preloadPath,
       contextIsolation: true,
@@ -575,9 +635,9 @@ async function createMainWindow(): Promise<void> {
       backgroundThrottling: false,
     },
   });
-
-  // Round-12 Item 5: Persistent Windows System Tray + Close-to-Tray default behavior
-  ensureSystemTray(iconPath);
+  console.info(
+    `[LiteCode][ColdStart] ready=${tReady}ms | windowCreatedAndShown=${Date.now() - BOOT_T0}ms`
+  );
 
   mainWindow.on('close', (ev) => {
     if (!isQuitting) {
@@ -596,8 +656,21 @@ async function createMainWindow(): Promise<void> {
     }
   });
 
-  mainWindow.once('ready-to-show', () => {
-    mainWindow?.show();
+  // Defer non-first-paint OS tray & background updater until AFTER renderer did-finish-load
+  mainWindow.webContents.once('did-finish-load', () => {
+    console.info(`[LiteCode][ColdStart] didFinishLoad=${Date.now() - BOOT_T0}ms`);
+    setImmediate(() => {
+      ensureSystemTray(iconPath);
+      updater = new GitHubReleaseUpdater({
+        currentVersion: app.getVersion(),
+        onStateChange: (nextState: AppUpdateState) => {
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('updater:state', nextState);
+          }
+        },
+      });
+      updater.startBackgroundChecks();
+    });
   });
 
   mainWindow.on('maximize', () => mainWindow?.webContents.send('window:maximized', true));
@@ -609,17 +682,6 @@ async function createMainWindow(): Promise<void> {
   } else {
     await mainWindow.loadFile(path.join(appRoot, 'dist', 'index.html'));
   }
-
-  // Round-13 Item 3: Silent background GitHub Releases update checker (delayed 6s)
-  updater = new GitHubReleaseUpdater({
-    currentVersion: app.getVersion(),
-    onStateChange: (nextState: AppUpdateState) => {
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send('updater:state', nextState);
-      }
-    },
-  });
-  updater.startBackgroundChecks();
 }
 
 ipcMain.handle('window:minimize', () => mainWindow?.minimize());
@@ -636,7 +698,16 @@ ipcMain.handle('window:set-theme-bg', (_ev, theme: 'light' | 'dark') => {
     mainWindow.setBackgroundColor(resolveThemeBgColor(theme));
   }
 });
-ipcMain.handle('rpc:get-url', () => rpcWsUrl);
+ipcMain.handle('rpc:get-url', async () => {
+  if (rpcStartPromise) {
+    try {
+      return await rpcStartPromise;
+    } catch {
+      return rpcWsUrl;
+    }
+  }
+  return rpcWsUrl;
+});
 ipcMain.handle('dialog:select-folder', async () => {
   if (!mainWindow) return null;
   const res = await dialog.showOpenDialog(mainWindow, {
@@ -716,6 +787,13 @@ ipcMain.handle('shell:show-in-folder', (_ev, targetPath: string) => {
   if (typeof targetPath === 'string' && targetPath.trim()) {
     shell.showItemInFolder(targetPath);
     return true;
+  }
+  return false;
+});
+ipcMain.handle('shell:open-path', async (_ev, targetPath: string) => {
+  if (typeof targetPath === 'string' && targetPath.trim()) {
+    const err = await shell.openPath(targetPath);
+    return !err;
   }
   return false;
 });

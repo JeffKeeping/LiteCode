@@ -38,6 +38,7 @@ export class HostRpcServer {
       port?: number;
       pageCaptureHandler?: (req: PageCaptureRequest) => Promise<PageCaptureResult>;
       videoDecoder?: OffscreenVideoDecoder;
+      browserExtensionSourceDir?: string;
       onWakeWindow?: () => void;
     } = {}
   ) {
@@ -46,6 +47,7 @@ export class HostRpcServer {
       new LiteAgentRuntime({
         pageCaptureHandler: options.pageCaptureHandler,
         videoDecoder: options.videoDecoder,
+        browserExtensionSourceDir: options.browserExtensionSourceDir,
       });
     this.host = options.host ?? '127.0.0.1';
     this.port = options.port ?? this.runtime.settingsScope.getSnapshot().value.developer.rpcPort ?? 17321;
@@ -269,7 +271,14 @@ export class HostRpcServer {
       case 'session.delete':
         return rt.deleteSession(String(params.sessionId));
       case 'session.recallMessage':
-        return rt.recallSessionMessage(String(params.sessionId), String(params.eventId));
+        return rt.recallSessionMessageAsync(String(params.sessionId), String(params.eventId), {
+          restoreFiles: Boolean(params.restoreFiles),
+        });
+      case 'session.fork':
+        return rt.forkSessionFromEvent(
+          String(params.sessionId),
+          typeof params.upToEventId === 'string' ? params.upToEventId : undefined
+        );
       case 'session.setWorkspace':
         return rt.setSessionWorkspace(String(params.sessionId), params.workspacePath ?? null);
       case 'session.rename':
@@ -282,6 +291,15 @@ export class HostRpcServer {
         return { ok: rt.cancelQueuedMessage(String(params.sessionId), String(params.messageId)) };
       case 'session.cancel':
         return { cancelled: rt.cancelSession(String(params.sessionId)) };
+      case 'session.recordModelSwitch':
+        return rt.recordSessionModelSwitch(String(params.sessionId), {
+          providerId: String(params.providerId ?? ''),
+          modelId: String(params.modelId ?? ''),
+          reasoningEffort:
+            typeof params.reasoningEffort === 'string'
+              ? (params.reasoningEffort as any)
+              : undefined,
+        });
       case 'session.search':
         return rt.searchSessions(String(params.query ?? ''), params.activeSessionId);
       case 'analytics.getSummary':
@@ -351,6 +369,17 @@ export class HostRpcServer {
           sessionId: params.sessionId ?? null,
           workspacePath: params.workspacePath ?? null,
         });
+      case 'browser.getStatus':
+        return rt.getBrowserBridgeStatus();
+      case 'browser.setEnabled':
+        return rt.setBrowserControlEnabled(
+          Boolean(params.enabled),
+          typeof params.port === 'number' ? params.port : undefined
+        );
+      case 'browser.prepareExtension':
+        return rt.prepareBrowserExtension();
+      case 'browser.regenerateToken':
+        return rt.regenerateBrowserBridgeToken();
       default:
         throw new Error(`Unknown RPC method: ${method}`);
     }

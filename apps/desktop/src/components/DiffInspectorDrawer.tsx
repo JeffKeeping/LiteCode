@@ -1,8 +1,18 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { ChevronsUpDown, X } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { ChevronsUpDown, MessageSquarePlus, X } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { BrandFolderIcon, BrandStepDiffDrawerIcon } from './BrandIcons';
 import { ErrorBoundary } from './ErrorBoundary';
+
+export interface DiffLineComment {
+  id: string;
+  filePath: string;
+  displayName: string;
+  lineNumber: number;
+  lineKind: 'ctx' | 'add' | 'del';
+  codeLine: string;
+  comment: string;
+}
 
 export interface DiffDrawerTarget {
   filePath: string;
@@ -277,22 +287,41 @@ export const DiffInspectorDrawer: React.FC<{
   target: DiffDrawerTarget | null;
   onClose: () => void;
   onRevealInExplorer: (filePath: string) => void;
-}> = React.memo(({ target, onClose, onRevealInExplorer }) => {
-  const { t } = useI18n();
+  onAddLineComment?: (comment: DiffLineComment) => void;
+}> = React.memo(({ target, onClose, onRevealInExplorer, onAddLineComment }) => {
+  const { locale, t } = useI18n();
+  const isEn = locale === 'en-US';
   const [expandedFolds, setExpandedFolds] = useState<Record<string, boolean>>({});
+  const [commentingRowKey, setCommentingRowKey] = useState<string | null>(null);
+  const [commentDraft, setCommentDraft] = useState('');
+  const commentInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     setExpandedFolds({});
+    setCommentingRowKey(null);
+    setCommentDraft('');
   }, [target?.filePath, target?.before, target?.after]);
+
+  useEffect(() => {
+    if (!commentingRowKey) return;
+    requestAnimationFrame(() => commentInputRef.current?.focus());
+  }, [commentingRowKey]);
 
   useEffect(() => {
     if (!target) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') {
+        if (commentingRowKey) {
+          setCommentingRowKey(null);
+          setCommentDraft('');
+        } else {
+          onClose();
+        }
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [target, onClose]);
+  }, [target, onClose, commentingRowKey]);
 
   const diffLines = useMemo(
     () => (target ? computeUnifiedDiff(target.before, target.after) : []),
@@ -399,26 +428,92 @@ export const DiffInspectorDrawer: React.FC<{
                 const linesToRender = chunk.type === 'line' ? [chunk.line] : chunk.lines;
                 return (
                   <React.Fragment key={chunk.type === 'line' ? `l_${chunk.idx}` : chunk.id}>
-                    {linesToRender.map((ln, subIdx) => (
-                      <div
-                        key={`${chunk.type === 'line' ? chunk.idx : chunk.id}_${subIdx}`}
-                        className={`diff-row ${ln.kind}`}
-                        role="row"
-                      >
-                        <span className="diff-ln old" role="cell">
-                          {ln.oldLine ?? ''}
-                        </span>
-                        <span className="diff-ln new" role="cell">
-                          {ln.newLine ?? ''}
-                        </span>
-                        <span className="diff-sign" role="cell">
-                          {ln.kind === 'add' ? '+' : ln.kind === 'del' ? '-' : ' '}
-                        </span>
-                        <span className="diff-code" role="cell">
-                          {renderHighlightedCode(ln.text)}
-                        </span>
-                      </div>
-                    ))}
+                    {linesToRender.map((ln, subIdx) => {
+                      const rowKey = `${chunk.type === 'line' ? chunk.idx : chunk.id}_${subIdx}`;
+                      const lineNum = ln.newLine ?? ln.oldLine ?? 1;
+                      const isCommenting = commentingRowKey === rowKey;
+                      const submitLineComment = () => {
+                        const clean = commentDraft.trim();
+                        if (!clean || !onAddLineComment) return;
+                        onAddLineComment({
+                          id: `dc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+                          filePath: target.filePath,
+                          displayName: target.displayName,
+                          lineNumber: lineNum,
+                          lineKind: ln.kind,
+                          codeLine: ln.text.trim().slice(0, 140),
+                          comment: clean,
+                        });
+                        setCommentingRowKey(null);
+                        setCommentDraft('');
+                      };
+                      return (
+                        <React.Fragment key={rowKey}>
+                          <div className={`diff-row ${ln.kind}`} role="row">
+                            <span className="diff-ln old" role="cell">
+                              {ln.oldLine ?? ''}
+                            </span>
+                            <span className="diff-ln new" role="cell">
+                              {ln.newLine ?? ''}
+                            </span>
+                            <span className="diff-sign" role="cell">
+                              {onAddLineComment ? (
+                                <button
+                                  type="button"
+                                  className="diff-line-comment-btn"
+                                  title={isEn ? 'Add review comment to composer' : '添加行内批注到输入框'}
+                                  aria-label={isEn ? 'Add review comment' : '添加行内批注'}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setCommentingRowKey(isCommenting ? null : rowKey);
+                                    setCommentDraft('');
+                                  }}
+                                >
+                                  <MessageSquarePlus size={11.5} strokeWidth={1.85} />
+                                </button>
+                              ) : null}
+                              <span className="diff-sign-char">
+                                {ln.kind === 'add' ? '+' : ln.kind === 'del' ? '-' : ' '}
+                              </span>
+                            </span>
+                            <span className="diff-code" role="cell">
+                              {renderHighlightedCode(ln.text)}
+                            </span>
+                          </div>
+                          {isCommenting && (
+                            <div className="diff-inline-comment-box">
+                              <span className="diff-inline-comment-loc">L{lineNum}</span>
+                              <input
+                                ref={commentInputRef}
+                                type="text"
+                                className="diff-inline-comment-input"
+                                value={commentDraft}
+                                placeholder={isEn ? 'Write review comment… (Enter to attach)' : '输入代码修改意见…（回车挂载到输入框）'}
+                                onChange={(e) => setCommentDraft(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') {
+                                    e.preventDefault();
+                                    submitLineComment();
+                                  } else if (e.key === 'Escape') {
+                                    e.preventDefault();
+                                    setCommentingRowKey(null);
+                                    setCommentDraft('');
+                                  }
+                                }}
+                              />
+                              <button
+                                type="button"
+                                className="btn-pill-primary diff-inline-comment-save"
+                                disabled={!commentDraft.trim()}
+                                onClick={submitLineComment}
+                              >
+                                {isEn ? 'Add' : '添加'}
+                              </button>
+                            </div>
+                          )}
+                        </React.Fragment>
+                      );
+                    })}
                   </React.Fragment>
                 );
               })}

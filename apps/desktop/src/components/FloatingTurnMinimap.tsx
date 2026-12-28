@@ -39,17 +39,25 @@ export const FloatingTurnMinimap: React.FC<FloatingTurnMinimapProps> = React.mem
       );
     }, [turns]);
 
-    // IntersectionObserver + MutationObserver to accurately track the currently-read turn
+    // Round-26 P0 (Zero Layout Thrashing): Track active turn via IntersectionObserver + throttled
+    // passive scroll listener ONLY — NO subtree MutationObserver (which forced getBoundingClientRect()
+    // reflows on every single streaming token mutation)!
     useEffect(() => {
       if (turns.length < 2) return;
       const container = scrollContainerRef.current;
       if (!container || typeof IntersectionObserver === 'undefined') return;
 
       const intersecting = new Map<Element, { turnId: string; top: number }>();
-      let rescanRaf: number | null = null;
+      let scrollRaf: number | null = null;
+      let lastPickAt = 0;
 
       const pickActiveTurn = () => {
+        scrollRaf = null;
         if (isProgrammaticScrollingRef?.current || Date.now() < optimisticLockUntilRef.current) return;
+        const now = performance.now();
+        if (now - lastPickAt < 110) return;
+        lastPickAt = now;
+
         const containerRect = container.getBoundingClientRect();
         const anchorLine = containerRect.top + Math.min(120, containerRect.height * 0.22);
 
@@ -58,7 +66,6 @@ export const FloatingTurnMinimap: React.FC<FloatingTurnMinimapProps> = React.mem
           let bestDist = Number.POSITIVE_INFINITY;
           for (const [el, info] of intersecting.entries()) {
             const rect = el.getBoundingClientRect();
-            // Prefer segments crossing or just below the upper reading line
             const dist =
               rect.top <= anchorLine && rect.bottom >= anchorLine
                 ? 0
@@ -74,7 +81,6 @@ export const FloatingTurnMinimap: React.FC<FloatingTurnMinimapProps> = React.mem
           }
         }
 
-        // Fallback when between virtualized bands or pinned near bottom/top
         const allNodes = container.querySelectorAll<HTMLElement>('[data-turn-anchor]');
         if (allNodes.length === 0) return;
         let lastAbove: string | null = null;
@@ -92,6 +98,11 @@ export const FloatingTurnMinimap: React.FC<FloatingTurnMinimapProps> = React.mem
         if (resolved) setActiveTurnId(resolved);
       };
 
+      const scheduleScrollPick = () => {
+        if (scrollRaf !== null) return;
+        scrollRaf = requestAnimationFrame(pickActiveTurn);
+      };
+
       const io = new IntersectionObserver(
         (entries) => {
           for (const entry of entries) {
@@ -106,7 +117,7 @@ export const FloatingTurnMinimap: React.FC<FloatingTurnMinimapProps> = React.mem
               intersecting.delete(entry.target);
             }
           }
-          pickActiveTurn();
+          scheduleScrollPick();
         },
         {
           root: container,
@@ -115,49 +126,22 @@ export const FloatingTurnMinimap: React.FC<FloatingTurnMinimapProps> = React.mem
         }
       );
 
-      const observed = new Set<Element>();
-      const syncObservedNodes = () => {
-        rescanRaf = null;
+      // Attach observer once per `turns` update (turn anchors never change mid-token-stream)
+      const attachRaf = requestAnimationFrame(() => {
         const currentNodes = container.querySelectorAll('[data-turn-anchor]');
-        const nextSet = new Set<Element>();
         for (const node of currentNodes) {
-          nextSet.add(node);
-          if (!observed.has(node)) {
-            observed.add(node);
-            io.observe(node);
-          }
+          io.observe(node);
         }
-        for (const old of Array.from(observed)) {
-          if (!nextSet.has(old)) {
-            io.unobserve(old);
-            observed.delete(old);
-            intersecting.delete(old);
-          }
-        }
-        pickActiveTurn();
-      };
+      });
 
-      const scheduleRescan = () => {
-        if (rescanRaf !== null) return;
-        rescanRaf = requestAnimationFrame(syncObservedNodes);
-      };
-
-      syncObservedNodes();
-
-      const mo =
-        typeof MutationObserver !== 'undefined'
-          ? new MutationObserver(scheduleRescan)
-          : null;
-      mo?.observe(container, { childList: true, subtree: true });
-
-      container.addEventListener('scroll', pickActiveTurn, { passive: true });
+      container.addEventListener('scroll', scheduleScrollPick, { passive: true });
       return () => {
-        container.removeEventListener('scroll', pickActiveTurn);
-        mo?.disconnect();
+        container.removeEventListener('scroll', scheduleScrollPick);
+        cancelAnimationFrame(attachRaf);
+        if (scrollRaf !== null) cancelAnimationFrame(scrollRaf);
         io.disconnect();
-        if (rescanRaf !== null) cancelAnimationFrame(rescanRaf);
       };
-    }, [isProgrammaticScrollingRef, scrollContainerRef, turns.length]);
+    }, [isProgrammaticScrollingRef, scrollContainerRef, turns]);
 
     // When the hover popover opens, bring the active turn entry into view using local list scrollTop
     // (NEVER scrollIntoView, which can nudge ancestor containers and cause main-feed snap-back)

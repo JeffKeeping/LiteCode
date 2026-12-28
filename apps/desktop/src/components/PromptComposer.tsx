@@ -25,8 +25,10 @@ import { CompositeStatusTrigger } from './CompositeStatusTrigger';
 import { ContextUsageRing } from './ContextUsageRing';
 import { CrispTooltip } from './CrispTooltip';
 import { FloatingTodoBar } from './FloatingTodoBar';
+import { useActivePopover, usePresence } from './Presence';
 import { BrandShieldFullIcon, BrandShieldReviewIcon } from './BrandIcons';
 import type { LightboxMediaItem } from './MediaLightbox';
+import type { DiffLineComment } from './DiffInspectorDrawer';
 
 export interface ComposerDraftOverride {
   seq: number;
@@ -48,6 +50,9 @@ interface PromptComposerProps {
   activeModelId: string | null;
   reasoningEffort: ReasoningEffort;
   inbox: InboxQueueState;
+  reviewComments?: DiffLineComment[];
+  onRemoveReviewComment?: (id: string) => void;
+  onClearReviewComments?: () => void;
   guardError: string | null;
   onDismissGuardError: () => void;
   onSubmit: (text: string, attachments: AttachmentMeta[], mode: 'auto' | 'followup' | 'steer') => void;
@@ -144,7 +149,7 @@ function isDocTokenEl(node: Node | null): node is HTMLElement {
   );
 }
 
-export const PromptComposer: React.FC<PromptComposerProps> = ({
+export const PromptComposer: React.FC<PromptComposerProps> = React.memo(({
   centered,
   running,
   permissionPreset,
@@ -158,6 +163,9 @@ export const PromptComposer: React.FC<PromptComposerProps> = ({
   activeModelId,
   reasoningEffort,
   inbox,
+  reviewComments,
+  onRemoveReviewComment,
+  onClearReviewComments,
   guardError,
   onDismissGuardError,
   onSubmit,
@@ -177,10 +185,9 @@ export const PromptComposer: React.FC<PromptComposerProps> = ({
   const [mediaAttachments, setMediaAttachments] = useState<AttachmentMeta[]>([]);
   const [removingAttIds, setRemovingAttIds] = useState<Record<string, boolean>>({});
   const [hasEditorContent, setHasEditorContent] = useState(false);
-  const [permMenuOpen, setPermMenuOpen] = useState(false);
-  const [permMenuRendered, setPermMenuRendered] = useState(false);
-  const [permMenuClosing, setPermMenuClosing] = useState(false);
-  const permCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const { open: permMenuOpen, setOpen: setPermMenuOpen, toggle: togglePermMenu } =
+    useActivePopover('permission-menu');
+  const permPresence = usePresence(permMenuOpen, 130);
   const [dragActive, setDragActive] = useState(false);
   const permRef = useRef<HTMLDivElement>(null);
   const editorRef = useRef<HTMLDivElement>(null);
@@ -344,40 +351,15 @@ export const PromptComposer: React.FC<PromptComposerProps> = ({
     });
   }, [draftOverride, onConsumeDraftOverride, syncEditorState]);
 
-  const openPermMenu = useCallback(() => {
-    if (permCloseTimerRef.current) {
-      clearTimeout(permCloseTimerRef.current);
-      permCloseTimerRef.current = null;
-    }
-    setPermMenuClosing(false);
-    setPermMenuRendered(true);
-    setPermMenuOpen(true);
-  }, []);
-
-  const closePermMenu = useCallback(() => {
-    setPermMenuOpen(false);
-    setPermMenuClosing(true);
-    if (permCloseTimerRef.current) clearTimeout(permCloseTimerRef.current);
-    permCloseTimerRef.current = setTimeout(() => {
-      permCloseTimerRef.current = null;
-      setPermMenuRendered(false);
-      setPermMenuClosing(false);
-    }, 125);
-  }, []);
-
   useEffect(() => {
-    return () => {
-      if (permCloseTimerRef.current) clearTimeout(permCloseTimerRef.current);
-    };
-  }, []);
-
-  useEffect(() => {
-    if (!permMenuRendered) return;
+    if (!permMenuOpen) return;
     const onDocClick = (e: MouseEvent) => {
-      if (permRef.current && !permRef.current.contains(e.target as Node)) closePermMenu();
+      if (permRef.current && !permRef.current.contains(e.target as Node)) {
+        setPermMenuOpen(false);
+      }
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') closePermMenu();
+      if (e.key === 'Escape') setPermMenuOpen(false);
     };
     document.addEventListener('mousedown', onDocClick);
     document.addEventListener('keydown', onKey);
@@ -385,7 +367,7 @@ export const PromptComposer: React.FC<PromptComposerProps> = ({
       document.removeEventListener('mousedown', onDocClick);
       document.removeEventListener('keydown', onKey);
     };
-  }, [permMenuRendered, closePermMenu]);
+  }, [permMenuOpen, setPermMenuOpen]);
 
   const extractEditorPayload = useCallback((): { text: string; docAttachments: AttachmentMeta[] } => {
     const editor = editorRef.current;
@@ -450,14 +432,28 @@ export const PromptComposer: React.FC<PromptComposerProps> = ({
   const handleSend = (mode: 'auto' | 'followup' | 'steer' = 'auto') => {
     const { text, docAttachments } = extractEditorPayload();
     const allAttachments = [...docAttachments, ...mediaAttachments];
-    if (!text && allAttachments.length === 0) return;
+    const activeComments = Array.isArray(reviewComments) ? reviewComments : [];
+    if (!text && allAttachments.length === 0 && activeComments.length === 0) return;
+
+    let finalText = text;
+    if (activeComments.length > 0) {
+      const reviewBlock = [
+        '<code-review-comments>',
+        ...activeComments.map(
+          (c, i) =>
+            `${i + 1}. \`${c.filePath}:${c.lineNumber}\`${c.codeLine ? ` (\`${c.codeLine}\`)` : ''}: ${c.comment}`
+        ),
+        '</code-review-comments>',
+      ].join('\n');
+      finalText = finalText ? `${reviewBlock}\n\n${finalText}` : `${reviewBlock}\n\n请按以上代码行内批注逐条修改。`;
+    }
 
     if (!hasValidModel) {
-      onSubmit(text, allAttachments, mode);
+      onSubmit(finalText, allAttachments, mode);
       return;
     }
 
-    onSubmit(text, allAttachments, mode);
+    onSubmit(finalText, allAttachments, mode);
     if (editorRef.current) {
       editorRef.current.innerHTML = '';
     }
@@ -465,6 +461,9 @@ export const PromptComposer: React.FC<PromptComposerProps> = ({
     savedRangeRef.current = null;
     setMediaAttachments([]);
     setHasEditorContent(false);
+    if (activeComments.length > 0) {
+      onClearReviewComments?.();
+    }
   };
 
   const handleImportFilesFromList = async (files: FileList | File[] | null) => {
@@ -624,7 +623,8 @@ export const PromptComposer: React.FC<PromptComposerProps> = ({
     ...inbox.followup.map((m) => ({ ...m, kind: 'followup' as const })),
   ];
 
-  const canSubmit = hasEditorContent || mediaAttachments.length > 0;
+  const canSubmit =
+    hasEditorContent || mediaAttachments.length > 0 || (reviewComments?.length ?? 0) > 0;
 
   return (
     <div className={`composer-dock ${centered ? 'centered' : ''}`}>
@@ -786,6 +786,28 @@ export const PromptComposer: React.FC<PromptComposerProps> = ({
           </div>
         )}
 
+        {/* Round-28 (OpenCode-inspired): Pending Diff Inline Line Review Comment Chips */}
+        {reviewComments && reviewComments.length > 0 && (
+          <div className="composer-review-tray" role="list" aria-label="Code review comments">
+            {reviewComments.map((rc) => (
+              <div key={rc.id} className="review-comment-chip" role="listitem" title={`${rc.filePath}:${rc.lineNumber} — ${rc.comment}`}>
+                <span className="review-comment-loc">
+                  {rc.displayName}:L{rc.lineNumber}
+                </span>
+                <span className="review-comment-text">{rc.comment}</span>
+                <button
+                  type="button"
+                  className="review-comment-remove"
+                  aria-label="Remove comment"
+                  onClick={() => onRemoveReviewComment?.(rc.id)}
+                >
+                  <X size={11} strokeWidth={2} />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+
         {/* Round-10 Morph 1: Rich inline editor supporting Electric Purple atomic doc tokens at cursor */}
         <div
           ref={editorRef}
@@ -831,14 +853,14 @@ export const PromptComposer: React.FC<PromptComposerProps> = ({
               <CrispTooltip
                 label={t('shortcutPermission')}
                 placement="top"
-                disabled={permMenuOpen}
+                disabled={permMenuOpen || permPresence.present}
               >
                 <button
                   type="button"
                   className={`mode-chip inner-perm-chip ${permissionPreset === 'full' ? 'full' : permissionPreset === 'strict' ? 'strict' : ''}`}
                   aria-haspopup="menu"
                   aria-expanded={permMenuOpen}
-                  onClick={() => (permMenuOpen ? closePermMenu() : openPermMenu())}
+                  onClick={() => togglePermMenu()}
                 >
                 {permissionPreset === 'full' ? (
                   <BrandShieldFullIcon size={14} strokeWidth={1.65} />
@@ -862,10 +884,11 @@ export const PromptComposer: React.FC<PromptComposerProps> = ({
               </button>
               </CrispTooltip>
 
-              {permMenuRendered && (
+              {permPresence.present && (
                 <div
                   className="perm-menu-popover"
-                  data-state={permMenuClosing ? 'closing' : 'open'}
+                  data-state={permPresence.state}
+                  onAnimationEnd={permPresence.onAnimationEnd}
                   role="menu"
                 >
                   {(
@@ -902,7 +925,7 @@ export const PromptComposer: React.FC<PromptComposerProps> = ({
                         className={`perm-menu-option ${selected ? 'selected' : ''}`}
                         onClick={() => {
                           onSelectPermissionPreset(opt.preset);
-                          closePermMenu();
+                          setPermMenuOpen(false);
                         }}
                       >
                         <span className="perm-menu-left">
@@ -932,7 +955,14 @@ export const PromptComposer: React.FC<PromptComposerProps> = ({
           </div>
 
           <div className="omni-footer-right">
-            <ContextUsageRing tokenMeter={tokenMeter} />
+            <ContextUsageRing
+              tokenMeter={tokenMeter}
+              activeModelContextWindow={
+                providers
+                  .find((p) => p.id === activeProviderId)
+                  ?.models.find((m) => m.id === activeModelId)?.contextWindow ?? null
+              }
+            />
 
             <CompositeStatusTrigger
               providers={providers}
@@ -978,13 +1008,13 @@ export const PromptComposer: React.FC<PromptComposerProps> = ({
                       className={`submit-icon-layer ${isStopMode ? 'hidden' : 'visible'}`}
                       aria-hidden={isStopMode}
                     >
-                      <ArrowUp size={16} strokeWidth={2} />
+                      <ArrowUp size={15} strokeWidth={1.9} />
                     </span>
                     <span
                       className={`submit-icon-layer ${isStopMode ? 'visible' : 'hidden'}`}
                       aria-hidden={!isStopMode}
                     >
-                      <Square size={12.5} fill="currentColor" strokeWidth={0} />
+                      <Square size={11.5} fill="currentColor" strokeWidth={0} />
                     </span>
                   </button>
                 </CrispTooltip>
@@ -995,4 +1025,4 @@ export const PromptComposer: React.FC<PromptComposerProps> = ({
       </div>
     </div>
   );
-};
+});

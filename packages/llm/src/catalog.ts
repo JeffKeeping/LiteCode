@@ -5,6 +5,7 @@ import type {
   ProviderRouteConfig,
   ReasoningEffort,
 } from './types.js';
+import { buildProtocolRequestHeaders, formatLlmError } from './protocol.js';
 
 export const DEFAULT_COMPAT: CompatMatrix = {
   supportsDeveloperRole: false,
@@ -15,19 +16,28 @@ export const DEFAULT_COMPAT: CompatMatrix = {
 };
 
 export interface RemoteModelLimitMetadata {
+  limit?: {
+    context?: number;
+    input?: number;
+    output?: number;
+  };
   context_window?: number;
   context_length?: number;
   max_context_length?: number;
   max_model_len?: number;
+  input_token_limit?: number;
+  output_token_limit?: number;
   max_output_tokens?: number;
   max_completion_tokens?: number;
   max_tokens?: number;
 }
 
 /**
- * Round-5 Max-Out Capability Policy:
- * Infers the maximum supported Context Window & Max Output Tokens for any known third-party
- * or custom model so users get uncapped engineering throughput out of the box.
+ * Round-5 + Round-30 Auto Max Context Window Policy (3-Tier Priority):
+ * 1) Explicit upstream `/v1/models` limit metadata (`limit.context`, `context_length`, `context_window`,
+ *    `max_context_length`, `max_model_len`, `input_token_limit`, `limit.output`, etc.)
+ * 2) Model-family true official maximum context window fallback map
+ * 3) Preserves manual user overrides on subsequent syncs (enforced in merge/update layers)
  */
 export function inferMaxModelCapabilities(
   modelId: string,
@@ -35,19 +45,27 @@ export function inferMaxModelCapabilities(
 ): { contextWindow: number; maxOutputTokens: number; supportsVision: boolean; supportsVideo: boolean } {
   const lower = (modelId || '').toLowerCase();
   const remoteCtx =
-    remote?.context_window ??
+    remote?.limit?.context ??
     remote?.context_length ??
+    remote?.context_window ??
     remote?.max_context_length ??
-    remote?.max_model_len;
+    remote?.max_model_len ??
+    remote?.input_token_limit ??
+    remote?.limit?.input;
   const remoteOut =
+    remote?.limit?.output ??
     remote?.max_output_tokens ??
     remote?.max_completion_tokens ??
+    remote?.output_token_limit ??
     remote?.max_tokens;
 
   let contextWindow = 262_144;
   let maxOutputTokens = 65_536;
 
-  if (/gemini[-_\s]?(2\.5|3|2\.0)/.test(lower)) {
+  if (/gemini[-_\s]?1\.5[-_\s]?pro/.test(lower)) {
+    contextWindow = 2_097_152;
+    maxOutputTokens = 8_192;
+  } else if (/gemini[-_\s]?(2\.5|3|2\.0|1\.5)/.test(lower)) {
     contextWindow = 1_048_576;
     maxOutputTokens = 65_536;
   } else if (/gpt-5/.test(lower)) {
@@ -56,11 +74,14 @@ export function inferMaxModelCapabilities(
   } else if (/gpt-4\.1/.test(lower)) {
     contextWindow = 1_047_576;
     maxOutputTokens = 32_768;
+  } else if (/gpt-4o/.test(lower)) {
+    contextWindow = 128_000;
+    maxOutputTokens = 16_384;
   } else if (/(^|\/)(o1|o3|o4)([-._]|$)/.test(lower)) {
     contextWindow = 200_000;
     maxOutputTokens = 100_000;
-  } else if (/claude[-_\s]?(opus|sonnet|haiku)?[-_\s]?(4|3[.-]7)/.test(lower) || /claude-4/.test(lower)) {
-    contextWindow = 200_000;
+  } else if (/claude/.test(lower)) {
+    contextWindow = /\b1m\b|-1m\b/.test(lower) ? 1_000_000 : 200_000;
     maxOutputTokens = 64_000;
   } else if (/qwen3[-_]?coder|qwen[-_]?coder/.test(lower)) {
     contextWindow = 1_000_000;
@@ -71,13 +92,13 @@ export function inferMaxModelCapabilities(
   } else if (/deepseek/.test(lower)) {
     contextWindow = 131_072;
     maxOutputTokens = 65_536;
-  } else if (/glm[-_\s]?(4\.5|4\.6|5|z1)|glm/.test(lower)) {
+  } else if (/glm[-_\s]?(4\.5|4\.6|4\.7|5|z1)|glm/.test(lower)) {
     contextWindow = 200_000;
     maxOutputTokens = 98_304;
   } else if (/kimi|moonshot/.test(lower)) {
     contextWindow = 262_144;
     maxOutputTokens = 65_536;
-  } else if (/minimax/.test(lower)) {
+  } else if (/minimax|m2\.5/.test(lower)) {
     contextWindow = 1_000_000;
     maxOutputTokens = 65_536;
   } else if (/grok[-_\s]?(3|4)/.test(lower)) {
@@ -86,16 +107,23 @@ export function inferMaxModelCapabilities(
   } else if (/doubao|seed/.test(lower)) {
     contextWindow = 256_000;
     maxOutputTokens = 65_536;
+  } else if (/llama[-_\s]?4/.test(lower)) {
+    contextWindow = 1_000_000;
+    maxOutputTokens = 65_536;
+  } else if (/llama[-_\s]?3/.test(lower)) {
+    contextWindow = 131_072;
+    maxOutputTokens = 32_768;
   }
 
+  // Tier 1: Explicit upstream metadata takes direct priority over fallback estimates
   if (typeof remoteCtx === 'number' && Number.isFinite(remoteCtx) && remoteCtx > 0) {
-    contextWindow = Math.max(contextWindow, Math.round(remoteCtx));
+    contextWindow = Math.round(remoteCtx);
   }
   if (typeof remoteOut === 'number' && Number.isFinite(remoteOut) && remoteOut > 0) {
-    maxOutputTokens = Math.max(maxOutputTokens, Math.round(remoteOut));
+    maxOutputTokens = Math.round(remoteOut);
   }
 
-  const supportsVision = /vision|vl|4o|4\.1|4\.5|gpt-5|claude|gemini|o3|o4|glm-4\.5|glm-4\.6|glm-5|grok/.test(lower);
+  const supportsVision = /vision|vl|4o|4\.1|4\.5|gpt-5|claude|gemini|o3|o4|glm-4\.5|glm-4\.6|glm-4\.7|glm-5|grok|kimi-k2\.5/.test(lower);
   const supportsVideo = /gemini[-_\s]?(2|3|1\.5)|qwen[23]?\.?5?[-_]?vl|qwen[-_]?omni|glm[-_]?4\.?[56]?v|doubao[-_]?.*vision/.test(lower);
   return { contextWindow, maxOutputTokens, supportsVision, supportsVideo };
 }
@@ -486,19 +514,25 @@ export class ProviderCatalog {
     }
     try {
       const url = `${provider.baseUrl.replace(/\/+$/, '')}/models`;
-      const res = await fetch(url, {
-        method: 'GET',
-        headers: {
+      const headers = buildProtocolRequestHeaders({
+        url,
+        baseHeaders: {
           Authorization: `Bearer ${apiKey}`,
           Accept: 'application/json',
         },
+        fallbackScope: `scan:${providerId}`,
+      });
+      const res = await fetch(url, {
+        method: 'GET',
+        headers,
         signal: AbortSignal.timeout(8000),
       });
       if (!res.ok) {
+        const errBody = await res.text().catch(() => '');
         return {
           scannedCount: provider.models.length,
           models: structuredClone(provider.models),
-          error: `HTTP ${res.status}`,
+          error: formatLlmError(res.status, errBody).summary,
         };
       }
       const json = (await res.json()) as {
@@ -514,7 +548,7 @@ export class ProviderCatalog {
       for (const existing of provider.models) {
         merged.set(existing.id, existing);
       }
-      for (const item of remoteList.slice(0, 40)) {
+      for (const item of remoteList) {
         if (!item?.id || merged.has(item.id)) continue;
         const lower = item.id.toLowerCase();
         const isReasoner = /r1|reasoner|o1|o3|o4|z1|qwq|thinking/.test(lower);
@@ -587,27 +621,57 @@ export class ProviderCatalog {
     }
     try {
       const url = `${params.baseUrl.replace(/\/+$/, '')}/models`;
-      const headers: Record<string, string> = { Accept: 'application/json' };
-      if (params.apiKey?.trim()) headers.Authorization = `Bearer ${params.apiKey.trim()}`;
+      const baseHeaders: Record<string, string> = { Accept: 'application/json' };
+      if (params.apiKey?.trim()) baseHeaders.Authorization = `Bearer ${params.apiKey.trim()}`;
+      const headers = buildProtocolRequestHeaders({
+        url,
+        baseHeaders,
+        fallbackScope: `probe:${pid}`,
+      });
       const res = await fetch(url, {
         method: 'GET',
         headers,
         signal: AbortSignal.timeout(8000),
       });
       if (!res.ok) {
-        return { models: [], error: `HTTP ${res.status}` };
+        const errBody = await res.text().catch(() => '');
+        return { models: [], error: formatLlmError(res.status, errBody).summary };
       }
-      const json = (await res.json()) as {
-        data?: Array<
-          RemoteModelLimitMetadata & {
-            id: string;
-            reasoning_efforts?: ReasoningEffort[];
+      const json = (await res.json()) as
+        | {
+            data?: Array<
+              RemoteModelLimitMetadata & {
+                id: string;
+                reasoning_efforts?: ReasoningEffort[];
+              }
+            >;
+            models?: Array<
+              RemoteModelLimitMetadata & {
+                id: string;
+                reasoning_efforts?: ReasoningEffort[];
+              }
+            >;
           }
-        >;
-      };
-      const remoteList = Array.isArray(json.data) ? json.data : [];
-      const out: ModelCatalogEntry[] = remoteList.slice(0, 60).map((item) => {
-        const lower = item.id.toLowerCase();
+        | Array<
+            RemoteModelLimitMetadata & {
+              id: string;
+              reasoning_efforts?: ReasoningEffort[];
+            }
+          >;
+      const remoteList = Array.isArray(json)
+        ? json
+        : Array.isArray(json?.data)
+          ? json.data
+          : Array.isArray(json?.models)
+            ? json.models
+            : [];
+      const seenIds = new Set<string>();
+      const out: ModelCatalogEntry[] = [];
+      for (const item of remoteList) {
+        const cleanId = typeof item?.id === 'string' ? item.id.trim() : '';
+        if (!cleanId || seenIds.has(cleanId)) continue;
+        seenIds.add(cleanId);
+        const lower = cleanId.toLowerCase();
         const isReasoner = /r1|reasoner|o1|o3|o4|z1|qwq|thinking|coder/.test(lower);
         const efforts: ReasoningEffort[] =
           Array.isArray(item.reasoning_efforts) && item.reasoning_efforts.length > 0
@@ -615,10 +679,10 @@ export class ProviderCatalog {
             : isReasoner
               ? ['low', 'medium', 'high', 'xhigh', 'max']
               : ['off', 'low', 'high', 'max'];
-        const caps = inferMaxModelCapabilities(item.id, item);
-        return {
-          id: item.id,
-          name: item.id,
+        const caps = inferMaxModelCapabilities(cleanId, item);
+        out.push({
+          id: cleanId,
+          name: cleanId,
           providerId: pid,
           badge: '',
           contextWindow: caps.contextWindow,
@@ -630,8 +694,8 @@ export class ProviderCatalog {
           effortWireMap: Object.fromEntries(
             efforts.map((e) => [e, e === 'off' ? { enabled: false } : { field: 'reasoning_effort', value: e }])
           ),
-        };
-      });
+        });
+      }
       return { models: out };
     } catch (err) {
       return { models: [], error: err instanceof Error ? err.message : String(err) };

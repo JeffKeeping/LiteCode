@@ -20,6 +20,7 @@ export type SessionEventType =
   | 'diff/recorded'
   | 'approval/request'
   | 'approval/decision'
+  | 'model/switch'
   | 'turn/end';
 
 export interface SurfaceOp {
@@ -78,6 +79,8 @@ export interface DerivedMessage {
   role: 'user' | 'assistant' | 'tool';
   content: unknown;
   source?: 'user' | 'assistant' | 'plugin' | 'system';
+  sourceProviderId?: string;
+  sourceModelId?: string;
   toolCallId?: string;
   toolName?: string;
   isError?: boolean;

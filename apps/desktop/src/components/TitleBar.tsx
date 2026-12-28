@@ -13,7 +13,7 @@ interface TitleBarProps {
   onExpandSidebar: () => void;
 }
 
-export const TitleBar: React.FC<TitleBarProps> = ({
+export const TitleBar: React.FC<TitleBarProps> = React.memo(({
   title,
   sidebarCollapsed,
   onExpandSidebar,
@@ -67,4 +67,4 @@ export const TitleBar: React.FC<TitleBarProps> = ({
       </div>
     </header>
   );
-};
+});

@@ -12,6 +12,7 @@ import type {
 } from './types.js';
 import { SessionSurface } from './surface.js';
 import { ProjectionRegistry } from './projection.js';
+import { ContentAddressedBlobStore } from './blob-store.js';
 
 export function isVisibleUserTurnEvent(ev: SessionEvent): boolean {
   return ev.type === 'user/message' && ev.source !== 'plugin' && ev.source !== 'system';
@@ -98,6 +99,7 @@ export interface AppendEventInput<TPayload extends Record<string, unknown> = Rec
  * Restarting or resuming replays the exact JSONL stream with zero hidden in-memory state.
  */
 export class JsonlSessionStore {
+  readonly blobs: ContentAddressedBlobStore;
   private readonly sessionsDir: string;
   private readonly metaIndexPath: string;
   private readonly handles = new Map<string, ActiveSessionHandle>();
@@ -107,11 +109,18 @@ export class JsonlSessionStore {
   private readonly eventListeners = new Set<(event: SessionEvent) => void>();
 
   constructor(dataDir: string, projections: ProjectionRegistry) {
+    this.blobs = new ContentAddressedBlobStore(dataDir);
     this.sessionsDir = path.join(dataDir, 'sessions');
     this.metaIndexPath = path.join(this.sessionsDir, 'metadata.json');
     this.projections = projections;
     fs.mkdirSync(this.sessionsDir, { recursive: true });
     this.loadMetadataIndex();
+  }
+
+  hydrateEvent<T extends SessionEvent>(ev: T): T {
+    if (!ev?.payload || typeof ev.payload !== 'object') return ev;
+    const hydrated = this.blobs.hydrateEventPayload(ev.payload);
+    return hydrated === ev.payload ? ev : { ...ev, payload: hydrated };
   }
 
   private getLogPath(sessionId: string): string {
@@ -157,7 +166,7 @@ export class JsonlSessionStore {
         const trimmed = line.trim();
         if (!trimmed) continue;
         try {
-          events.push(JSON.parse(trimmed) as SessionEvent);
+          events.push(this.hydrateEvent(JSON.parse(trimmed) as SessionEvent));
         } catch {
           // Ignore partial trailing line after hard crash
         }
@@ -221,7 +230,7 @@ export class JsonlSessionStore {
         const trimmed = line.trim();
         if (!trimmed) continue;
         try {
-          events.push(JSON.parse(trimmed) as SessionEvent);
+          events.push(this.hydrateEvent(JSON.parse(trimmed) as SessionEvent));
         } catch {
           // Ignore partial trailing line after hard crash
         }
@@ -369,32 +378,40 @@ export class JsonlSessionStore {
       };
     }
 
-    // Large JSONL file (>512KB): read ONLY trailing 768KB chunk asynchronously!
-    const TAIL_BYTES = 768 * 1024;
-    const readStart = Math.max(0, fileSize - TAIL_BYTES);
-    const readLen = fileSize - readStart;
-    const fh = await fs.promises.open(logPath, 'r');
-    const buf = Buffer.allocUnsafe(readLen);
-    try {
-      await fh.read(buf, 0, readLen, readStart);
-    } finally {
-      await fh.close();
-    }
+    // Round-13 + Round-26 P0: Progressive tail window (1MB -> 4MB -> 12MB) so even sessions with
+    // multi-MB legacy image tool/result lines NEVER force a full 158MB RAM load just to render tail turns!
+    const windowSteps = [1024 * 1024, 4 * 1024 * 1024, 12 * 1024 * 1024];
+    let parsedTail: SessionEvent[] = [];
+    let readStart = 0;
 
-    const rawText = buf.toString('utf8');
-    const rawLines = rawText.split('\n');
-    // Drop potentially truncated first line when reading mid-file
-    if (readStart > 0 && rawLines.length > 0) {
-      rawLines.shift();
-    }
-    const parsedTail: SessionEvent[] = [];
-    for (const line of rawLines) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
+    for (const winBytes of windowSteps) {
+      readStart = Math.max(0, fileSize - winBytes);
+      const readLen = fileSize - readStart;
+      const fh = await fs.promises.open(logPath, 'r');
+      const buf = Buffer.allocUnsafe(readLen);
       try {
-        parsedTail.push(JSON.parse(trimmed) as SessionEvent);
-      } catch {
-        // ignore partial line
+        await fh.read(buf, 0, readLen, readStart);
+      } finally {
+        await fh.close();
+      }
+
+      const rawText = buf.toString('utf8');
+      const rawLines = rawText.split('\n');
+      if (readStart > 0 && rawLines.length > 0) {
+        rawLines.shift();
+      }
+      parsedTail = [];
+      for (const line of rawLines) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        try {
+          parsedTail.push(JSON.parse(trimmed) as SessionEvent);
+        } catch {
+          // ignore partial line
+        }
+      }
+      if (!useTurns || readStart === 0 || parsedTail.some(isVisibleUserTurnEvent)) {
+        break;
       }
     }
 
@@ -405,23 +422,52 @@ export class JsonlSessionStore {
           tailTurnIndices.push(i);
         }
       }
-      // If a single massive trailing turn exceeded 768KB with no user/message boundary in the tail chunk,
-      // fall back to full async load so we always align cleanly to a complete turn start!
+      // If even a 12MB trailing window contained zero user/message boundaries, stream line-by-line
+      // keeping ONLY a bounded ring buffer of the last `tailTurns` turns (never loading 158MB into RAM)!
       if (tailTurnIndices.length === 0) {
-        await this.ensureHandleAsync(sessionId);
-        const all = this.handles.get(sessionId)?.events ?? [];
-        const fullOutline = extractTurnOutlineFromEvents(all);
-        this.turnOutlineCache.set(sessionId, fullOutline);
-        const { startIdx, hasEarlierVisible } = sliceTailByTurns(all, tailTurns);
-        const slice = all.slice(startIdx);
+        const boundedEvents: SessionEvent[] = [];
+        const turnPositions: number[] = [];
+        const stream = fs.createReadStream(logPath, { encoding: 'utf8' });
+        const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
+        try {
+          for await (const line of rl) {
+            const trimmed = line.trim();
+            if (!trimmed) continue;
+            try {
+              const ev = JSON.parse(trimmed) as SessionEvent;
+              if (isVisibleUserTurnEvent(ev)) {
+                turnPositions.push(boundedEvents.length);
+                if (turnPositions.length > tailTurns + 1) {
+                  const dropCount = turnPositions.shift()!;
+                  if (dropCount > 0) {
+                    boundedEvents.splice(0, dropCount);
+                    for (let k = 0; k < turnPositions.length; k++) {
+                      turnPositions[k] = turnPositions[k]! - dropCount;
+                    }
+                  }
+                }
+              }
+              boundedEvents.push(ev);
+            } catch {
+              // ignore malformed line
+            }
+          }
+        } finally {
+          rl.close();
+          stream.destroy();
+        }
+        const { startIdx, hasEarlierVisible } = sliceTailByTurns(boundedEvents, tailTurns);
+        const slice = boundedEvents.slice(startIdx);
+        const tailProjection = this.projections.replay(sessionId, slice);
+        const cachedOutline = this.turnOutlineCache.get(sessionId);
         return {
           events: slice,
-          hasMoreBefore: hasEarlierVisible,
+          hasMoreBefore: hasEarlierVisible || readStart > 0,
           oldestSeq: slice[0]?.seq ?? 0,
-          projection: this.projections.getSnapshot(sessionId),
-          fromTailScan: false,
-          turnOutline: fullOutline,
-          turnOutlineComplete: true,
+          projection: tailProjection,
+          fromTailScan: true,
+          turnOutline: cachedOutline ?? extractTurnOutlineFromEvents(slice),
+          turnOutlineComplete: Boolean(cachedOutline) || !hasEarlierVisible,
         };
       }
 
@@ -634,7 +680,8 @@ export class JsonlSessionStore {
   async getEventByIdAsync(sessionId: string, eventId: string): Promise<SessionEvent | undefined> {
     await this.ensureHandleAsync(sessionId);
     const all = this.handles.get(sessionId)?.events ?? [];
-    return all.find((e) => e.id === eventId);
+    const found = all.find((e) => e.id === eventId);
+    return found ? this.hydrateEvent(found) : undefined;
   }
 
   createSession(options: {
@@ -720,7 +767,10 @@ export class JsonlSessionStore {
 
     handle.events.push(event);
     handle.surface.applyEvent(event);
-    handle.pendingLines.push(JSON.stringify(event));
+    // Round-28 (OpenCode BlobStore): Externalize >8KB blobs when serializing to disk JSONL
+    const diskPayload = this.blobs.externalizeEventPayload(event.type, event.payload);
+    const diskEvent = diskPayload === event.payload ? event : { ...event, payload: diskPayload };
+    handle.pendingLines.push(JSON.stringify(diskEvent));
     this.projections.applyEvent(event);
 
     // Update metadata index for user-visible messages
@@ -838,7 +888,15 @@ export class JsonlSessionStore {
    * Reverts a session back to immediately before a given user/message eventId.
    * Rewrites the JSONL log atomically and rebuilds SessionSurface & Projections cleanly.
    */
-  recallFromEvent(sessionId: string, eventId: string): { recalled: boolean; recalledText: string; remainingCount: number } {
+  recallFromEvent(
+    sessionId: string,
+    eventId: string
+  ): {
+    recalled: boolean;
+    recalledText: string;
+    remainingCount: number;
+    snapshotTreeBefore?: string;
+  } {
     const handle = this.ensureHandle(sessionId);
     const idx = handle.events.findIndex((e) => e.id === eventId);
     if (idx === -1) {
@@ -846,6 +904,11 @@ export class JsonlSessionStore {
     }
     const targetEv = handle.events[idx]!;
     const recalledText = String(targetEv.payload.text ?? targetEv.payload.content ?? '');
+    const snapshotTreeBefore =
+      typeof targetEv.payload.snapshotTreeBefore === 'string' &&
+      /^[0-9a-f]{40}$/i.test(targetEv.payload.snapshotTreeBefore)
+        ? targetEv.payload.snapshotTreeBefore
+        : undefined;
 
     // Also strip any immediately preceding plugin-injected recall/skill envelope from that same user turn
     let cutIdx = idx;
@@ -863,11 +926,17 @@ export class JsonlSessionStore {
     handle.pendingLines.length = 0;
     handle.lastSeq = kept.length > 0 ? kept[kept.length - 1]!.seq : 0;
 
-    // Atomic rewrite of JSONL log on disk
+    // Atomic rewrite of JSONL log on disk (re-externalizing heavy blobs)
     const logPath = this.getLogPath(sessionId);
     fs.mkdirSync(path.dirname(logPath), { recursive: true });
     const tmp = `${logPath}.${process.pid}.tmp`;
-    const body = kept.map((e) => JSON.stringify(e)).join('\n') + (kept.length > 0 ? '\n' : '');
+    const body =
+      kept
+        .map((e) => {
+          const dp = this.blobs.externalizeEventPayload(e.type, e.payload);
+          return JSON.stringify(dp === e.payload ? e : { ...e, payload: dp });
+        })
+        .join('\n') + (kept.length > 0 ? '\n' : '');
     fs.writeFileSync(tmp, body, 'utf8');
     fs.renameSync(tmp, logPath);
 
@@ -889,7 +958,253 @@ export class JsonlSessionStore {
     handle.meta.updatedAt = Date.now();
     this.saveMetadataIndex();
 
-    return { recalled: true, recalledText, remainingCount: kept.length };
+    return { recalled: true, recalledText, remainingCount: kept.length, snapshotTreeBefore };
+  }
+
+  /**
+   * Round-31 P1 (Model Switch Divider — Non-Payload Persisted Event with Consecutive Deduplication):
+   * - Skips blank sessions (0 visible user/assistant messages).
+   * - If the user switches models repeatedly (A -> B -> C) before sending a new message,
+   *   updates the trailing `model/switch` event in-place instead of stacking duplicate dividers.
+   * - Never enters `SessionSurface` conversation messages sent to the LLM API.
+   */
+  recordOrMergeModelSwitch(
+    sessionId: string,
+    payload: {
+      providerId: string;
+      modelId: string;
+      modelName: string;
+      reasoningEffort?: string;
+      supportsReasoning?: boolean;
+    }
+  ): { event: SessionEvent; updated: boolean } | null {
+    const handle = this.ensureHandle(sessionId);
+    const hasConversation = handle.events.some(
+      (e) =>
+        isVisibleUserTurnEvent(e) ||
+        (e.type === 'assistant/message' && !(e.source === 'system' && e.payload?.error))
+    );
+    if (!hasConversation) return null;
+
+    // Inspect trailing visible event (skipping internal book-keeping events like turn/end, step/start)
+    let trailingSwitchIdx = -1;
+    let lastTurnConfig: { providerId?: string; modelId?: string; reasoningEffort?: string } | null = null;
+    for (let i = handle.events.length - 1; i >= 0; i--) {
+      const ev = handle.events[i]!;
+      if (ev.type === 'model/switch') {
+        trailingSwitchIdx = i;
+        break;
+      }
+      if (ev.type === 'user/message' && isVisibleUserTurnEvent(ev)) {
+        break;
+      }
+      if (ev.type === 'assistant/message') {
+        break;
+      }
+    }
+
+    // Find the last executed turn config to avoid emitting a no-op switch divider
+    for (let i = handle.events.length - 1; i >= 0; i--) {
+      const ev = handle.events[i]!;
+      if (ev.type === 'turn/start') {
+        lastTurnConfig = {
+          providerId: typeof ev.payload?.providerId === 'string' ? ev.payload.providerId : undefined,
+          modelId: typeof ev.payload?.modelId === 'string' ? ev.payload.modelId : undefined,
+          reasoningEffort:
+            typeof ev.payload?.reasoningEffort === 'string' ? ev.payload.reasoningEffort : undefined,
+        };
+        break;
+      }
+    }
+
+    const effPrevProvider = lastTurnConfig?.providerId ?? handle.meta.providerId;
+    const effPrevModel = lastTurnConfig?.modelId ?? handle.meta.modelId;
+    const effPrevEffort = lastTurnConfig?.reasoningEffort ?? handle.meta.reasoningEffort ?? 'off';
+    const supportsReasoning = payload.supportsReasoning !== false;
+    const nextEffort = supportsReasoning ? (payload.reasoningEffort ?? 'off') : 'off';
+    const normalizedPrevEffort = supportsReasoning ? effPrevEffort : 'off';
+    const matchesPreviousTurn =
+      effPrevProvider === payload.providerId &&
+      effPrevModel === payload.modelId &&
+      normalizedPrevEffort === nextEffort;
+
+    if (trailingSwitchIdx !== -1) {
+      // Round-34 P1: If user switched away and back to the previous turn's model/effort before sending,
+      // remove the stale trailing divider cleanly so zero redundant divider remains!
+      if (matchesPreviousTurn) {
+        handle.events.splice(trailingSwitchIdx, 1);
+        this.flush(sessionId);
+        const logPath = this.getLogPath(sessionId);
+        const serialized =
+          handle.events
+            .map((e) => {
+              const diskPayload = this.blobs.externalizeEventPayload(e.type, e.payload);
+              const diskEv = diskPayload === e.payload ? e : { ...e, payload: diskPayload };
+              return JSON.stringify(diskEv);
+            })
+            .join('\n') + (handle.events.length > 0 ? '\n' : '');
+        const tmpPath = `${logPath}.tmp`;
+        fs.writeFileSync(tmpPath, serialized, 'utf8');
+        fs.renameSync(tmpPath, logPath);
+        return null;
+      }
+
+      const existing = handle.events[trailingSwitchIdx]!;
+      const nextPayload = {
+        providerId: payload.providerId,
+        modelId: payload.modelId,
+        modelName: payload.modelName,
+        reasoningEffort: nextEffort,
+        supportsReasoning,
+      };
+      if (
+        existing.payload?.providerId === nextPayload.providerId &&
+        existing.payload?.modelId === nextPayload.modelId &&
+        existing.payload?.reasoningEffort === nextPayload.reasoningEffort
+      ) {
+        return null;
+      }
+      const updatedEvent: SessionEvent = {
+        ...existing,
+        timestamp: Date.now(),
+        payload: nextPayload,
+      };
+      handle.events[trailingSwitchIdx] = updatedEvent;
+      // Atomically persist the merged trailing switch event on disk
+      this.flush(sessionId);
+      const logPath = this.getLogPath(sessionId);
+      const serialized =
+        handle.events
+          .map((e) => {
+            const diskPayload = this.blobs.externalizeEventPayload(e.type, e.payload);
+            const diskEv = diskPayload === e.payload ? e : { ...e, payload: diskPayload };
+            return JSON.stringify(diskEv);
+          })
+          .join('\n') + (handle.events.length > 0 ? '\n' : '');
+      const tmpPath = `${logPath}.tmp`;
+      fs.writeFileSync(tmpPath, serialized, 'utf8');
+      fs.renameSync(tmpPath, logPath);
+      handle.meta.updatedAt = updatedEvent.timestamp;
+      this.saveMetadataIndex();
+      return { event: updatedEvent, updated: true };
+    }
+
+    if (matchesPreviousTurn) {
+      return null;
+    }
+
+    const event = this.append(sessionId, {
+      type: 'model/switch',
+      source: 'system',
+      payload: {
+        providerId: payload.providerId,
+        modelId: payload.modelId,
+        modelName: payload.modelName,
+        reasoningEffort: nextEffort,
+        supportsReasoning,
+      },
+    });
+    this.flush(sessionId);
+    return { event, updated: false };
+  }
+
+  /**
+   * Round-28 (OpenCode-inspired Session Fork):
+   * Creates a branched session copying all persisted events up through `upToEventId` (inclusive),
+   * enabling non-destructive exploration from any historical turn without altering the original thread.
+   */
+  forkFromEvent(sourceSessionId: string, upToEventId?: string): SessionMetadata {
+    const srcHandle = this.ensureHandle(sourceSessionId);
+    let endIdx = srcHandle.events.length;
+    if (upToEventId) {
+      const hitIdx = srcHandle.events.findIndex((e) => e.id === upToEventId);
+      if (hitIdx !== -1) {
+        // Include the target user turn plus any subsequent events up to (not including) the next visible user turn
+        endIdx = hitIdx + 1;
+        while (endIdx < srcHandle.events.length && !isVisibleUserTurnEvent(srcHandle.events[endIdx]!)) {
+          endIdx++;
+        }
+      }
+    }
+
+    const baseTitle = srcHandle.meta.title || '新任务';
+    const forkedMeta = this.createSession({
+      workspacePath: srcHandle.meta.workspacePath,
+      title: `${baseTitle.slice(0, 34)} (分支)`,
+      reuseBlank: false,
+      providerId: srcHandle.meta.providerId,
+      modelId: srcHandle.meta.modelId,
+      reasoningEffort: srcHandle.meta.reasoningEffort,
+    });
+
+    const slice = srcHandle.events.slice(0, endIdx);
+    for (const ev of slice) {
+      if (ev.type === 'session/created') continue;
+      this.append(forkedMeta.id, {
+        type: ev.type,
+        source: ev.source,
+        payload: structuredClone(ev.payload),
+        surfaceOp: ev.surfaceOp,
+        sourceEventSeqs: ev.sourceEventSeqs,
+      });
+    }
+    this.flush(forkedMeta.id);
+    return this.updateMetadata(forkedMeta.id, {
+      title: `${baseTitle.slice(0, 34)} (分支)`,
+      userRenamed: true,
+    });
+  }
+
+  /**
+   * Round-28 (OpenCode-inspired Orphan Tool Call Reconciliation):
+   * Repairs sessions interrupted by crashes/hard restarts where a persisted `tool/call` lacks
+   * a paired `tool/result`, preventing upstream API tool_call_id pairing errors on resume.
+   */
+  reconcileOrphanToolCalls(sessionId: string): string[] {
+    const handle = this.ensureHandle(sessionId);
+    const resolvedIds = new Set<string>();
+    for (const ev of handle.events) {
+      if (ev.type === 'tool/result' && typeof ev.payload?.toolCallId === 'string') {
+        resolvedIds.add(ev.payload.toolCallId);
+      }
+    }
+
+    const orphans: Array<{ id: string; name: string }> = [];
+    for (const ev of handle.events) {
+      if (ev.type === 'tool/call' && typeof ev.payload?.toolCallId === 'string') {
+        const cid = ev.payload.toolCallId;
+        if (!resolvedIds.has(cid)) {
+          resolvedIds.add(cid);
+          orphans.push({
+            id: cid,
+            name: String(ev.payload.toolName ?? 'tool'),
+          });
+        }
+      }
+    }
+
+    if (orphans.length === 0) return [];
+    for (const o of orphans) {
+      this.append(sessionId, {
+        type: 'tool/result',
+        source: 'system',
+        payload: {
+          toolCallId: o.id,
+          toolName: o.name,
+          ok: false,
+          isError: true,
+          content: 'ABORTED_ON_RESTART: Previous process terminated before this tool call completed.',
+          resultCard: {
+            kind: 'generic',
+            title: o.name,
+            status: 'error',
+            summary: 'ABORTED_ON_RESTART',
+          },
+        },
+      });
+    }
+    this.flush(sessionId);
+    return orphans.map((o) => o.id);
   }
 
   deleteSession(sessionId: string): { deleted: boolean; deletedFiles: string[] } {

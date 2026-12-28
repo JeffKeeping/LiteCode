@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronDown, ChevronRight } from 'lucide-react';
+import { ChevronRight } from 'lucide-react';
 import {
   BrandCodeFileIcon,
   BrandDocFileIcon,
@@ -216,7 +216,13 @@ function classifyMasterBucket(item: TimelineStepItem): MasterSummaryBucket {
   if (item.toolName === 'run_shell' || item.toolName === 'run_code' || kind === 'terminal') {
     return 'command';
   }
-  if (isImageReadStep(item) || item.toolName === 'preview_page_capture') return 'image';
+  if (
+    isImageReadStep(item) ||
+    item.toolName === 'preview_page_capture' ||
+    item.toolName === 'browser_screenshot'
+  ) {
+    return 'image';
+  }
   if (
     item.toolName === 'read_file' ||
     item.toolName === 'list_dir' ||
@@ -831,15 +837,16 @@ export const ExecutionTimeline: React.FC<{
   items: TimelineStepItem[];
   durationMs?: number | null;
   turnRunning?: boolean;
+  waitingFirstToken?: boolean;
   freshReply?: boolean;
   onOpenFilePreview?: (filePath: string) => void;
   onOpenDiffDrawer?: (target: DiffDrawerTarget) => void;
   onOpenMediaLightbox?: (item: LightboxMediaItem) => void;
-}> = React.memo(({ items, durationMs, turnRunning, freshReply, onOpenFilePreview, onOpenDiffDrawer, onOpenMediaLightbox }) => {
+}> = React.memo(({ items, durationMs, turnRunning, waitingFirstToken, freshReply, onOpenFilePreview, onOpenDiffDrawer, onOpenMediaLightbox }) => {
   const { locale, t } = useI18n();
 
   const nonEmpty = useMemo(
-    () => items.filter((it) => it.kind === 'tool' || safeText(it.text).trim().length > 0),
+    () => items.filter((it) => it.kind === 'tool' || it.streaming || safeText(it.text).trim().length > 0),
     [items]
   );
 
@@ -935,9 +942,15 @@ export const ExecutionTimeline: React.FC<{
 
   const sep = locale === 'en-US' ? ', ' : '、';
   const joinedVerbs = summary.displayBuckets.map((b) => bucketPhraseMap[b]).join(sep);
-  const masterHeadline = summary.isLive
-    ? `${t('masterRunningPrefix')}${joinedVerbs}`
-    : `${t('masterDonePrefix')}${joinedVerbs}`;
+  const onlyConnectingPlaceholder =
+    nonEmpty.length > 0 &&
+    nonEmpty.every((it) => it.kind === 'thinking' && !safeText(it.text).trim());
+  const masterHeadline =
+    summary.isLive && waitingFirstToken && onlyConnectingPlaceholder
+      ? t('waitingFirstTokenHint')
+      : summary.isLive
+        ? `${t('masterRunningPrefix')}${joinedVerbs}`
+        : `${t('masterDonePrefix')}${joinedVerbs}`;
 
   return (
     <div
@@ -956,7 +969,7 @@ export const ExecutionTimeline: React.FC<{
 
         <span className="master-timeline-summary">
           <span className="master-timeline-headline">{masterHeadline}</span>
-          <ChevronDown
+          <ChevronRight
             size={13.5}
             strokeWidth={1.8}
             className={`master-summary-chevron ${masterExpanded ? 'open' : ''}`}
@@ -979,19 +992,21 @@ export const ExecutionTimeline: React.FC<{
         </span>
       </button>
 
-      <SmoothAccordion open={masterExpanded}>
+      <SmoothAccordion open={masterExpanded && nonEmpty.some((it) => it.kind === 'tool' || safeText(it.text).trim().length > 0)}>
         <div className="master-timeline-body">
           <div className="execution-timeline">
-            {nonEmpty.map((item) => (
-              <ErrorBoundary key={item.id} compact>
-                <TimelineRowInner
-                  item={item}
-                  onOpenFilePreview={onOpenFilePreview}
-                  onOpenDiffDrawer={onOpenDiffDrawer}
-                  onOpenMediaLightbox={onOpenMediaLightbox}
-                />
-              </ErrorBoundary>
-            ))}
+            {nonEmpty
+              .filter((it) => it.kind === 'tool' || safeText(it.text).trim().length > 0)
+              .map((item) => (
+                <ErrorBoundary key={item.id} compact>
+                  <TimelineRowInner
+                    item={item}
+                    onOpenFilePreview={onOpenFilePreview}
+                    onOpenDiffDrawer={onOpenDiffDrawer}
+                    onOpenMediaLightbox={onOpenMediaLightbox}
+                  />
+                </ErrorBoundary>
+              ))}
           </div>
         </div>
       </SmoothAccordion>

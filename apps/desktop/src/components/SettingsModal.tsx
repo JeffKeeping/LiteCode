@@ -2,6 +2,8 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BarChart3,
   ChevronDown,
+  Copy,
+  FolderOpen,
   Plus,
   RefreshCw,
   Trash2,
@@ -15,9 +17,19 @@ import {
   BrandToolsOrchestrationIcon,
 } from './BrandIcons';
 import { CustomSelect } from './CustomSelect';
+import { ModelPickerModal } from './ModelPickerModal';
+import { VendorBrandIcon } from './VendorBrandIcon';
+import { usePresence } from './Presence';
 import { UsageAnalyticsPanel } from './UsageAnalyticsPanel';
 import { useI18n, type I18nKey } from '../i18n';
+import {
+  formatTokenCountCompact,
+  mergePickedModelIdList,
+  mergePickedModelRows,
+  type FetchedModelCandidate,
+} from '../utils/modelPickerMerge';
 import type {
+  BrowserBridgeStatus,
   DetectedTerminal,
   InputModality,
   LiteAgentSettings,
@@ -49,7 +61,15 @@ interface SettingsModalProps {
     baseUrl: string;
     protocol: 'openai' | 'anthropic';
     apiKey?: string;
-    models: Array<{ id: string; name?: string }>;
+    models: Array<{
+      id: string;
+      name?: string;
+      contextWindow?: number;
+      maxOutputTokens?: number;
+      supportsVision?: boolean;
+      supportsVideo?: boolean;
+      inputModalities?: InputModality[];
+    }>;
   }) => Promise<void>;
   onUpdateProvider: (params: {
     providerId: string;
@@ -72,6 +92,7 @@ interface SettingsModalProps {
     baseUrl: string;
     protocol: 'openai' | 'anthropic';
     apiKey?: string;
+    providerId?: string;
   }) => Promise<{
     models: Array<{
       id: string;
@@ -84,6 +105,10 @@ interface SettingsModalProps {
     error?: string;
   }>;
   onFetchUsageAnalytics?: () => Promise<UsageAnalyticsSummary>;
+  browserBridgeStatus?: BrowserBridgeStatus | null;
+  onToggleBrowserControl?: (enabled: boolean) => Promise<void>;
+  onOpenBrowserExtension?: () => Promise<void>;
+  onNotify?: (tone: 'success' | 'info' | 'error', message: string) => void;
 }
 
 const RAIL_GROUPS: Array<
@@ -162,6 +187,13 @@ const THIRD_PARTY_PLATFORMS: Array<{
     protocol: 'openai',
     defaultModels: 'deepseek-ai/DeepSeek-R1, Qwen/Qwen3-Coder-480B-A35B-Instruct',
   },
+  {
+    id: 'opencode-go',
+    label: 'OpenCode Go',
+    baseUrl: 'https://opencode.ai/zen/go/v1',
+    protocol: 'openai',
+    defaultModels: 'glm-5, kimi-k2.5, minimax-m2.5',
+  },
 ];
 
 const ToggleControl: React.FC<{ checked: boolean; onChange: (val: boolean) => void; label: string }> = ({
@@ -231,22 +263,15 @@ function parseTokenCountInput(raw: string, fallback: number): number {
   return Math.round(num);
 }
 
-function formatTokenCountCompact(n: number): string {
-  if (!Number.isFinite(n) || n <= 0) return '128000';
-  if (n >= 1024 && n % 1024 === 0 && n <= 524_288) {
-    return `${n / 1024}K`;
-  }
-  return String(n);
-}
-
-/* Item 6 & Bug#5: Minimalist Brand Summary Card + Stacked Expandable 2-Column Model Rows */
+/* Item 6 & Bug#5 + Round-29 Full-List Model Picker: Minimalist Brand Card + Stacked Expandable Model Rows */
 const ProviderAccordionCard: React.FC<{
   provider: ProviderRouteConfig;
   credentialStatus?: { configured: boolean; preview: string };
   onUpdate: SettingsModalProps['onUpdateProvider'];
   onRemove: (id: string) => Promise<void>;
   onProbe: SettingsModalProps['onProbeEndpoint'];
-}> = ({ provider, credentialStatus, onUpdate, onRemove, onProbe }) => {
+  onNotify?: SettingsModalProps['onNotify'];
+}> = ({ provider, credentialStatus, onUpdate, onRemove, onProbe, onNotify }) => {
   const { t } = useI18n();
   const [expanded, setExpanded] = useState(false);
   const [baseUrl, setBaseUrl] = useState(provider.baseUrl);
@@ -270,6 +295,8 @@ const ProviderAccordionCard: React.FC<{
   );
   const [expandedModelUids, setExpandedModelUids] = useState<Record<string, boolean>>({});
   const [probing, setProbing] = useState(false);
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [pickerModels, setPickerModels] = useState<FetchedModelCandidate[]>([]);
   const [statusMsg, setStatusMsg] = useState('');
   const [saving, setSaving] = useState(false);
 
@@ -339,33 +366,46 @@ const ProviderAccordionCard: React.FC<{
         baseUrl: baseUrl.trim(),
         protocol: provider.protocol,
         apiKey: apiKeyDraft.trim() || undefined,
+        providerId: provider.id,
       });
       if (res.error) {
         setStatusMsg(`${t('probeFailed')}: ${res.error}`);
-      } else if (res.models.length > 0) {
-        setModelRows((prev) => {
-          const existingIds = new Set(prev.map((r) => r.id));
-          const additions: EditableModelRow[] = res.models
-            .slice(0, 8)
-            .filter((m) => !existingIds.has(m.id))
-            .map((m, i) => ({
-              uid: `probe_${m.id}_${i}`,
-              id: m.id,
-              name: m.name || m.id,
-              contextWindowInput: String(m.contextWindow ?? 262_144),
-              maxOutputInput: formatTokenCountCompact(m.maxOutputTokens ?? 65_536),
-              inputModalities: [
-                'text',
-                ...(m.supportsVision ? (['image'] as InputModality[]) : []),
-                ...(m.supportsVideo ? (['video'] as InputModality[]) : []),
-              ],
-            }));
-          return [...prev, ...additions];
-        });
-        setStatusMsg(`${t('probeSuccess')} ${res.models.length}`);
+      } else if (res.models.length === 0) {
+        onNotify?.('info', t('probeNoModelsToast'));
+      } else {
+        setPickerModels(res.models);
+        setPickerOpen(true);
       }
     } finally {
       setProbing(false);
+    }
+  };
+
+  const handleConfirmPickedModels = async (selectedIds: Set<string>) => {
+    setPickerOpen(false);
+    const mergedRows = mergePickedModelRows(modelRows, pickerModels, selectedIds);
+    setModelRows(mergedRows);
+    setStatusMsg('');
+    onNotify?.('success', t('modelsSyncedToast').replace('{count}', String(selectedIds.size)));
+    if (mergedRows.length > 0) {
+      try {
+        await onUpdate({
+          providerId: provider.id,
+          baseUrl: baseUrl.trim() || provider.baseUrl,
+          apiKey: apiKeyDraft.trim() || undefined,
+          models: mergedRows.map((r) => ({
+            id: r.id.trim(),
+            name: r.name.trim() || r.id.trim(),
+            contextWindow: parseTokenCountInput(r.contextWindowInput, 262_144),
+            maxOutputTokens: parseTokenCountInput(r.maxOutputInput, 65_536),
+            supportsVision: r.inputModalities.includes('image'),
+            supportsVideo: r.inputModalities.includes('video'),
+            inputModalities: r.inputModalities,
+          })),
+        });
+      } catch (err) {
+        setStatusMsg(err instanceof Error ? err.message : String(err));
+      }
     }
   };
 
@@ -460,7 +500,7 @@ const ProviderAccordionCard: React.FC<{
                 disabled={probing}
                 onClick={() => void handleProbe()}
               >
-                <RefreshCw size={12} strokeWidth={1.6} />
+                <RefreshCw size={12} strokeWidth={1.6} className={probing ? 'btn-spin' : undefined} />
                 <span>{probing ? t('probingModels') : t('probeModelsBtn')}</span>
               </button>
             </div>
@@ -487,6 +527,7 @@ const ProviderAccordionCard: React.FC<{
                         }}
                       >
                         <div className="model-row-summary">
+                          <VendorBrandIcon modelId={row.id} modelName={row.name} size={14} />
                           <span className="model-row-id">{row.id || t('modelIdField')}</span>
                           {row.name && row.name !== row.id && (
                             <span className="model-row-display">{row.name}</span>
@@ -676,6 +717,14 @@ const ProviderAccordionCard: React.FC<{
           </div>
         </div>
       )}
+
+      <ModelPickerModal
+        open={pickerOpen}
+        models={pickerModels}
+        existingIds={modelRows.map((r) => r.id)}
+        onConfirm={(ids) => void handleConfirmPickedModels(ids)}
+        onClose={() => setPickerOpen(false)}
+      />
     </div>
   );
 };
@@ -694,13 +743,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onRemoveProvider,
   onProbeEndpoint,
   onFetchUsageAnalytics,
+  browserBridgeStatus,
+  onToggleBrowserControl,
+  onOpenBrowserExtension,
+  onNotify,
 }) => {
   const { t } = useI18n();
-  const [rendered, setRendered] = useState(open);
-  const [closing, setClosing] = useState(false);
-  const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const modalPresence = usePresence(open, 170);
   const [activeSection, setActiveSection] = useState<SettingsSectionId>(initialSection);
   const [filterQuery, setFilterQuery] = useState('');
+  const [browserBusy, setBrowserBusy] = useState(false);
   const [analyticsData, setAnalyticsData] = useState<UsageAnalyticsSummary | null>(null);
   const [analyticsLoading, setAnalyticsLoading] = useState(false);
 
@@ -713,35 +765,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [apiKey, setApiKey] = useState('');
   const [modelsText, setModelsText] = useState(THIRD_PARTY_PLATFORMS[0]!.defaultModels);
   const [probing, setProbing] = useState(false);
+  const [addPickerOpen, setAddPickerOpen] = useState(false);
+  const [addPickerModels, setAddPickerModels] = useState<FetchedModelCandidate[]>([]);
+  const addProbedMetaRef = useRef<Map<string, FetchedModelCandidate>>(new Map());
   const [probeMsg, setProbeMsg] = useState('');
   const [formError, setFormError] = useState('');
 
   useEffect(() => {
     if (open) {
-      if (closeTimerRef.current) {
-        clearTimeout(closeTimerRef.current);
-        closeTimerRef.current = null;
-      }
-      setClosing(false);
-      setRendered(true);
       setActiveSection(initialSection);
       setFilterQuery('');
-    } else if (rendered) {
-      setClosing(true);
-      if (closeTimerRef.current) clearTimeout(closeTimerRef.current);
-      closeTimerRef.current = setTimeout(() => {
-        closeTimerRef.current = null;
-        setRendered(false);
-        setClosing(false);
-      }, 145);
     }
-  }, [open, initialSection, rendered]);
-
-  useEffect(() => {
-    return () => {
-      if (closeTimerRef.current) clearTimeout(closeTimerRef.current);
-    };
-  }, []);
+  }, [open, initialSection]);
 
   useEffect(() => {
     if (!open || activeSection !== 'usage' || !onFetchUsageAnalytics) return;
@@ -807,13 +842,31 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       });
       if (res.error) {
         setProbeMsg(`${t('probeFailed')}: ${res.error}`);
-      } else if (res.models.length > 0) {
-        setModelsText(res.models.slice(0, 8).map((m) => m.id).join(', '));
-        setProbeMsg(`${t('probeSuccess')} ${res.models.length}`);
+      } else if (res.models.length === 0) {
+        onNotify?.('info', t('probeNoModelsToast'));
+      } else {
+        const metaMap = addProbedMetaRef.current;
+        for (const m of res.models) {
+          metaMap.set(m.id, m);
+        }
+        setAddPickerModels(res.models);
+        setAddPickerOpen(true);
       }
     } finally {
       setProbing(false);
     }
+  };
+
+  const handleConfirmAddPickerModels = (selectedIds: Set<string>) => {
+    setAddPickerOpen(false);
+    const currentIds = modelsText
+      .split(/[,，\n]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const merged = mergePickedModelIdList(currentIds, addPickerModels, selectedIds);
+    setModelsText(merged.join(', '));
+    setProbeMsg('');
+    onNotify?.('success', t('modelsSyncedToast').replace('{count}', String(selectedIds.size)));
   };
 
   const handleConfirmAddProvider = async () => {
@@ -843,8 +896,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         baseUrl: baseUrl.trim(),
         protocol: customProtocol,
         apiKey: apiKey.trim() || undefined,
-        models: parsedIds.map((id) => ({ id, name: id })),
+        models: parsedIds.map((id) => {
+          const meta = addProbedMetaRef.current.get(id);
+          return meta
+            ? {
+                id,
+                name: meta.name || id,
+                contextWindow: meta.contextWindow,
+                maxOutputTokens: meta.maxOutputTokens,
+                supportsVision: meta.supportsVision,
+                supportsVideo: meta.supportsVideo,
+              }
+            : { id, name: id };
+        }),
       });
+      addProbedMetaRef.current.clear();
       setApiKey('');
       setProbeMsg('');
       setAddPanelOpen(false);
@@ -1046,9 +1112,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     [settings, availableTerminals, onPatchSettings, t]
   );
 
-  if (!rendered) return null;
+  if (!modalPresence.present) return null;
 
   const trimmedQuery = filterQuery.trim().toLowerCase();
+  const browserCardKeywords =
+    `${t('browserPluginTitle')} ${t('browserPluginDesc')} browser plugin extension chrome edge 浏览器插件 扩展`.toLowerCase();
+  const showBrowserPluginCard = trimmedQuery
+    ? browserCardKeywords.includes(trimmedQuery)
+    : activeSection === 'tools';
   const visibleRows = trimmedQuery
     ? allRows.filter(
         (r) =>
@@ -1058,6 +1129,110 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     : activeSection === 'models' || activeSection === 'usage'
       ? []
       : allRows.filter((r) => r.section === activeSection);
+  const browserEnabled = Boolean(
+    browserBridgeStatus?.enabled ?? settings.tools?.browserControl?.enabled
+  );
+  const browserConnected = Boolean(browserBridgeStatus?.connected);
+  const browserPaused = Boolean(browserBridgeStatus?.paused);
+
+  const handleToggleBrowser = async (nextEnabled: boolean) => {
+    if (!onToggleBrowserControl || browserBusy) return;
+    setBrowserBusy(true);
+    try {
+      await onToggleBrowserControl(nextEnabled);
+    } catch (err) {
+      onNotify?.('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setBrowserBusy(false);
+    }
+  };
+
+  const handleCopyBrowserToken = () => {
+    const token = browserBridgeStatus?.authToken;
+    if (!token) return;
+    void navigator.clipboard?.writeText(token).then(() => {
+      onNotify?.('info', t('browserPluginTokenCopiedToast'));
+    });
+  };
+
+  const browserPluginCardNode = showBrowserPluginCard ? (
+    <div className="browser-plugin-card" data-enabled={browserEnabled ? 'true' : 'false'}>
+      <div className="browser-plugin-card-main">
+        <div className="browser-plugin-copy">
+          <div className="browser-plugin-title-row">
+            <span className="browser-plugin-title">{t('browserPluginTitle')}</span>
+            {browserEnabled && (
+              <span
+                className={`browser-plugin-status ${
+                  browserPaused
+                    ? 'paused'
+                    : browserConnected
+                      ? 'connected'
+                      : 'waiting'
+                }`}
+              >
+                <span className="browser-plugin-status-dot" />
+                <span>
+                  {browserPaused
+                    ? t('browserPluginPaused')
+                    : browserConnected
+                      ? t('browserPluginConnected')
+                      : t('browserPluginWaiting')}
+                </span>
+              </span>
+            )}
+          </div>
+          <p className="browser-plugin-desc">{t('browserPluginDesc')}</p>
+          {browserEnabled && browserBridgeStatus && (
+            <div className="browser-plugin-meta-row">
+              <span className="browser-plugin-meta-item">
+                {t('browserPluginPortMeta').replace('{port}', String(browserBridgeStatus.port))}
+              </span>
+              {browserBridgeStatus.authToken && (
+                <button
+                  type="button"
+                  className="browser-plugin-token-btn"
+                  onClick={handleCopyBrowserToken}
+                >
+                  <Copy size={11.5} strokeWidth={1.6} />
+                  <span>{t('browserPluginCopyToken')}</span>
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+
+        <div className="browser-plugin-actions">
+          {!browserEnabled ? (
+            <button
+              type="button"
+              className="browser-plugin-primary-btn"
+              disabled={browserBusy}
+              onClick={() => void handleToggleBrowser(true)}
+            >
+              {t('browserPluginEnableBtn')}
+            </button>
+          ) : (
+            <>
+              <button
+                type="button"
+                className="browser-plugin-secondary-btn"
+                onClick={() => void onOpenBrowserExtension?.()}
+              >
+                <FolderOpen size={13} strokeWidth={1.6} />
+                <span>{t('browserPluginGetExtension')}</span>
+              </button>
+              <ToggleControl
+                checked={browserEnabled}
+                label={t('browserPluginTitle')}
+                onChange={(v) => void handleToggleBrowser(v)}
+              />
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  ) : null;
 
   const pluginSections = slotRegistry.getSlot('settings.section');
 
@@ -1071,7 +1246,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   return (
     <div
       className="modal-scrim"
-      data-state={closing ? 'closing' : 'open'}
+      data-state={modalPresence.state}
+      onAnimationEnd={modalPresence.onAnimationEnd}
       role="dialog"
       aria-modal="true"
       aria-label={t('settings')}
@@ -1135,7 +1311,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <div key={trimmedQuery ? 'search' : activeSection} className="viewport-enter">
             <h3 className="settings-section-title">
               {trimmedQuery
-                ? `${t('settingsFilterResults')} (${visibleRows.length})`
+                ? `${t('settingsFilterResults')} (${visibleRows.length + (showBrowserPluginCard ? 1 : 0)})`
                 : t(sectionTitleKey[activeSection])}
             </h3>
 
@@ -1157,6 +1333,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         onUpdate={onUpdateProvider}
                         onRemove={onRemoveProvider}
                         onProbe={onProbeEndpoint}
+                        onNotify={onNotify}
                       />
                     ))}
                   </div>
@@ -1275,7 +1452,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           disabled={probing || !baseUrl.trim()}
                           onClick={() => void handleProbe()}
                         >
-                          <RefreshCw size={12} strokeWidth={1.6} />
+                          <RefreshCw size={12} strokeWidth={1.6} className={probing ? 'btn-spin' : undefined} />
                           <span>{probing ? t('probingModels') : t('probeModelsBtn')}</span>
                         </button>
                       </div>
@@ -1316,20 +1493,25 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                 )}
               </div>
-            ) : visibleRows.length === 0 ? (
+            ) : visibleRows.length === 0 && !browserPluginCardNode ? (
               <div className="local-empty-state">{t('settingsNoMatches')}</div>
             ) : (
-              <div className="settings-list">
-                {visibleRows.map((row) => (
-                  <div className="settings-row" key={row.id}>
-                    <div className="settings-row-label-wrap">
-                      <span className="settings-row-label">{row.label}</span>
-                      {row.help && <HelpTrigger text={row.help} />}
-                    </div>
-                    <div>{row.control}</div>
+              <>
+                {browserPluginCardNode}
+                {visibleRows.length > 0 && (
+                  <div className="settings-list">
+                    {visibleRows.map((row) => (
+                      <div className="settings-row" key={row.id}>
+                        <div className="settings-row-label-wrap">
+                          <span className="settings-row-label">{row.label}</span>
+                          {row.help && <HelpTrigger text={row.help} />}
+                        </div>
+                        <div>{row.control}</div>
+                      </div>
+                    ))}
                   </div>
-                ))}
-              </div>
+                )}
+              </>
             )}
 
             {!trimmedQuery &&
@@ -1343,6 +1525,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </div>
         </div>
       </div>
+
+      <ModelPickerModal
+        open={addPickerOpen}
+        models={addPickerModels}
+        existingIds={modelsText
+          .split(/[,，\n]+/)
+          .map((s) => s.trim())
+          .filter(Boolean)}
+        onConfirm={handleConfirmAddPickerModels}
+        onClose={() => setAddPickerOpen(false)}
+      />
     </div>
   );
 };

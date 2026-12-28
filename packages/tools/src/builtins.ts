@@ -1,8 +1,92 @@
+import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { executeInOsSandbox } from '@lite-agent/sandbox';
+
+const execFileAsync = promisify(execFile);
+let cachedRipgrepPath: string | null | undefined = undefined;
+
+async function resolveRipgrepBinary(): Promise<string | null> {
+  if (cachedRipgrepPath !== undefined) return cachedRipgrepPath;
+  try {
+    await execFileAsync('rg', ['--version'], { timeout: 2500, windowsHide: true });
+    cachedRipgrepPath = 'rg';
+    return 'rg';
+  } catch {
+    cachedRipgrepPath = null;
+    return null;
+  }
+}
+
+async function searchWithRipgrep(
+  rgBin: string,
+  query: string,
+  searchRoot: string,
+  workspacePath: string,
+  maxMatches = 60
+): Promise<Array<{ path: string; line: number; preview: string }> | null> {
+  try {
+    const args = [
+      '--json',
+      '--fixed-strings',
+      '--ignore-case',
+      '--max-count',
+      '20',
+      '--max-filesize',
+      '512K',
+      '--glob',
+      '!node_modules/**',
+      '--glob',
+      '!.git/**',
+      '--glob',
+      '!dist/**',
+      '--',
+      query,
+      searchRoot,
+    ];
+    const { stdout } = await execFileAsync(rgBin, args, {
+      cwd: workspacePath,
+      timeout: 8000,
+      maxBuffer: 4 * 1024 * 1024,
+      windowsHide: true,
+    }).catch((err: any) => {
+      // ripgrep exits with code 1 when zero matches are found (valid non-error result)
+      if (err && (err.code === 1 || err.status === 1)) {
+        return { stdout: String(err.stdout ?? '') };
+      }
+      throw err;
+    });
+
+    const matches: Array<{ path: string; line: number; preview: string }> = [];
+    for (const line of stdout.split(/\r?\n/)) {
+      if (!line.trim() || matches.length >= maxMatches) continue;
+      let parsed: any;
+      try {
+        parsed = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (parsed?.type !== 'match') continue;
+      const rawPath = parsed.data?.path?.text;
+      const lineNum = Number(parsed.data?.line_number ?? 0);
+      const previewText = String(parsed.data?.lines?.text ?? '').trim().slice(0, 140);
+      if (!rawPath || lineNum <= 0) continue;
+      const abs = path.isAbsolute(rawPath) ? rawPath : path.resolve(workspacePath, rawPath);
+      matches.push({
+        path: path.relative(workspacePath, abs) || path.basename(abs),
+        line: lineNum,
+        preview: previewText,
+      });
+    }
+    return matches;
+  } catch {
+    return null;
+  }
+}
 import { classifyFileExtension, parseAnyDocumentOrMedia } from './document-parser.js';
 import { buildTool } from './factory.js';
+import { createBrowserTools } from './browser-tools.js';
 import type { BuiltTool } from './types.js';
 
 function resolvePathInWorkspace(rawPath: string, workspacePath: string): string {
@@ -59,7 +143,19 @@ function computeLineDiffStats(before: string, after: string): { addedLines: numb
   return { addedLines: midB.length - common, removedLines: midA.length - common };
 }
 
-export function createBuiltinTools(): BuiltTool<any, any>[] {
+export const WEB_FETCH_HARD_TIMEOUT_MS = 15_000;
+const WEB_FETCH_MAX_BYTES = 128_000;
+
+export interface CreateBuiltinToolsOptions {
+  /** Override hard fetch timeout for web_fetch (defaults to 15_000ms) */
+  webFetchTimeoutMs?: number;
+  /** Strictly for isolated local unit tests against mock HTTP servers */
+  allowLoopbackWebFetch?: boolean;
+}
+
+export function createBuiltinTools(options: CreateBuiltinToolsOptions = {}): BuiltTool<any, any>[] {
+  const webFetchHardTimeoutMs = options.webFetchTimeoutMs ?? WEB_FETCH_HARD_TIMEOUT_MS;
+  const allowLoopbackWebFetch = Boolean(options.allowLoopbackWebFetch);
   const readFileTool = buildTool({
     name: 'read_file',
     description:
@@ -281,7 +377,18 @@ export function createBuiltinTools(): BuiltTool<any, any>[] {
     timeoutMs: 25_000,
     async execute(args, ctx) {
       const root = resolvePathInWorkspace(String(args.path ?? '.'), ctx.workspacePath);
-      const queryLower = String(args.query).toLowerCase();
+      const query = String(args.query);
+
+      // Round-28 (OpenCode-inspired): Prefer native `ripgrep` (<30ms across large repos) with zero-friction JS fallback
+      const rgBin = await resolveRipgrepBinary();
+      if (rgBin) {
+        const rgMatches = await searchWithRipgrep(rgBin, query, root, ctx.workspacePath, 60);
+        if (rgMatches !== null) {
+          return { query, root, matches: rgMatches, engine: 'ripgrep' };
+        }
+      }
+
+      const queryLower = query.toLowerCase();
       const matches: Array<{ path: string; line: number; preview: string }> = [];
 
       const walk = (dir: string, depth: number) => {
@@ -322,7 +429,7 @@ export function createBuiltinTools(): BuiltTool<any, any>[] {
       };
 
       walk(root, 0);
-      return { query: String(args.query), root, matches };
+      return { query, root, matches, engine: 'js' };
     },
     renderForModel(_args, out: any) {
       const lines = (out.matches as Array<{ path: string; line: number; preview: string }>).map(
@@ -614,7 +721,7 @@ export function createBuiltinTools(): BuiltTool<any, any>[] {
     isConcurrencySafe: () => true,
     isDestructive: () => false,
     allowRemote: true,
-    timeoutMs: 25_000,
+    timeoutMs: Math.max(webFetchHardTimeoutMs + 1_500, 16_500),
     async execute(args, ctx) {
       const rawUrl = String(args.url);
       const parsed = new URL(rawUrl);
@@ -623,19 +730,86 @@ export function createBuiltinTools(): BuiltTool<any, any>[] {
       }
       const host = parsed.hostname.toLowerCase();
       if (
-        host === 'localhost' ||
-        host === '127.0.0.1' ||
-        host === '::1' ||
-        host.startsWith('10.') ||
-        host.startsWith('192.168.') ||
-        host.startsWith('169.254.') ||
-        /^172\.(1[6-9]|2\d|3[01])\./.test(host)
+        !allowLoopbackWebFetch &&
+        (host === 'localhost' ||
+          host === '127.0.0.1' ||
+          host === '::1' ||
+          host.startsWith('10.') ||
+          host.startsWith('192.168.') ||
+          host.startsWith('169.254.') ||
+          /^172\.(1[6-9]|2\d|3[01])\./.test(host))
       ) {
         throw new Error(`SSRF blocked: private or loopback host "${host}" is forbidden.`);
       }
-      const res = await fetch(rawUrl, { signal: ctx.signal });
-      const text = (await res.text()).slice(0, 32_000);
-      return { url: rawUrl, status: res.status, content: text };
+
+      // Round-24 P0: Dedicated AbortController hard timeout covering BOTH headers AND body reading
+      // so stalled upstream websites NEVER hang the turn state machine or leak open sockets.
+      const fetchCtrl = new AbortController();
+      let timedOut = false;
+      const onParentAbort = () => fetchCtrl.abort();
+      if (ctx.signal.aborted) {
+        fetchCtrl.abort();
+      } else {
+        ctx.signal.addEventListener('abort', onParentAbort, { once: true });
+      }
+      const hardTimer = setTimeout(() => {
+        timedOut = true;
+        fetchCtrl.abort();
+      }, webFetchHardTimeoutMs);
+
+      let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+      try {
+        const res = await fetch(rawUrl, {
+          signal: fetchCtrl.signal,
+          redirect: 'follow',
+        });
+
+        let text = '';
+        if (res.body && typeof res.body.getReader === 'function') {
+          reader = res.body.getReader();
+          const decoder = new TextDecoder('utf-8', { fatal: false });
+          let totalBytes = 0;
+          while (totalBytes < WEB_FETCH_MAX_BYTES) {
+            if (fetchCtrl.signal.aborted) {
+              throw new Error(
+                timedOut
+                  ? `web_fetch timed out after ${webFetchHardTimeoutMs}ms while reading body`
+                  : 'web_fetch aborted'
+              );
+            }
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value && value.byteLength > 0) {
+              const remaining = WEB_FETCH_MAX_BYTES - totalBytes;
+              const slice = value.byteLength > remaining ? value.subarray(0, remaining) : value;
+              text += decoder.decode(slice, { stream: true });
+              totalBytes += slice.byteLength;
+              if (text.length >= 32_000) break;
+            }
+          }
+          text += decoder.decode();
+          text = text.slice(0, 32_000);
+        } else {
+          text = (await res.text()).slice(0, 32_000);
+        }
+
+        return { url: rawUrl, status: res.status, content: text };
+      } catch (err) {
+        if (timedOut) {
+          throw new Error(`web_fetch timed out after ${webFetchHardTimeoutMs}ms: ${rawUrl}`);
+        }
+        throw err;
+      } finally {
+        clearTimeout(hardTimer);
+        ctx.signal.removeEventListener('abort', onParentAbort);
+        if (reader) {
+          try {
+            await reader.cancel();
+          } catch {
+            // ignore cancellation error on already-closed stream
+          }
+        }
+      }
     },
     renderForModel(_args, out: any) {
       return [{ type: 'text', text: `GET ${out.url} -> HTTP ${out.status}\n\n${out.content}` }];
@@ -934,5 +1108,6 @@ export function createBuiltinTools(): BuiltTool<any, any>[] {
     previewPageCaptureTool,
     todoWriteTool,
     exitPlanModeTool,
+    ...createBrowserTools(),
   ];
 }

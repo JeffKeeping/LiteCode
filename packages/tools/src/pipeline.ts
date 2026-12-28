@@ -378,21 +378,20 @@ async function runWithTimeout<T>(
     throw new Error(`Tool "${toolName}" aborted before execution`);
   }
   let timer: ReturnType<typeof setTimeout> | null = null;
+  let onAbort: (() => void) | null = null;
   const timeoutPromise = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
       reject(new Error(`Tool "${toolName}" timed out after ${timeoutMs}ms`));
     }, timeoutMs);
-    signal.addEventListener(
-      'abort',
-      () => {
-        reject(new Error(`Tool "${toolName}" aborted by user`));
-      },
-      { once: true }
-    );
+    onAbort = () => {
+      reject(new Error(`Tool "${toolName}" aborted by user`));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
   });
   try {
     return await Promise.race([fn(), timeoutPromise]);
   } finally {
     if (timer) clearTimeout(timer);
+    if (onAbort) signal.removeEventListener('abort', onAbort);
   }
 }

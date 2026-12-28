@@ -77,6 +77,8 @@ export interface LlmMessage {
   content: string | ContentBlock[];
   toolCallId?: string;
   toolName?: string;
+  sourceProviderId?: string;
+  sourceModelId?: string;
 }
 
 export interface LlmToolSchema {
@@ -109,6 +111,7 @@ export type LlmStopReason =
   | 'error';
 
 export type LlmStreamChunk =
+  | { type: 'timing'; phase: 'request_sent' | 'connected'; atMs: number }
   | { type: 'thinking_delta'; text: string }
   | { type: 'text_delta'; text: string }
   | { type: 'tool_call_start'; id: string; name: string }
@@ -140,26 +143,66 @@ export class ContextOverflowError extends Error {
   }
 }
 
+export class LlmHttpError extends Error {
+  readonly statusCode: number;
+  readonly rawDetail?: string;
+  readonly errorType?: string;
+  readonly code?: string;
+
+  constructor(
+    message: string,
+    statusCode: number,
+    options?: { rawDetail?: string; errorType?: string; code?: string }
+  ) {
+    super(message);
+    this.name = 'LlmHttpError';
+    this.statusCode = statusCode;
+    this.rawDetail = options?.rawDetail;
+    this.errorType = options?.errorType;
+    this.code = options?.code;
+  }
+}
+
 export class TransientNetworkError extends Error {
   readonly code: string;
   readonly statusCode?: number;
+  readonly rawDetail?: string;
   readonly retryable = true;
 
-  constructor(message: string, code = 'NETWORK_DISCONNECT', statusCode?: number) {
+  constructor(message: string, code = 'NETWORK_DISCONNECT', statusCode?: number, rawDetail?: string) {
     super(message);
     this.name = 'TransientNetworkError';
     this.code = code;
     this.statusCode = statusCode;
+    this.rawDetail = rawDetail;
   }
 }
 
 export function isTransientLlmError(err: unknown): boolean {
   if (!err) return false;
-  if (err instanceof TransientNetworkError) return true;
+  if (err instanceof LlmHttpError) return false;
+  if (err instanceof TransientNetworkError) {
+    // Round-31 P0: Never silently loop-retry long TTFT/header/SSE timeouts — fail fast with clear UI guidance
+    if (
+      err.code === 'TTFT_TIMEOUT' ||
+      err.code === 'HEADERS_TIMEOUT' ||
+      err.code === 'SSE_IDLE_TIMEOUT'
+    ) {
+      return false;
+    }
+    return true;
+  }
   if (err instanceof ContextOverflowError) return false;
   if (err instanceof Error && err.name === 'AbortError') return false;
   const anyErr = err as { code?: string; statusCode?: number; cause?: { code?: string }; message?: string };
   const code = String(anyErr.code ?? anyErr.cause?.code ?? '').toUpperCase();
+  if (
+    code === 'TTFT_TIMEOUT' ||
+    code === 'HEADERS_TIMEOUT' ||
+    code === 'SSE_IDLE_TIMEOUT'
+  ) {
+    return false;
+  }
   if (
     code === 'ECONNRESET' ||
     code === 'ETIMEDOUT' ||
@@ -171,8 +214,7 @@ export function isTransientLlmError(err: unknown): boolean {
     code === 'UND_ERR_HEADERS_TIMEOUT' ||
     code === 'UND_ERR_SOCKET' ||
     code === 'UND_ERR_CONNECT_TIMEOUT' ||
-    code === 'ERR_STREAM_PREMATURE_CLOSE' ||
-    code === 'SSE_IDLE_TIMEOUT'
+    code === 'ERR_STREAM_PREMATURE_CLOSE'
   ) {
     return true;
   }
@@ -188,7 +230,6 @@ export function isTransientLlmError(err: unknown): boolean {
     msg.includes('premature close') ||
     msg.includes('fetch failed') ||
     msg.includes('terminated') ||
-    msg.includes('sse stream stalled') ||
     /\b(?:429|500|502|503|504)\b/.test(msg)
   );
 }
@@ -196,11 +237,22 @@ export function isTransientLlmError(err: unknown): boolean {
 export function classifyLlmErrorCode(err: unknown): string {
   if (err instanceof ContextOverflowError) return 'CONTEXT_OVERFLOW_413';
   if (err instanceof TransientNetworkError) return err.code;
+  if (err instanceof LlmHttpError) {
+    if (err.statusCode === 400) return err.code ? `HTTP_400_${err.code.toUpperCase()}` : 'BAD_REQUEST_400';
+    if (err.statusCode === 401) return 'AUTH_ERROR_401';
+    if (err.statusCode === 402) return 'PAYMENT_REQUIRED_402';
+    if (err.statusCode === 403) return 'AUTH_FORBIDDEN_403';
+    if (err.statusCode === 404) return 'NOT_FOUND_404';
+    if (err.statusCode === 429) return 'RATE_LIMIT_429';
+    if (err.statusCode >= 500) return `UPSTREAM_${err.statusCode}`;
+    return `HTTP_${err.statusCode}`;
+  }
   if (err instanceof Error && err.name === 'AbortError') return 'ABORTED';
   const anyErr = err as { code?: string; statusCode?: number; cause?: { code?: string }; message?: string };
   const rawCode = String(anyErr?.code ?? anyErr?.cause?.code ?? '').toUpperCase();
   if (rawCode) return rawCode;
   const msg = String(anyErr?.message ?? err ?? '');
+  if (/\b402\b|payment required|insufficient.?balance/i.test(msg)) return 'PAYMENT_REQUIRED_402';
   if (/\b401\b|invalid api key|unauthorized/i.test(msg)) return 'AUTH_ERROR_401';
   if (/\b403\b|forbidden/i.test(msg)) return 'AUTH_FORBIDDEN_403';
   if (/\b429\b|rate.?limit/i.test(msg)) return 'RATE_LIMIT_429';

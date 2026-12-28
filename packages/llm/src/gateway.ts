@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import dns from 'node:dns';
 import http from 'node:http';
 import https from 'node:https';
 import type {
@@ -11,7 +12,9 @@ import type {
   ModelCatalogEntry,
   ProviderRouteConfig,
 } from './types.js';
-import { ContextOverflowError, isTransientLlmError, TransientNetworkError } from './types.js';
+import { ContextOverflowError, isTransientLlmError, LlmHttpError, TransientNetworkError } from './types.js';
+import { buildProtocolRequestHeaders, formatLlmError, LITE_CODE_APP_VERSION } from './protocol.js';
+import { sanitizeMessagesForProvider } from './sanitizer.js';
 import { ProviderCatalog, resolveCompat } from './catalog.js';
 import { CredentialsVault } from './credentials.js';
 import { ImageHighWaterManager } from './image-budget.js';
@@ -19,23 +22,73 @@ import { ImageHighWaterManager } from './image-budget.js';
 const PROMPT_DYNAMIC_BOUNDARY = '__LITE_AGENT_DYNAMIC_BOUNDARY__';
 
 /**
- * Round-16 Item 1 (P0): Dedicated long-running HTTP/HTTPS Keep-Alive agents with ZERO hard
- * 300s undici headersTimeout/bodyTimeout ceiling + OS TCP keep-alive probes every 15s.
+ * Round-25 P0: IPv4-first DNS lookup ordering to eliminate 21s-30s Windows IPv6 blackhole
+ * stalls on dual-stack ISP/VPN networks while retaining IPv6 fallback when no A record exists.
  */
-const LONG_RUN_HTTP_AGENT = new http.Agent({
+export function ipv4FirstLookup(
+  hostname: string,
+  options: dns.LookupOptions | ((err: NodeJS.ErrnoException | null, address: string | dns.LookupAddress[], family?: number) => void),
+  callback?: (err: NodeJS.ErrnoException | null, address: string | dns.LookupAddress[], family?: number) => void
+): void {
+  const cb = typeof options === 'function' ? options : callback;
+  const opts: dns.LookupOptions = typeof options === 'function' ? {} : { ...(options ?? {}) };
+  if (!cb) return;
+
+  dns.lookup(hostname, { ...opts, all: true }, (err, addresses) => {
+    if (err || !Array.isArray(addresses) || addresses.length === 0) {
+      if (opts.all) {
+        cb(err, []);
+      } else {
+        cb(err, '', 0);
+      }
+      return;
+    }
+    const sorted = [...addresses].sort((a, b) => {
+      const aScore = a.family === 4 ? 0 : 1;
+      const bScore = b.family === 4 ? 0 : 1;
+      return aScore - bScore;
+    });
+    if (opts.all) {
+      cb(null, sorted);
+    } else {
+      const first = sorted[0]!;
+      cb(null, first.address, first.family);
+    }
+  });
+}
+
+export const LLM_CONNECT_TIMEOUT_MS = 15_000;
+/** Round-31 P1: 85s HTTP headers / first-token timeout — fires strictly before 120s upstream gateway kills */
+export const LLM_HEADERS_TIMEOUT_MS = 85_000;
+export const TTFT_TIMEOUT_MESSAGE = '等待模型首包响应超时（建议降低思考深度或新建会话后重试）';
+
+/**
+ * Round-16 + Round-25 P0: Dedicated long-running HTTP/HTTPS Keep-Alive agents with:
+ * - ZERO hard 300s undici headersTimeout/bodyTimeout ceiling
+ * - IPv4-first DNS + fast 250ms Happy Eyeballs autoSelectFamilyAttemptTimeout (eliminates 30s IPv6 stalls)
+ * - Bounded free socket reuse (lifo) to avoid stale NAT/CDN half-closed sockets
+ */
+export const LONG_RUN_HTTP_AGENT = new http.Agent({
   keepAlive: true,
   keepAliveMsecs: 15_000,
   maxSockets: 16,
+  maxFreeSockets: 4,
+  scheduling: 'lifo',
   timeout: 0,
+  lookup: ipv4FirstLookup as any,
 });
-const LONG_RUN_HTTPS_AGENT = new https.Agent({
+export const LONG_RUN_HTTPS_AGENT = new https.Agent({
   keepAlive: true,
   keepAliveMsecs: 15_000,
   maxSockets: 16,
+  maxFreeSockets: 4,
+  scheduling: 'lifo',
   timeout: 0,
+  lookup: ipv4FirstLookup as any,
 });
 
-export const LLM_SSE_IDLE_TIMEOUT_MS = 10 * 60 * 1000; // 10 minutes idle ceiling (reset on every byte/keep-alive comment)
+export const LLM_SSE_IDLE_TIMEOUT_MS = 10 * 60 * 1000; // 10 minutes initial TTFB idle ceiling (before first SSE chunk)
+export const LLM_SSE_ACTIVE_IDLE_TIMEOUT_MS = 45_000; // Round-24 P0: 45s active-stream stall watchdog after chunks begin flowing
 
 function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
   if (!signal) {
@@ -65,8 +118,9 @@ function openKeepAliveStreamPost(
   rawUrl: string,
   options: {
     headers: Record<string, string>;
-    body: string;
+    bodyBuf: Buffer;
     signal?: AbortSignal;
+    headersTimeoutMs?: number;
     redirectsLeft?: number;
   }
 ): Promise<http.IncomingMessage> {
@@ -81,23 +135,46 @@ function openKeepAliveStreamPost(
     const parsed = new URL(rawUrl);
     const isHttps = parsed.protocol === 'https:';
     const transport = isHttps ? https : http;
-    const bodyBuf = Buffer.from(options.body, 'utf8');
+    const bodyBuf = options.bodyBuf;
+    const headersTimeoutMs = Math.max(500, options.headersTimeoutMs ?? LLM_HEADERS_TIMEOUT_MS);
     let settled = false;
+    let activeRes: http.IncomingMessage | null = null;
+
+    const clearTimers = () => {
+      if (connectTimer) {
+        clearTimeout(connectTimer);
+        connectTimer = null;
+      }
+      if (headersTimer) {
+        clearTimeout(headersTimer);
+        headersTimer = null;
+      }
+    };
 
     const req = transport.request(
       parsed,
       {
         method: 'POST',
         agent: isHttps ? LONG_RUN_HTTPS_AGENT : LONG_RUN_HTTP_AGENT,
+        autoSelectFamily: true,
+        autoSelectFamilyAttemptTimeout: 250,
+        lookup: ipv4FirstLookup as any,
         headers: {
           ...options.headers,
           Connection: 'keep-alive',
           'Content-Length': String(bodyBuf.byteLength),
         },
         timeout: 0,
-      },
+      } as https.RequestOptions,
       (res) => {
+        clearTimers();
+        activeRes = res;
         res.setTimeout(0);
+        // Round-31 P0: Always attach a passive error guard on `res` so async socket resets
+        // before/during consumption NEVER throw an uncaught EventEmitter 'error' crash!
+        res.on('error', () => {
+          // handled by consumer or safely suppressed after settlement
+        });
         const status = res.statusCode ?? 0;
         const location = res.headers.location;
         const redirectsLeft = options.redirectsLeft ?? 3;
@@ -119,18 +196,60 @@ function openKeepAliveStreamPost(
         }
         if (settled) return;
         settled = true;
+        options.signal?.removeEventListener('abort', onAbort);
         resolve(res);
       }
     );
+
+    // Round-25 P0: Separate TCP connect watchdog (15s)
+    let connectTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+      if (!settled) {
+        req.destroy(new TransientNetworkError(`TCP connect timed out after ${LLM_CONNECT_TIMEOUT_MS}ms`, 'CONNECT_TIMEOUT'));
+      }
+    }, LLM_CONNECT_TIMEOUT_MS);
+
+    // Round-31 P1: Dedicated HTTP Headers / First-Response watchdog (default 85s < 120s gateway hard drop)
+    let headersTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+      if (!settled) {
+        req.destroy(
+          new LlmHttpError(TTFT_TIMEOUT_MESSAGE, 504, {
+            code: 'TTFT_TIMEOUT',
+            errorType: 'headers_timeout',
+          })
+        );
+      }
+    }, headersTimeoutMs);
 
     req.setTimeout(0);
     req.on('socket', (socket) => {
       socket.setTimeout(0);
       socket.setKeepAlive(true, 15_000);
+      const clearConnectWatchdog = () => {
+        if (connectTimer) {
+          clearTimeout(connectTimer);
+          connectTimer = null;
+        }
+      };
+      if (!socket.connecting) {
+        clearConnectWatchdog();
+      } else {
+        socket.once('connect', clearConnectWatchdog);
+        socket.once('secureConnect', clearConnectWatchdog);
+      }
     });
 
     const onAbort = () => {
-      req.destroy();
+      clearTimers();
+      try {
+        req.destroy();
+      } catch {
+        // ignore
+      }
+      try {
+        activeRes?.destroy();
+      } catch {
+        // ignore
+      }
       if (!settled) {
         settled = true;
         const e = new Error('Aborted');
@@ -141,6 +260,7 @@ function openKeepAliveStreamPost(
     options.signal?.addEventListener('abort', onAbort, { once: true });
 
     req.on('error', (err: NodeJS.ErrnoException) => {
+      clearTimers();
       options.signal?.removeEventListener('abort', onAbort);
       if (settled) return;
       settled = true;
@@ -150,24 +270,46 @@ function openKeepAliveStreamPost(
         reject(e);
         return;
       }
+      if (err instanceof LlmHttpError || err instanceof TransientNetworkError) {
+        reject(err);
+        return;
+      }
       const code = String(err.code || 'NETWORK_DISCONNECT').toUpperCase();
       reject(new TransientNetworkError(err.message || `HTTP stream connection failed (${code})`, code));
     });
 
-    req.write(bodyBuf);
-    req.end();
+    try {
+      req.write(bodyBuf);
+      req.end();
+    } catch (writeErr) {
+      clearTimers();
+      options.signal?.removeEventListener('abort', onAbort);
+      if (!settled) {
+        settled = true;
+        reject(
+          new TransientNetworkError(
+            writeErr instanceof Error ? writeErr.message : String(writeErr),
+            'NETWORK_DISCONNECT'
+          )
+        );
+      }
+    }
   });
 }
 
 async function readIncomingMessageText(res: http.IncomingMessage, maxBytes = 64_000): Promise<string> {
   const chunks: Buffer[] = [];
   let total = 0;
-  for await (const chunk of res) {
-    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    if (total < maxBytes) {
-      chunks.push(buf.subarray(0, Math.max(0, maxBytes - total)));
+  try {
+    for await (const chunk of res) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      if (total < maxBytes) {
+        chunks.push(buf.subarray(0, Math.max(0, maxBytes - total)));
+      }
+      total += buf.byteLength;
     }
-    total += buf.byteLength;
+  } catch {
+    // Gracefully return whatever partial error text arrived before upstream reset the socket
   }
   return Buffer.concat(chunks).toString('utf8');
 }
@@ -184,6 +326,10 @@ export interface LlmGatewayOptions {
   credentials: CredentialsVault;
   imageManager?: ImageHighWaterManager;
   maxRetries?: number;
+  headersTimeoutMs?: number;
+  sseInitialIdleTimeoutMs?: number;
+  sseActiveIdleTimeoutMs?: number;
+  appVersion?: string;
 }
 
 export class LlmGateway {
@@ -191,12 +337,20 @@ export class LlmGateway {
   readonly credentials: CredentialsVault;
   readonly imageManager: ImageHighWaterManager;
   private readonly maxRetries: number;
+  private readonly headersTimeoutMs: number;
+  private readonly sseInitialIdleTimeoutMs: number;
+  private readonly sseActiveIdleTimeoutMs: number;
+  private readonly appVersion: string;
 
   constructor(options: LlmGatewayOptions) {
     this.catalog = options.catalog;
     this.credentials = options.credentials;
     this.imageManager = options.imageManager ?? new ImageHighWaterManager();
-    this.maxRetries = options.maxRetries ?? 5;
+    this.maxRetries = options.maxRetries ?? 2;
+    this.headersTimeoutMs = options.headersTimeoutMs ?? LLM_HEADERS_TIMEOUT_MS;
+    this.sseInitialIdleTimeoutMs = options.sseInitialIdleTimeoutMs ?? LLM_HEADERS_TIMEOUT_MS;
+    this.sseActiveIdleTimeoutMs = options.sseActiveIdleTimeoutMs ?? LLM_SSE_ACTIVE_IDLE_TIMEOUT_MS;
+    this.appVersion = options.appVersion ?? LITE_CODE_APP_VERSION;
   }
 
   getContextWindow(providerId: LlmRequest['providerId'], modelId: string): number {
@@ -208,6 +362,7 @@ export class LlmGateway {
    * like async 6-12 char session title summarization. Returns null when offline or on error.
    */
   async completeShortText(params: {
+    sessionId?: string;
     providerId: LlmRequest['providerId'];
     modelId: string;
     systemPrompt: string;
@@ -225,15 +380,25 @@ export class LlmGateway {
     const maxTokens = params.maxTokens ?? 48;
 
     try {
+      const normalizedBase = provider.baseUrl.replace(/\/+$/, '');
       if (provider.protocol === 'anthropic') {
-        const url = `${provider.baseUrl.replace(/\/+$/, '')}/messages`;
-        const res = await fetch(url, {
-          method: 'POST',
-          headers: {
+        const url = normalizedBase.endsWith('/messages')
+          ? normalizedBase
+          : `${normalizedBase}/messages`;
+        const headers = buildProtocolRequestHeaders({
+          url,
+          baseHeaders: {
             'Content-Type': 'application/json',
             'x-api-key': apiKey,
             'anthropic-version': '2023-06-01',
           },
+          sessionId: params.sessionId,
+          fallbackScope: `aux:${params.providerId}:${model.id}`,
+          appVersion: this.appVersion,
+        });
+        const res = await fetch(url, {
+          method: 'POST',
+          headers,
           body: JSON.stringify({
             model: model.id,
             max_tokens: maxTokens,
@@ -253,30 +418,49 @@ export class LlmGateway {
       }
 
       const compat = resolveCompat(model, provider);
-      const url = `${provider.baseUrl.replace(/\/+$/, '')}/chat/completions`;
-      const body: Record<string, unknown> = {
-        model: model.id,
-        stream: false,
-        [compat.maxTokensField]: maxTokens,
-        messages: [
-          { role: compat.supportsDeveloperRole ? 'developer' : 'system', content: params.systemPrompt },
-          { role: 'user', content: params.userPrompt },
-        ],
-      };
-      const res = await fetch(url, {
-        method: 'POST',
-        headers: {
+      const isResponsesEndpoint = normalizedBase.endsWith('/responses');
+      const url =
+        isResponsesEndpoint || normalizedBase.endsWith('/chat/completions')
+          ? normalizedBase
+          : `${normalizedBase}/chat/completions`;
+      const headers = buildProtocolRequestHeaders({
+        url,
+        baseHeaders: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${apiKey}`,
         },
+        sessionId: params.sessionId,
+        fallbackScope: `aux:${params.providerId}:${model.id}`,
+        appVersion: this.appVersion,
+      });
+      const body: Record<string, unknown> = isResponsesEndpoint
+        ? {
+            model: model.id,
+            instructions: params.systemPrompt,
+            input: params.userPrompt,
+            max_output_tokens: maxTokens,
+          }
+        : {
+            model: model.id,
+            stream: false,
+            [compat.maxTokensField]: maxTokens,
+            messages: [
+              { role: compat.supportsDeveloperRole ? 'developer' : 'system', content: params.systemPrompt },
+              { role: 'user', content: params.userPrompt },
+            ],
+          };
+      const res = await fetch(url, {
+        method: 'POST',
+        headers,
         body: JSON.stringify(body),
         signal: AbortSignal.timeout(timeoutMs),
       });
       if (!res.ok) return null;
       const json = (await res.json()) as {
+        output_text?: string;
         choices?: Array<{ message?: { content?: string | null } }>;
       };
-      const txt = json.choices?.[0]?.message?.content?.trim();
+      const txt = (json.output_text ?? json.choices?.[0]?.message?.content)?.trim();
       return txt || null;
     } catch {
       return null;
@@ -291,9 +475,15 @@ export class LlmGateway {
     }
 
     const evicted = this.imageManager.applyHighWaterEviction(request.messages);
+    // Round-31 P0: Sanitize cross-provider / historical dirty fields, tool-call pairing & bulky media
+    const sanitized = sanitizeMessagesForProvider(evicted.messages, {
+      targetProviderId: provider.id,
+      targetModelId: model.id,
+      targetProtocol: provider.protocol,
+    });
     const preparedRequest: LlmRequest = {
       ...request,
-      messages: evicted.messages,
+      messages: sanitized.messages,
     };
 
     const apiKey = this.credentials.resolve(provider.apiKeyEnv);
@@ -304,13 +494,29 @@ export class LlmGateway {
     }
 
     if (provider.protocol === 'anthropic') {
+      const preparedBody = this.buildAnthropicBodyBuf(preparedRequest, model);
       yield* this.streamWithRetry(
-        () => this.streamAnthropic(preparedRequest, provider, model, apiKey),
+        () => this.streamAnthropic(preparedRequest, provider, model, apiKey, preparedBody),
         preparedRequest.signal
       );
     } else {
+      const compat = resolveCompat(model, provider);
+      const wireMessages = buildOpenAICompatWireMessages(preparedRequest, {
+        ...compat,
+        supportsVision: model.supportsVision,
+        supportsVideo: Boolean(model.supportsVideo || model.inputModalities?.includes('video')),
+      });
+      const body = buildOpenAICompatRequestBody({
+        request: preparedRequest,
+        provider,
+        model,
+        compat,
+        wireMessages,
+      });
+      // Round-31 P0 Zero-OOM: Serialize request body ONCE and reuse the same Buffer across retries
+      const bodyBuf = Buffer.from(JSON.stringify(body), 'utf8');
       yield* this.streamWithRetry(
-        () => this.streamOpenAICompat(preparedRequest, provider, model, apiKey),
+        () => this.streamOpenAICompat(preparedRequest, provider, model, apiKey, bodyBuf),
         preparedRequest.signal
       );
     }
@@ -351,52 +557,53 @@ export class LlmGateway {
     request: LlmRequest,
     provider: ProviderRouteConfig,
     model: ModelCatalogEntry,
-    apiKey: string
+    apiKey: string,
+    bodyBuf: Buffer
   ): AsyncGenerator<LlmStreamChunk> {
-    const compat = resolveCompat(model, provider);
-    const wireMessages = buildOpenAICompatWireMessages(request, {
-      ...compat,
-      supportsVision: model.supportsVision,
-      supportsVideo: Boolean(model.supportsVideo || model.inputModalities?.includes('video')),
-    });
-    const body = buildOpenAICompatRequestBody({
-      request,
-      provider,
-      model,
-      compat,
-      wireMessages,
-    });
-
-    const url = `${provider.baseUrl.replace(/\/+$/, '')}/chat/completions`;
-    const response = await openKeepAliveStreamPost(url, {
-      headers: {
+    const normalizedBase = provider.baseUrl.replace(/\/+$/, '');
+    const url =
+      normalizedBase.endsWith('/chat/completions') || normalizedBase.endsWith('/responses')
+        ? normalizedBase
+        : `${normalizedBase}/chat/completions`;
+    const headers = buildProtocolRequestHeaders({
+      url,
+      baseHeaders: {
         'Content-Type': 'application/json',
         Accept: 'text/event-stream',
         Authorization: `Bearer ${apiKey}`,
       },
-      body: JSON.stringify(body),
+      sessionId: request.sessionId,
+      appVersion: this.appVersion,
+    });
+    yield { type: 'timing', phase: 'request_sent', atMs: Date.now() };
+    const response = await openKeepAliveStreamPost(url, {
+      headers,
+      bodyBuf,
+      headersTimeoutMs: this.headersTimeoutMs,
       signal: request.signal,
     });
+    yield { type: 'timing', phase: 'connected', atMs: Date.now() };
 
     const status = response.statusCode ?? 0;
     if (status === 413) {
       const txt = await readIncomingMessageText(response);
-      throw new ContextOverflowError(txt || 'Context length exceeded (HTTP 413)', 413);
+      throw new ContextOverflowError(formatLlmError(413, txt).summary, 413);
     }
     if (status < 200 || status >= 300) {
       const txt = await readIncomingMessageText(response);
       if (/context_length_exceeded|maximum context length|too many tokens/i.test(txt)) {
-        throw new ContextOverflowError(txt, status);
+        throw new ContextOverflowError(formatLlmError(status, txt).summary, status);
       }
+      const formatted = formatLlmError(status, txt);
       if (status === 408 || status === 429 || (status >= 500 && status <= 599)) {
         const code = status === 429 ? 'RATE_LIMIT_429' : `UPSTREAM_${status}`;
-        throw new TransientNetworkError(
-          `LLM request failed (${status}): ${txt.slice(0, 400)}`,
-          code,
-          status
-        );
+        throw new TransientNetworkError(formatted.summary, code, status, formatted.rawDetail);
       }
-      throw new Error(`LLM request failed (${status}): ${txt.slice(0, 400)}`);
+      throw new LlmHttpError(formatted.summary, status, {
+        rawDetail: formatted.rawDetail,
+        errorType: formatted.errorType,
+        code: formatted.errorCode,
+      });
     }
 
     const usage: LlmUsage = {
@@ -409,7 +616,14 @@ export class LlmGateway {
     const activeTools = new Map<number, { id: string; name: string; args: string }>();
     let stopReason: LlmStopReason = 'end_turn';
 
-    for await (const dataLine of iterateSseData(response, LLM_SSE_IDLE_TIMEOUT_MS, request.signal)) {
+    for await (const dataLine of iterateSseData(
+      response,
+      {
+        initialIdleTimeoutMs: this.sseInitialIdleTimeoutMs,
+        activeIdleTimeoutMs: this.sseActiveIdleTimeoutMs,
+      },
+      request.signal
+    )) {
       if (dataLine === '[DONE]') break;
       let parsed: any;
       try {
@@ -498,12 +712,7 @@ export class LlmGateway {
     yield { type: 'done', stopReason, usage };
   }
 
-  private async *streamAnthropic(
-    request: LlmRequest,
-    provider: ProviderRouteConfig,
-    model: ModelCatalogEntry,
-    apiKey: string
-  ): AsyncGenerator<LlmStreamChunk> {
+  private buildAnthropicBodyBuf(request: LlmRequest, model: ModelCatalogEntry): Buffer {
     const wireMessages: Array<Record<string, unknown>> = [];
     for (const msg of request.messages) {
       if (msg.role === 'tool') {
@@ -641,37 +850,60 @@ export class LlmGateway {
     if (resolvedBudget) {
       body.thinking = { type: 'enabled', budget_tokens: resolvedBudget };
     }
+    return Buffer.from(JSON.stringify(body), 'utf8');
+  }
 
-    const url = `${provider.baseUrl.replace(/\/+$/, '')}/messages`;
-    const response = await openKeepAliveStreamPost(url, {
-      headers: {
+  private async *streamAnthropic(
+    request: LlmRequest,
+    provider: ProviderRouteConfig,
+    model: ModelCatalogEntry,
+    apiKey: string,
+    bodyBuf: Buffer
+  ): AsyncGenerator<LlmStreamChunk> {
+    const normalizedBase = provider.baseUrl.replace(/\/+$/, '');
+    const url = normalizedBase.endsWith('/messages')
+      ? normalizedBase
+      : `${normalizedBase}/messages`;
+    const headers = buildProtocolRequestHeaders({
+      url,
+      baseHeaders: {
         'Content-Type': 'application/json',
         Accept: 'text/event-stream',
         'x-api-key': apiKey,
         'anthropic-version': '2023-06-01',
       },
-      body: JSON.stringify(body),
+      sessionId: request.sessionId,
+      appVersion: this.appVersion,
+    });
+    yield { type: 'timing', phase: 'request_sent', atMs: Date.now() };
+    const response = await openKeepAliveStreamPost(url, {
+      headers,
+      bodyBuf,
+      headersTimeoutMs: this.headersTimeoutMs,
       signal: request.signal,
     });
+    yield { type: 'timing', phase: 'connected', atMs: Date.now() };
 
     const status = response.statusCode ?? 0;
     if (status === 413) {
-      throw new ContextOverflowError(await readIncomingMessageText(response), 413);
+      const txt = await readIncomingMessageText(response);
+      throw new ContextOverflowError(formatLlmError(413, txt).summary, 413);
     }
     if (status < 200 || status >= 300) {
       const txt = await readIncomingMessageText(response);
       if (/prompt is too long|context window/i.test(txt)) {
-        throw new ContextOverflowError(txt, status);
+        throw new ContextOverflowError(formatLlmError(status, txt).summary, status);
       }
+      const formatted = formatLlmError(status, txt);
       if (status === 408 || status === 429 || (status >= 500 && status <= 599)) {
         const code = status === 429 ? 'RATE_LIMIT_429' : `UPSTREAM_${status}`;
-        throw new TransientNetworkError(
-          `Anthropic request failed (${status}): ${txt.slice(0, 400)}`,
-          code,
-          status
-        );
+        throw new TransientNetworkError(formatted.summary, code, status, formatted.rawDetail);
       }
-      throw new Error(`Anthropic request failed (${status}): ${txt.slice(0, 400)}`);
+      throw new LlmHttpError(formatted.summary, status, {
+        rawDetail: formatted.rawDetail,
+        errorType: formatted.errorType,
+        code: formatted.errorCode,
+      });
     }
 
     const usage: LlmUsage = {
@@ -684,7 +916,14 @@ export class LlmGateway {
     const blocks = new Map<number, { type: string; id?: string; name?: string; args: string }>();
     let stopReason: LlmStopReason = 'end_turn';
 
-    for await (const dataLine of iterateSseData(response, LLM_SSE_IDLE_TIMEOUT_MS, request.signal)) {
+    for await (const dataLine of iterateSseData(
+      response,
+      {
+        initialIdleTimeoutMs: this.sseInitialIdleTimeoutMs,
+        activeIdleTimeoutMs: this.sseActiveIdleTimeoutMs,
+      },
+      request.signal
+    )) {
       let parsed: any;
       try {
         parsed = JSON.parse(dataLine);
@@ -907,16 +1146,33 @@ export class LlmGateway {
 
 async function* iterateSseData(
   res: http.IncomingMessage,
-  idleTimeoutMs = LLM_SSE_IDLE_TIMEOUT_MS,
+  timeouts: number | { initialIdleTimeoutMs: number; activeIdleTimeoutMs: number } = {
+    initialIdleTimeoutMs: LLM_SSE_IDLE_TIMEOUT_MS,
+    activeIdleTimeoutMs: LLM_SSE_ACTIVE_IDLE_TIMEOUT_MS,
+  },
   signal?: AbortSignal
 ): AsyncGenerator<string> {
+  const initialIdleMs =
+    typeof timeouts === 'number' ? timeouts : timeouts.initialIdleTimeoutMs;
+  const activeIdleMs =
+    typeof timeouts === 'number' ? Math.min(timeouts, LLM_SSE_ACTIVE_IDLE_TIMEOUT_MS) : timeouts.activeIdleTimeoutMs;
   const decoder = new TextDecoder();
   let buffer = '';
+  let receivedAnyData = false;
   const iterator = res[Symbol.asyncIterator]();
 
   const onAbort = () => {
-    res.destroy();
+    try {
+      res.destroy();
+    } catch {
+      // ignore
+    }
   };
+  let streamErr: Error | null = null;
+  const onResError = (err: Error) => {
+    streamErr = err;
+  };
+  res.on('error', onResError);
   signal?.addEventListener('abort', onAbort, { once: true });
 
   try {
@@ -926,6 +1182,10 @@ async function* iterateSseData(
         e.name = 'AbortError';
         throw e;
       }
+      if (streamErr) {
+        throw streamErr;
+      }
+      const currentIdleMs = receivedAnyData ? activeIdleMs : initialIdleMs;
       let timer: ReturnType<typeof setTimeout> | null = null;
       let nextChunk: IteratorResult<Buffer | string>;
       try {
@@ -933,14 +1193,27 @@ async function* iterateSseData(
           iterator.next(),
           new Promise<never>((_, reject) => {
             timer = setTimeout(() => {
-              res.destroy();
-              reject(
-                new TransientNetworkError(
-                  `LLM SSE stream stalled for ${Math.round(idleTimeoutMs / 1000)}s with no incoming chunks`,
-                  'SSE_IDLE_TIMEOUT'
-                )
-              );
-            }, idleTimeoutMs);
+              try {
+                res.destroy();
+              } catch {
+                // ignore
+              }
+              if (!receivedAnyData) {
+                reject(
+                  new LlmHttpError(TTFT_TIMEOUT_MESSAGE, 504, {
+                    code: 'TTFT_TIMEOUT',
+                    errorType: 'ttft_timeout',
+                  })
+                );
+              } else {
+                reject(
+                  new TransientNetworkError(
+                    `LLM SSE stream stalled for ${Math.max(1, Math.round(currentIdleMs / 1000))}s with no incoming chunks`,
+                    'SSE_IDLE_TIMEOUT'
+                  )
+                );
+              }
+            }, currentIdleMs);
           }),
         ]);
       } catch (err: any) {
@@ -949,7 +1222,7 @@ async function* iterateSseData(
           e.name = 'AbortError';
           throw e;
         }
-        if (err instanceof TransientNetworkError) throw err;
+        if (err instanceof LlmHttpError || err instanceof TransientNetworkError) throw err;
         const code = String(err?.code || 'NETWORK_DISCONNECT').toUpperCase();
         throw new TransientNetworkError(
           err instanceof Error ? err.message : String(err),
@@ -969,7 +1242,10 @@ async function* iterateSseData(
       for (const line of lines) {
         if (line.startsWith('data:')) {
           const data = line.slice(5).trim();
-          if (data) yield data;
+          if (data) {
+            receivedAnyData = true;
+            yield data;
+          }
         }
       }
     }
@@ -980,6 +1256,7 @@ async function* iterateSseData(
       if (data) yield data;
     }
   } finally {
+    res.off('error', onResError);
     signal?.removeEventListener('abort', onAbort);
     try {
       await iterator.return?.();

@@ -23,6 +23,7 @@ contextBridge.exposeInMainWorld('liteAgentElectron', {
     defaultName: string;
   }) => ipcRenderer.invoke('shell:save-file', params),
   showItemInFolder: (filePath: string) => ipcRenderer.invoke('shell:show-in-folder', filePath),
+  openPath: (targetPath: string) => ipcRenderer.invoke('shell:open-path', targetPath),
   getUpdateState: () => ipcRenderer.invoke('updater:get-state'),
   checkForUpdates: () => ipcRenderer.invoke('updater:check'),
   downloadUpdate: () => ipcRenderer.invoke('updater:download'),

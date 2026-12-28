@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Check, ChevronDown } from 'lucide-react';
+import { usePresence } from './Presence';
 
 export interface CustomSelectOption {
   value: string;
@@ -14,8 +15,6 @@ interface CustomSelectProps {
   ariaLabel?: string;
 }
 
-const CLOSE_ANIM_MS = 115;
-
 export const CustomSelect: React.FC<CustomSelectProps> = ({
   value,
   options,
@@ -24,50 +23,20 @@ export const CustomSelect: React.FC<CustomSelectProps> = ({
   ariaLabel,
 }) => {
   const [open, setOpen] = useState(false);
-  const [rendered, setRendered] = useState(false);
-  const [closing, setClosing] = useState(false);
+  const presence = usePresence(open, 130);
   const wrapRef = useRef<HTMLDivElement>(null);
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  const openMenu = () => {
-    if (timerRef.current) {
-      clearTimeout(timerRef.current);
-      timerRef.current = null;
-    }
-    setClosing(false);
-    setRendered(true);
-    setOpen(true);
-  };
-
-  const closeMenu = () => {
-    if (!open && !rendered) return;
-    setOpen(false);
-    setClosing(true);
-    if (timerRef.current) clearTimeout(timerRef.current);
-    timerRef.current = setTimeout(() => {
-      timerRef.current = null;
-      setRendered(false);
-      setClosing(false);
-    }, CLOSE_ANIM_MS);
-  };
 
   useEffect(() => {
-    return () => {
-      if (timerRef.current) clearTimeout(timerRef.current);
-    };
-  }, []);
-
-  useEffect(() => {
-    if (!rendered) return;
+    if (!open) return;
     const onDocDown = (e: MouseEvent) => {
       if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
-        closeMenu();
+        setOpen(false);
       }
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.stopPropagation();
-        closeMenu();
+        setOpen(false);
       }
     };
     document.addEventListener('mousedown', onDocDown);
@@ -76,7 +45,7 @@ export const CustomSelect: React.FC<CustomSelectProps> = ({
       document.removeEventListener('mousedown', onDocDown);
       document.removeEventListener('keydown', onKey);
     };
-  }, [rendered, open]);
+  }, [open]);
 
   const activeOpt = options.find((o) => o.value === value) ?? options[0];
 
@@ -91,7 +60,7 @@ export const CustomSelect: React.FC<CustomSelectProps> = ({
         aria-haspopup="listbox"
         aria-expanded={open}
         aria-label={ariaLabel}
-        onClick={() => (open ? closeMenu() : openMenu())}
+        onClick={() => setOpen((v) => !v)}
       >
         <span className="custom-select-value">{activeOpt?.label ?? value}</span>
         <ChevronDown
@@ -101,11 +70,12 @@ export const CustomSelect: React.FC<CustomSelectProps> = ({
         />
       </button>
 
-      {rendered && (
+      {presence.present && (
         <div
           className="custom-select-popover"
-          data-state={closing ? 'closing' : 'open'}
+          data-state={presence.state}
           data-align="down"
+          onAnimationEnd={presence.onAnimationEnd}
           role="listbox"
           aria-label={ariaLabel}
         >
@@ -120,7 +90,7 @@ export const CustomSelect: React.FC<CustomSelectProps> = ({
                 className={`custom-select-option ${isSelected ? 'selected' : ''}`}
                 onClick={() => {
                   onChange(opt.value);
-                  closeMenu();
+                  setOpen(false);
                 }}
               >
                 <span className="custom-select-value">{opt.label}</span>

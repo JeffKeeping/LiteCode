@@ -17,6 +17,7 @@ import {
   type ReasoningEffort,
 } from '@lite-agent/llm';
 import type {
+  BrowserControlBridge,
   PageCaptureRequest,
   PageCaptureResult,
   ToolExecutionOutcome,
@@ -63,6 +64,16 @@ export function createInitialLoopGuards(): LoopGuards {
 
 export type LoopStreamEvent =
   | { type: 'step_start'; step: number }
+  | {
+      type: 'latency_probe';
+      t0SentAtMs: number;
+      t1RequestDispatchedAtMs: number;
+      t2ConnectedAtMs: number;
+      t3FirstTokenAtMs: number;
+      localAssembleMs: number;
+      networkConnectMs: number;
+      ttftMs: number;
+    }
   | { type: 'thinking_delta'; text: string }
   | { type: 'text_delta'; text: string }
   | { type: 'throughput'; outputTokens: number; decodeDurationMs: number; tokensPerSec: number; final?: boolean }
@@ -88,6 +99,8 @@ export interface TurnRuntimeMetrics {
   lastThroughputEmitMs: number;
   consecutiveTransientErrors: number;
   governor: VerificationGovernor;
+  t0SentAtMs: number;
+  latencyEmitted: boolean;
 }
 
 function waitAbortable(ms: number, signal: AbortSignal): Promise<void> {
@@ -123,6 +136,7 @@ export interface LoopState {
   } | null;
   maxParallelToolCalls: number;
   maxStepsPerTurn: number;
+  clientSentAtMs?: number;
   activeGoal?: string | null;
   sourceSubagentId?: string;
   sourceSubagentRole?: string;
@@ -140,6 +154,7 @@ export interface LoopState {
     runtimeContext: RuntimeContextProjection;
     getCleanEnv: () => Record<string, string>;
     capturePage?: (req: PageCaptureRequest) => Promise<PageCaptureResult>;
+    browserControl?: BrowserControlBridge;
   };
 }
 
@@ -192,6 +207,11 @@ export async function* runAgentLoop(
       reasoningEffort: state.reasoningEffort,
       workspacePath: state.workspacePath,
     }),
+    t0SentAtMs:
+      typeof state.clientSentAtMs === 'number' && state.clientSentAtMs > 0
+        ? state.clientSentAtMs
+        : turnStartedAt,
+    latencyEmitted: false,
   };
 
   let finalTokensPerSec = 0;
@@ -369,6 +389,7 @@ async function* executeSingleStep(
         store.append(state.sessionId, { type: type as any, source: 'system', payload });
       },
       capturePage: state.deps.capturePage,
+      browserControl: state.deps.browserControl,
     }),
   });
 
@@ -438,25 +459,69 @@ async function* executeSingleStep(
         })
     );
 
+    let stepRequestSentAtMs = Date.now();
+    let stepConnectedAtMs = stepRequestSentAtMs;
+    const maybeEmitFirstTokenLatency = (nowMs: number): LoopStreamEvent | null => {
+      if (turnMetrics.latencyEmitted) return null;
+      turnMetrics.latencyEmitted = true;
+      const t0 = turnMetrics.t0SentAtMs;
+      const t1 = Math.max(t0, stepRequestSentAtMs);
+      const t2 = Math.max(t1, stepConnectedAtMs);
+      const t3 = Math.max(t2, nowMs);
+      const localAssembleMs = t1 - t0;
+      const networkConnectMs = t2 - t1;
+      const ttftMs = t3 - t2;
+      console.info(
+        `[LiteCode][Latency] T0→T1=${localAssembleMs}ms (local) | T1→T2=${networkConnectMs}ms (connect) | T2→T3=${ttftMs}ms (TTFT) | model=${state.modelId}`
+      );
+      return {
+        type: 'latency_probe',
+        t0SentAtMs: t0,
+        t1RequestDispatchedAtMs: t1,
+        t2ConnectedAtMs: t2,
+        t3FirstTokenAtMs: t3,
+        localAssembleMs,
+        networkConnectMs,
+        ttftMs,
+      };
+    };
+
     for await (const chunk of stream) {
       if (signal.aborted) break;
       const nowMs = Date.now();
+      if (chunk.type === 'timing') {
+        if (chunk.phase === 'request_sent') stepRequestSentAtMs = chunk.atMs;
+        else if (chunk.phase === 'connected') stepConnectedAtMs = chunk.atMs;
+        continue;
+      }
       if (chunk.type === 'thinking_delta') {
-        if (stepDecodeStartMs === null) stepDecodeStartMs = nowMs;
+        if (stepDecodeStartMs === null) {
+          stepDecodeStartMs = nowMs;
+          const probe = maybeEmitFirstTokenLatency(nowMs);
+          if (probe) yield probe;
+        }
         assistantThinking += chunk.text;
         stepEstimatedOutTokens += Math.max(1, estimateTokens(chunk.text));
         yield { type: 'thinking_delta', text: chunk.text };
         const tEv = computeAndEmitThroughput(nowMs, false);
         if (tEv) yield tEv;
       } else if (chunk.type === 'text_delta') {
-        if (stepDecodeStartMs === null) stepDecodeStartMs = nowMs;
+        if (stepDecodeStartMs === null) {
+          stepDecodeStartMs = nowMs;
+          const probe = maybeEmitFirstTokenLatency(nowMs);
+          if (probe) yield probe;
+        }
         assistantText += chunk.text;
         stepEstimatedOutTokens += Math.max(1, estimateTokens(chunk.text));
         yield { type: 'text_delta', text: chunk.text };
         const tEv = computeAndEmitThroughput(nowMs, false);
         if (tEv) yield tEv;
       } else if (chunk.type === 'tool_call_start') {
-        if (stepDecodeStartMs === null) stepDecodeStartMs = nowMs;
+        if (stepDecodeStartMs === null) {
+          stepDecodeStartMs = nowMs;
+          const probe = maybeEmitFirstTokenLatency(nowMs);
+          if (probe) yield probe;
+        }
         editTracker.onStart(chunk.id, chunk.name);
       } else if (chunk.type === 'tool_call_delta') {
         if (stepDecodeStartMs === null) stepDecodeStartMs = nowMs;
@@ -567,8 +632,21 @@ async function* executeSingleStep(
       return { next: 'STOP', stopReason: 'aborted', lastText: assistantText };
     }
 
+    // Round-24 P0: If SSE stream stalls or drops AFTER partial assistant text already arrived,
+    // immediately persist & flush the already-streamed prefix so the UI renders everything cleanly
+    // and exits `running` instead of discarding text or looping in silence!
+    if (assistantText.trim().length > 0 && completedToolCalls.length === 0) {
+      const errCode = classifyLlmErrorCode(err);
+      recordAbortedPrefix(state, assistantThinking, assistantText, completedToolCalls, executor, {
+        stopReason: 'error',
+        errorCode: errCode,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return { next: 'STOP', stopReason: 'error', lastText: assistantText };
+    }
+
     // Round-16 Item 1 (P0): Automatic recovery on mid-stream transient network/SSE disconnect
-    // (when no tool side effects have been dispatched yet) so 30+ minute tasks survive network blips!
+    // (when no tool side effects or partial final text have been emitted yet) so long tasks survive blips!
     if (
       isTransientLlmError(err) &&
       completedToolCalls.length === 0 &&
@@ -635,6 +713,8 @@ async function* executeSingleStep(
         text: assistantText,
         thinking: assistantThinking,
         blocks: assistantBlocks,
+        sourceProviderId: state.providerId,
+        sourceModelId: state.modelId,
         stopReason,
         usage: finalUsage,
       },
@@ -682,6 +762,23 @@ async function* executeSingleStep(
           ? [{ type: 'text', text: spillCheck.content }, ...imageBlocks]
           : spillCheck.content;
 
+      // Round-26 P0: Strip bulky duplicated blobs (imageBase64, before/after/content/stdout) from
+      // persisted `presentationMeta` so JSONL logs NEVER duplicate 2MB screenshots twice per tool call!
+      let slimMeta: unknown = outcome.presentationMeta;
+      if (slimMeta && typeof slimMeta === 'object' && !Array.isArray(slimMeta)) {
+        const copy: Record<string, unknown> = { ...(slimMeta as Record<string, unknown>) };
+        delete copy.imageBase64;
+        delete copy.before;
+        delete copy.after;
+        if (typeof copy.content === 'string' && copy.content.length > 2048) {
+          delete copy.content;
+        }
+        if (typeof copy.stdout === 'string' && copy.stdout.length > 2048) {
+          delete copy.stdout;
+        }
+        slimMeta = copy;
+      }
+
       store.append(state.sessionId, {
         type: 'tool/result',
         source: 'system',
@@ -695,7 +792,7 @@ async function* executeSingleStep(
           spilled: spillCheck.spilled,
           spillPath: spillCheck.spillPath,
           resultCard: outcome.resultCard,
-          presentationMeta: outcome.presentationMeta,
+          presentationMeta: slimMeta,
           durationMs: outcome.durationMs,
         },
       });
@@ -801,7 +898,8 @@ function recordAbortedPrefix(
   thinking: string,
   text: string,
   completedToolCalls: Array<{ id: string; name: string; input: Record<string, unknown>; malformedError?: string }>,
-  executor: StreamingToolExecutor
+  executor: StreamingToolExecutor,
+  meta?: { stopReason?: LlmStopReason; errorCode?: string; error?: string }
 ): void {
   const { store } = state.deps;
   if (thinking || text) {
@@ -811,7 +909,17 @@ function recordAbortedPrefix(
     store.append(state.sessionId, {
       type: 'assistant/message',
       source: 'assistant',
-      payload: { text, thinking, blocks, interrupted: true, stopReason: 'aborted' },
+      payload: {
+        text,
+        thinking,
+        blocks,
+        sourceProviderId: state.providerId,
+        sourceModelId: state.modelId,
+        interrupted: true,
+        stopReason: meta?.stopReason ?? 'aborted',
+        ...(meta?.errorCode ? { errorCode: meta.errorCode } : {}),
+        ...(meta?.error ? { error: meta.error } : {}),
+      },
     });
   }
 
@@ -844,12 +952,16 @@ function recordAbortedPrefix(
 function toLlmMessage(d: {
   role: 'user' | 'assistant' | 'tool';
   content: unknown;
+  sourceProviderId?: string;
+  sourceModelId?: string;
   toolCallId?: string;
   toolName?: string;
 }): LlmMessage {
   return {
     role: d.role,
     content: typeof d.content === 'string' || Array.isArray(d.content) ? (d.content as any) : JSON.stringify(d.content),
+    sourceProviderId: d.sourceProviderId,
+    sourceModelId: d.sourceModelId,
     toolCallId: d.toolCallId,
     toolName: d.toolName,
   };

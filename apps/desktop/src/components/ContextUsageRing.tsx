@@ -1,10 +1,12 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef } from 'react';
 import { useI18n } from '../i18n';
 import { CrispTooltip } from './CrispTooltip';
+import { useActivePopover, usePresence } from './Presence';
 import type { TokenMeterState } from '../types';
 
 interface ContextUsageRingProps {
   tokenMeter?: TokenMeterState | null;
+  activeModelContextWindow?: number | null;
 }
 
 const DEFAULT_METER: TokenMeterState = {
@@ -38,66 +40,91 @@ export function formatTruncatedPercent2(part: number, total: number): string {
   return `${(hundredths / 100).toFixed(2)}%`;
 }
 
-export const ContextUsageRing: React.FC<ContextUsageRingProps> = React.memo(({ tokenMeter }) => {
+export const ContextUsageRing: React.FC<ContextUsageRingProps> = React.memo(
+  ({ tokenMeter, activeModelContextWindow }) => {
   const { t } = useI18n();
-  const [open, setOpen] = useState(false);
-  const [rendered, setRendered] = useState(false);
-  const [closing, setClosing] = useState(false);
+  const { open, setOpen, toggle } = useActivePopover('context-usage');
+  const presence = usePresence(open, 130);
   const wrapRef = useRef<HTMLDivElement>(null);
-  const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const hoverOpenTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const hoverCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pinnedByClickRef = useRef(false);
 
-  const openPopover = () => {
-    if (closeTimerRef.current) {
-      clearTimeout(closeTimerRef.current);
-      closeTimerRef.current = null;
+  const clearHoverTimers = useCallback(() => {
+    if (hoverOpenTimerRef.current) {
+      clearTimeout(hoverOpenTimerRef.current);
+      hoverOpenTimerRef.current = null;
     }
-    setClosing(false);
-    setRendered(true);
-    setOpen(true);
-  };
-
-  const closePopover = () => {
-    if (!open && !rendered) return;
-    setOpen(false);
-    setClosing(true);
-    if (closeTimerRef.current) clearTimeout(closeTimerRef.current);
-    closeTimerRef.current = setTimeout(() => {
-      closeTimerRef.current = null;
-      setRendered(false);
-      setClosing(false);
-    }, 125);
-  };
-
-  useEffect(() => {
-    return () => {
-      if (closeTimerRef.current) clearTimeout(closeTimerRef.current);
-    };
+    if (hoverCloseTimerRef.current) {
+      clearTimeout(hoverCloseTimerRef.current);
+      hoverCloseTimerRef.current = null;
+    }
   }, []);
 
   useEffect(() => {
-    if (!rendered) return;
-    const onDocClick = (e: MouseEvent) => {
+    if (!open) pinnedByClickRef.current = false;
+  }, [open]);
+
+  useEffect(() => {
+    return () => clearHoverTimers();
+  }, [clearHoverTimers]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDocDown = (e: MouseEvent) => {
       if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
-        closePopover();
+        pinnedByClickRef.current = false;
+        setOpen(false);
       }
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') closePopover();
+      if (e.key === 'Escape') {
+        pinnedByClickRef.current = false;
+        setOpen(false);
+      }
     };
-    document.addEventListener('mousedown', onDocClick);
+    document.addEventListener('mousedown', onDocDown);
     document.addEventListener('keydown', onKey);
     return () => {
-      document.removeEventListener('mousedown', onDocClick);
+      document.removeEventListener('mousedown', onDocDown);
       document.removeEventListener('keydown', onKey);
     };
-  }, [rendered, open]);
+  }, [open, setOpen]);
+
+  const handleMouseEnter = () => {
+    clearHoverTimers();
+    if (open) return;
+    // Round-23 Item 10: 80ms hover delay before smoothly floating the context card up
+    hoverOpenTimerRef.current = setTimeout(() => {
+      hoverOpenTimerRef.current = null;
+      setOpen(true);
+    }, 80);
+  };
+
+  const handleMouseLeave = () => {
+    clearHoverTimers();
+    if (pinnedByClickRef.current) return;
+    hoverCloseTimerRef.current = setTimeout(() => {
+      hoverCloseTimerRef.current = null;
+      setOpen(false);
+    }, 130);
+  };
 
   const meter = tokenMeter ?? DEFAULT_METER;
-  const rawUtil = Number.isFinite(meter.utilization) ? meter.utilization : 0;
+  const ctxWin = Math.max(
+    1,
+    typeof activeModelContextWindow === 'number' && activeModelContextWindow > 0
+      ? activeModelContextWindow
+      : meter.contextWindow || 262_144
+  );
+  const rawUtil =
+    meter.inputTokens > 0
+      ? Math.min(1, meter.inputTokens / ctxWin)
+      : Number.isFinite(meter.utilization)
+        ? meter.utilization
+        : 0;
   const pct = Math.max(0, Math.min(100, Math.floor(rawUtil * 100)));
   const cacheHitLabel = formatTruncatedPercent2(meter.cachedTokens, meter.inputTokens);
-
-  const ctxWin = Math.max(1, meter.contextWindow || 262_144);
   const sysTokens = Math.max(0, meter.breakdown?.systemPromptTokens ?? 0);
   const toolTokens = Math.max(0, meter.breakdown?.toolDefinitionTokens ?? 0);
   const msgTokens =
@@ -112,25 +139,27 @@ export const ContextUsageRing: React.FC<ContextUsageRingProps> = React.memo(({ t
     (msgTokens / ctxWin) * 100
   );
 
-  const toneClass = pct >= 85 ? 'danger' : pct >= 65 ? 'warn' : 'normal';
+  // Round-32 Achromatic Minimalism: neutral charcoal arc (#525252), soft amber only above 85%
+  const toneClass = pct >= 85 ? 'warn' : 'normal';
   const strokeColor =
-    toneClass === 'danger'
-      ? 'var(--status-danger)'
-      : toneClass === 'warn'
-        ? '#f59e0b'
-        : 'var(--accent)';
+    pct >= 85 ? 'var(--status-warn)' : 'var(--context-ring-arc)';
 
   const radius = 8;
   const circumference = 2 * Math.PI * radius;
   const dashOffset = circumference * (1 - pct / 100);
 
   return (
-    <div className="context-ring-wrap" ref={wrapRef}>
+    <div
+      className="context-ring-wrap"
+      ref={wrapRef}
+      onMouseEnter={handleMouseEnter}
+      onMouseLeave={handleMouseLeave}
+    >
       <CrispTooltip
         label={t('inspectorContext')}
         sublabel={`${pct}%`}
         placement="top"
-        disabled={open}
+        disabled={open || presence.present}
       >
         <button
           type="button"
@@ -138,45 +167,55 @@ export const ContextUsageRing: React.FC<ContextUsageRingProps> = React.memo(({ t
           aria-haspopup="dialog"
           aria-expanded={open}
           aria-label={`${t('inspectorContext')} ${pct}%`}
-          onClick={() => (open ? closePopover() : openPopover())}
+          onClick={() => {
+            clearHoverTimers();
+            if (open && pinnedByClickRef.current) {
+              pinnedByClickRef.current = false;
+              setOpen(false);
+            } else {
+              pinnedByClickRef.current = true;
+              if (!open) toggle();
+            }
+          }}
         >
-        <svg
-          className="context-ring-svg"
-          width="20"
-          height="20"
-          viewBox="0 0 22 22"
-          aria-hidden="true"
-        >
-          <circle
-            className="context-ring-track"
-            cx="11"
-            cy="11"
-            r={radius}
-            fill="none"
-            strokeWidth="2.4"
-          />
-          <circle
-            className="context-ring-progress"
-            cx="11"
-            cy="11"
-            r={radius}
-            fill="none"
-            stroke={strokeColor}
-            strokeWidth="2.4"
-            strokeLinecap="round"
-            strokeDasharray={circumference}
-            strokeDashoffset={dashOffset}
-            transform="rotate(-90 11 11)"
-          />
-        </svg>
-        <span className="context-ring-pct">{pct}%</span>
-      </button>
+          <svg
+            className="context-ring-svg"
+            width="20"
+            height="20"
+            viewBox="0 0 22 22"
+            aria-hidden="true"
+          >
+            <circle
+              className="context-ring-track"
+              cx="11"
+              cy="11"
+              r={radius}
+              fill="none"
+              strokeWidth="2.4"
+            />
+            <circle
+              className="context-ring-progress"
+              cx="11"
+              cy="11"
+              r={radius}
+              fill="none"
+              stroke={strokeColor}
+              strokeWidth="2.4"
+              strokeLinecap="round"
+              strokeDasharray={circumference}
+              strokeDashoffset={dashOffset}
+              transform="rotate(-90 11 11)"
+            />
+          </svg>
+          <span className="context-ring-pct">{pct}%</span>
+        </button>
       </CrispTooltip>
 
-      {rendered && (
+      {presence.present && (
         <div
           className="usage-popover"
-          data-state={closing ? 'closing' : 'open'}
+          data-state={presence.state}
+          onAnimationEnd={presence.onAnimationEnd}
           role="dialog"
           aria-label={t('inspectorContext')}
         >
@@ -187,7 +226,6 @@ export const ContextUsageRing: React.FC<ContextUsageRingProps> = React.memo(({ t
             </span>
           </div>
 
-          {/* Round-9 Item 7: Multi-Segment Stacked Context Breakdown Bar */}
           <div className="meter-track segmented" aria-label={t('inspectorContext')}>
             {sysWidthPct > 0 && (
               <div
@@ -212,7 +250,6 @@ export const ContextUsageRing: React.FC<ContextUsageRingProps> = React.memo(({ t
             )}
           </div>
 
-          {/* 3-Segment Color-Dot Breakdown Legend */}
           <div className="usage-legend">
             <div className="usage-legend-row">
               <span className="usage-legend-left">

@@ -51,6 +51,11 @@ export interface LiteAgentSettings extends Record<string, unknown> {
   };
   tools: {
     defaultTerminal: string;
+    browserControl?: {
+      enabled: boolean;
+      port: number;
+      authToken: string;
+    };
   };
   compaction: {
     pruneThreshold: number;
@@ -111,6 +116,11 @@ export function createDefaultSettings(): LiteAgentSettings {
     },
     tools: {
       defaultTerminal: 'auto',
+      browserControl: {
+        enabled: false,
+        port: 17329,
+        authToken: '',
+      },
     },
     compaction: {
       pruneThreshold: 0.72,

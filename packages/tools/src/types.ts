@@ -79,6 +79,121 @@ export interface PageCaptureResult {
   error?: string;
 }
 
+export interface BrowserOpenResult {
+  ok: boolean;
+  tabId: number;
+  url: string;
+  title: string;
+}
+
+export interface BrowserSnapshotElement {
+  refId: string;
+  role: string;
+  tag: string;
+  name: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  href?: string;
+  value?: string;
+  checked?: boolean;
+  disabled?: boolean;
+}
+
+export interface BrowserSnapshotResult {
+  ok: boolean;
+  tabId: number;
+  url: string;
+  title: string;
+  viewport: { width: number; height: number };
+  scroll: { x: number; y: number; scrollHeight: number };
+  elements: BrowserSnapshotElement[];
+  textExcerpt?: string;
+}
+
+export interface BrowserActionResult {
+  ok: boolean;
+  tabId: number;
+  url: string;
+  title: string;
+  x?: number;
+  y?: number;
+  refId?: string;
+  typedChars?: number;
+  submitted?: boolean;
+  direction?: string;
+  amount?: number;
+  scroll?: { x: number; y: number; scrollHeight: number };
+}
+
+export interface BrowserScreenshotResult {
+  ok: boolean;
+  tabId: number;
+  url: string;
+  title: string;
+  width: number;
+  height: number;
+  mimeType: string;
+  imageBase64?: string;
+  captureAttachmentId?: string;
+  captureMediaUrl?: string;
+  captureLocalPath?: string;
+}
+
+export interface BrowserControlBridge {
+  isEnabled(): boolean;
+  isConnected(): boolean;
+  isPaused(): boolean;
+  open(
+    params: { url: string; newTab?: boolean; timeoutMs?: number },
+    signal?: AbortSignal
+  ): Promise<BrowserOpenResult>;
+  snapshot(
+    params: { tabId?: number; maxElements?: number; includeText?: boolean },
+    signal?: AbortSignal
+  ): Promise<BrowserSnapshotResult>;
+  click(
+    params: {
+      refId?: string;
+      x?: number;
+      y?: number;
+      button?: 'left' | 'right' | 'middle';
+      clickCount?: number;
+      tabId?: number;
+    },
+    signal?: AbortSignal
+  ): Promise<BrowserActionResult>;
+  type(
+    params: {
+      refId?: string;
+      text: string;
+      clear?: boolean;
+      submit?: boolean;
+      tabId?: number;
+    },
+    signal?: AbortSignal
+  ): Promise<BrowserActionResult>;
+  scroll(
+    params: {
+      direction?: 'down' | 'up' | 'left' | 'right';
+      amount?: number;
+      refId?: string;
+      tabId?: number;
+    },
+    signal?: AbortSignal
+  ): Promise<BrowserActionResult>;
+  screenshot(
+    params: {
+      tabId?: number;
+      fullPage?: boolean;
+      format?: 'jpeg' | 'png';
+      quality?: number;
+    },
+    signal?: AbortSignal
+  ): Promise<BrowserScreenshotResult>;
+}
+
 export interface ToolRunContext {
   sessionId: string;
   toolCallId: string;
@@ -95,6 +210,7 @@ export interface ToolRunContext {
   sourceSubagentRole?: string;
   emitSessionEvent?: (type: string, payload: Record<string, unknown>) => void;
   capturePage?: (req: PageCaptureRequest) => Promise<PageCaptureResult>;
+  browserControl?: BrowserControlBridge;
 }
 
 export interface LiteToolDefinition<

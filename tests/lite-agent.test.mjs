@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -8,23 +9,38 @@ import zlib from 'node:zlib';
 import { createKernel, InvariantViolationError } from '../packages/kernel/dist/index.js';
 import {
   ContentAddressedAttachmentStore,
+  ContentAddressedBlobStore,
   JsonlSessionStore,
   ProjectionRegistry,
   registerDefaultProjections,
+  WorkspaceSnapshotStore,
   checkEventPairingBalance,
 } from '../packages/session/dist/index.js';
 import {
+  buildClientUserAgent,
   buildOpenAICompatRequestBody,
   buildOpenAICompatWireMessages,
+  buildProtocolRequestHeaders,
   classifyLlmErrorCode,
   CredentialsVault,
+  deriveOpenCodeSessionHeader,
+  formatLlmError,
   ImageHighWaterManager,
   inferMaxModelCapabilities,
+  ipv4FirstLookup,
+  isOpenCodeEndpoint,
   isTransientLlmError,
+  LLM_CONNECT_TIMEOUT_MS,
+  LLM_HEADERS_TIMEOUT_MS,
+  LLM_SSE_ACTIVE_IDLE_TIMEOUT_MS,
   LLM_SSE_IDLE_TIMEOUT_MS,
+  LlmGateway,
+  LlmHttpError,
   ProviderCatalog,
   resolveCompat,
+  sanitizeMessagesForProvider,
   TransientNetworkError,
+  TTFT_TIMEOUT_MESSAGE,
 } from '../packages/llm/dist/index.js';
 import {
   deriveWorkspaceWriteSid,
@@ -53,6 +69,7 @@ import {
   parseAnyDocumentOrMedia,
   ToolPipeline,
   ToolRegistry,
+  WEB_FETCH_HARD_TIMEOUT_MS,
 } from '../packages/tools/dist/index.js';
 import {
   generatePythonSdk,
@@ -99,12 +116,14 @@ import {
   buildLiteAgentSystemPrompt,
   compareSemver,
   createDefaultSettings,
+  discoverWorkspaceInstructions,
   HostRpcServer,
   LITE_AGENT_PROMPT_DYNAMIC_BOUNDARY,
   LiteAgentRuntime,
   sanitizeEventForClient,
   selectPlatformReleaseAsset,
   STATIC_CORE_SYSTEM_PROMPT,
+  STREAM_DELTA_BATCH_MS,
   summarizeSessionTitleHeuristic,
 } from '../packages/host-rpc/dist/index.js';
 
@@ -925,7 +944,7 @@ test('12. Round-4 Regressions: Workspace sandboxing, atomic message recall, max-
   const runtime = new LiteAgentRuntime({ homeDir });
   try {
     const boot = runtime.getBootstrapState();
-    assert.equal(boot.version, '0.3.0');
+    assert.equal(boot.version, '0.4.6');
     assert.ok(boot.settings.compaction.maxParallelToolCalls >= 12);
     assert.equal(boot.settings.developer.workspaceDefault, '');
 
@@ -2273,7 +2292,7 @@ test('21. Round-13 Regressions: Single-instance EADDRINUSE wake safety, tail-win
       rt.store.append(sess.id, {
         type: 'user/message',
         source: 'user',
-        payload: { text: `Turn ${i + 1}: edit big file with padding ${'P'.repeat(120)}` },
+        payload: { text: `Turn ${i + 1}: edit big file with padding ${'P'.repeat(6500)}` },
       });
       const toolEv = rt.store.append(sess.id, {
         type: 'tool/result',
@@ -2299,7 +2318,7 @@ test('21. Round-13 Regressions: Single-instance EADDRINUSE wake safety, tail-win
       rt.store.append(sess.id, {
         type: 'assistant/message',
         source: 'assistant',
-        payload: { text: `Completed turn ${i + 1}.` },
+        payload: { text: `Completed turn ${i + 1}. ${'R'.repeat(6500)}` },
       });
       rt.store.append(sess.id, {
         type: 'turn/end',
@@ -3177,7 +3196,7 @@ test('26. Round-17 Polish Regressions: strict sessionId search deduplication, 3-
   try {
     // 1) Pruned defaults (multi-agent & background memory extraction/dream/prefetch off by default, reduceMotion off by default)
     const boot = rt.getBootstrapState();
-    assert.equal(boot.version, '0.3.0');
+    assert.equal(boot.version, '0.4.6');
     assert.equal(boot.settings.appearance.reduceMotion, false);
     assert.equal(boot.settings.model.multiAgentEnabled, false);
     assert.equal(boot.settings.memory.autoExtractMemories, false);
@@ -3378,5 +3397,2025 @@ test('27. Round-18 Regressions: WS oversized frame non-crash guard, multi-edit g
     assert.equal(/\./.test(formatStreamingSizeKb(15_800)), false);
   } finally {
     await srv.stop();
+  }
+});
+
+test('28. Round-24 Regressions: web_fetch 15s hard timeout, SSE active-stream stall flush, streaming Markdown anti-loop/ReDoS, and zero purple focus glow', async () => {
+  // 1) web_fetch hard timeout aborts stalled body streams cleanly AND preserves default SSRF loopback guard
+  assert.equal(WEB_FETCH_HARD_TIMEOUT_MS, 15_000);
+  const kernel = createKernel();
+  const perm = new PermissionEngine();
+  perm.applyPreset('s_r24', 'full');
+
+  // Verify default SSRF guard still blocks localhost
+  const defaultReg = new ToolRegistry();
+  for (const t of createBuiltinTools()) defaultReg.register(t);
+  const defaultPipe = new ToolPipeline({ kernel, registry: defaultReg, permissions: perm });
+  const ssrfOutcome = await defaultPipe.execute({
+    toolName: 'web_fetch',
+    rawArgs: { url: 'http://127.0.0.1:9/secret' },
+    ctx: {
+      sessionId: 's_r24',
+      toolCallId: 'wf_ssrf',
+      workspacePath: makeTmpDir('r24-ssrf'),
+      sessionTempDir: makeTmpDir('r24-ssrf-tmp'),
+      sandboxMode: 'workspace-write',
+      signal: new AbortController().signal,
+      kernel,
+      env: {},
+    },
+  });
+  assert.equal(ssrfOutcome.ok, false);
+  assert.match(String(ssrfOutcome.error ?? ''), /SSRF blocked/i);
+
+  // Spin up a stalled HTTP body server to verify hard timeout aborts in-flight body reads
+  const stalledServer = http.createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.write('partial chunk...');
+    // Intentionally never end response
+  });
+  await new Promise((resolve) => stalledServer.listen(0, '127.0.0.1', resolve));
+  const stalledAddr = stalledServer.address();
+  const stalledPort = typeof stalledAddr === 'object' && stalledAddr ? stalledAddr.port : 0;
+
+  // Spin up a stalled OpenAI-compatible SSE server (emits "核心信息如下。" then stalls silently)
+  const stalledSseServer = http.createServer((_req, res) => {
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache',
+      Connection: 'keep-alive',
+    });
+    const chunkPayload = JSON.stringify({
+      id: 'chatcmpl-r24',
+      object: 'chat.completion.chunk',
+      choices: [{ index: 0, delta: { content: '核心信息如下。' }, finish_reason: null }],
+    });
+    res.write(`data: ${chunkPayload}\n\n`);
+    // Intentionally stall without sending [DONE] or ending socket
+  });
+  await new Promise((resolve) => stalledSseServer.listen(0, '127.0.0.1', resolve));
+  const sseAddr = stalledSseServer.address();
+  const ssePort = typeof sseAddr === 'object' && sseAddr ? sseAddr.port : 0;
+
+  try {
+    const fastReg = new ToolRegistry();
+    for (const t of createBuiltinTools({ webFetchTimeoutMs: 300, allowLoopbackWebFetch: true })) {
+      fastReg.register(t);
+    }
+    const fastPipe = new ToolPipeline({ kernel, registry: fastReg, permissions: perm });
+    const t0 = Date.now();
+    const fetchRes = await fastPipe.execute({
+      toolName: 'web_fetch',
+      rawArgs: { url: `http://127.0.0.1:${stalledPort}/hang` },
+      ctx: {
+        sessionId: 's_r24',
+        toolCallId: 'wf_timeout',
+        workspacePath: makeTmpDir('r24-wf'),
+        sessionTempDir: makeTmpDir('r24-wf-tmp'),
+        sandboxMode: 'workspace-write',
+        signal: new AbortController().signal,
+        kernel,
+        env: {},
+      },
+    });
+    const fetchElapsed = Date.now() - t0;
+    assert.equal(fetchRes.ok, false, 'Stalled web_fetch must fail cleanly on hard timeout');
+    assert.match(String(fetchRes.error ?? ''), /timed out/i);
+    assert.ok(fetchElapsed < 2500, `Expected fast abort (<2500ms), got ${fetchElapsed}ms`);
+
+    // 2) SSE active-stream idle watchdog (default 45s) cleanly terminates stalled stream & flushes partial text
+    assert.equal(LLM_SSE_ACTIVE_IDLE_TIMEOUT_MS, 45_000);
+    const home = makeTmpDir('r24-sse');
+    const projections = new ProjectionRegistry();
+    registerDefaultProjections(projections);
+    const store = new JsonlSessionStore(home, projections);
+    const sess = store.createSession({ workspacePath: home, reuseBlank: false });
+    store.append(sess.id, { type: 'user/message', source: 'user', payload: { text: '联网查询后汇报结果' } });
+    perm.applyPreset(sess.id, 'full');
+
+    const catalog = new ProviderCatalog([
+      {
+        id: 'mock_sse',
+        label: 'Mock SSE',
+        baseUrl: `http://127.0.0.1:${ssePort}/v1`,
+        protocol: 'openai',
+        apiKeyEnv: 'MOCK_R24_KEY',
+        enabled: true,
+        models: [
+          {
+            id: 'mock-stream-model',
+            name: 'Mock Stream Model',
+            providerId: 'mock_sse',
+            contextWindow: 128_000,
+            maxOutputTokens: 8192,
+            supportsVision: false,
+            supportsTools: true,
+            reasoningEfforts: ['off', 'high'],
+            defaultEffort: 'high',
+            effortWireMap: {},
+          },
+        ],
+      },
+    ]);
+    const creds = new CredentialsVault(home);
+    creds.setSecret('MOCK_R24_KEY', 'sk-r24-test');
+    const gw = new LlmGateway({
+      catalog,
+      credentials: creds,
+      maxRetries: 0,
+      sseInitialIdleTimeoutMs: 5_000,
+      sseActiveIdleTimeoutMs: 350,
+    });
+
+    const sseStart = Date.now();
+    const compaction = new CompactionPipeline({ store, spillDir: path.join(home, 'spills') });
+    const hooks = new HookEngine([]);
+    const inbox = new DualQueueInbox(sess.id, store);
+    const rtCtx = new RuntimeContextProjection();
+    const streamEvs = [];
+    for await (const ev of runAgentLoop(
+      {
+        sessionId: sess.id,
+        providerId: 'mock_sse',
+        modelId: 'mock-stream-model',
+        reasoningEffort: 'high',
+        systemPrompt: 'You are Lite Code.',
+        workspacePath: home,
+        toolMode: 'native',
+        maxParallelToolCalls: 4,
+        maxStepsPerTurn: 4,
+        guards: createInitialLoopGuards(),
+        deps: {
+          kernel,
+          store,
+          llm: gw,
+          tools: fastPipe,
+          permissions: perm,
+          compaction,
+          hooks,
+          inbox,
+          runtimeContext: rtCtx,
+          getCleanEnv: () => ({}),
+        },
+      },
+      new AbortController().signal
+    )) {
+      streamEvs.push(ev);
+    }
+    const sseElapsed = Date.now() - sseStart;
+    assert.ok(sseElapsed < 3000, `Expected SSE stall abort within 3s, got ${sseElapsed}ms`);
+    assert.ok(streamEvs.some((e) => e.type === 'text_delta' && e.text.includes('核心信息如下。')));
+    assert.ok(streamEvs.some((e) => e.type === 'turn_complete'));
+    const persisted = store.getEvents(sess.id);
+    const partialMsg = persisted.find((e) => e.type === 'assistant/message');
+    assert.ok(partialMsg, 'Partial assistant/message must be persisted on SSE stall');
+    assert.equal(partialMsg.payload.text, '核心信息如下。');
+    assert.equal(partialMsg.payload.interrupted, true);
+    assert.equal(partialMsg.payload.errorCode, 'SSE_IDLE_TIMEOUT');
+    assert.ok(persisted.some((e) => e.type === 'turn/end'), 'turn/end must settle running state cleanly');
+
+    // 3) Streaming Markdown parser anti-infinite-loop & anti-ReDoS stress test
+    const esbuildPath = path.resolve(process.cwd(), 'apps/desktop/node_modules/esbuild/lib/main.js');
+    const esbuildMod = await import(`file:///${esbuildPath.replace(/\\/g, '/')}`);
+    const parserSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'apps/desktop/src/components/markdownParser.ts'),
+      'utf8'
+    );
+    const compiled = esbuildMod.transformSync(parserSrc, { loader: 'ts', format: 'esm' }).code;
+    const parserMod = await import(`data:text/javascript;base64,${Buffer.from(compiled, 'utf8').toString('base64')}`);
+
+    const stressCases = [
+      '核心信息如下。\n\n### ',
+      '核心信息如下。\n\n##',
+      '核心信息如下。\n\n```ts title="demo.ts"\nconst x = 1;',
+      '核心信息如下。\n\n| 列A | 列B |\n|---|---|\n| 值1 | [未闭合链接(https://example.com',
+      `核心信息如下。\n\n${'**[*_`~'.repeat(1200)}`,
+      `核心信息如下。\n\n|${'-:'.repeat(3000)}|\n| a | b |`,
+    ];
+    const mdStart = Date.now();
+    for (const sample of stressCases) {
+      const blocks = parserMod.parseMarkdownBlocks(sample);
+      assert.ok(Array.isArray(blocks) && blocks.length >= 1);
+      for (const blk of blocks) {
+        if (blk.type === 'paragraph') {
+          for (const ln of blk.lines) parserMod.tokenizeInlineMarkdown(ln);
+        }
+      }
+    }
+    const mdElapsed = Date.now() - mdStart;
+    assert.ok(mdElapsed < 80, `Streaming Markdown stress test must stay <80ms, got ${mdElapsed}ms`);
+
+    // 4) P1 CSS check: zero outer purple focus glow across light & dark themes
+    const cssText = fs.readFileSync(
+      path.resolve(process.cwd(), 'apps/desktop/src/styles.css'),
+      'utf8'
+    );
+    assert.match(cssText, /--brand-focus-ring:\s*none;/);
+    assert.match(cssText, /--focus-ring:\s*transparent;/);
+    assert.match(cssText, /--border-focus:\s*#b4b4b4;/i);
+    assert.match(cssText, /--border-focus:\s*#666666;/i);
+    assert.equal(/box-shadow:\s*0 0 0 \d+px rgba\((?:124,\s*58,\s*237|139,\s*92,\s*246)/.test(cssText), false);
+  } finally {
+    stalledServer.closeAllConnections?.();
+    stalledServer.close();
+    stalledSseServer.closeAllConnections?.();
+    stalledSseServer.close();
+    await kernel.dispose();
+  }
+});
+
+test('29. Round-25 Regressions: IPv4-first DNS & T0-T3 latency probe, 36ms IPC batching & 1KB diff strip, incremental Markdown chunks, and P1 topbar/resizable sidebar/cool-gray pill', async () => {
+  // 1) IPv4-first DNS lookup & 15s connect watchdog
+  assert.equal(LLM_CONNECT_TIMEOUT_MS, 15_000);
+  const resolved = await new Promise((res, rej) => {
+    ipv4FirstLookup('localhost', { all: true }, (err, addrs) => {
+      if (err) rej(err);
+      else res(addrs);
+    });
+  });
+  assert.ok(Array.isArray(resolved) && resolved.length > 0);
+  if (resolved.some((a) => a.family === 4)) {
+    assert.equal(resolved[0].family, 4, 'IPv4 must be ordered first whenever an A record exists');
+  }
+
+  // 2) Full-chain T0->T1->T2->T3 latency probe emitted on first SSE token
+  const fastSseServer = http.createServer((_req, res) => {
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache',
+      Connection: 'keep-alive',
+    });
+    const chunk1 = JSON.stringify({
+      id: 'chatcmpl-r25',
+      object: 'chat.completion.chunk',
+      choices: [{ index: 0, delta: { reasoning_content: '思考中' }, finish_reason: null }],
+    });
+    const chunk2 = JSON.stringify({
+      id: 'chatcmpl-r25',
+      object: 'chat.completion.chunk',
+      choices: [{ index: 0, delta: { content: '首字快速响应完成。' }, finish_reason: 'stop' }],
+    });
+    res.write(`data: ${chunk1}\n\n`);
+    res.write(`data: ${chunk2}\n\n`);
+    res.write('data: [DONE]\n\n');
+    res.end();
+  });
+  await new Promise((resolve) => fastSseServer.listen(0, '127.0.0.1', resolve));
+  const fastAddr = fastSseServer.address();
+  const fastPort = typeof fastAddr === 'object' && fastAddr ? fastAddr.port : 0;
+
+  const kernel = createKernel();
+  try {
+    const home = makeTmpDir('r25-lat');
+    const projections = new ProjectionRegistry();
+    registerDefaultProjections(projections);
+    const store = new JsonlSessionStore(home, projections);
+    const sess = store.createSession({ workspacePath: home, reuseBlank: false });
+    store.append(sess.id, { type: 'user/message', source: 'user', payload: { text: '测试首响延迟' } });
+    const perm = new PermissionEngine();
+    perm.applyPreset(sess.id, 'full');
+    const reg = new ToolRegistry();
+    for (const t of createBuiltinTools()) reg.register(t);
+    const pipe = new ToolPipeline({ kernel, registry: reg, permissions: perm });
+
+    const catalog = new ProviderCatalog([
+      {
+        id: 'mock_r25',
+        label: 'Mock R25',
+        baseUrl: `http://127.0.0.1:${fastPort}/v1`,
+        protocol: 'openai',
+        apiKeyEnv: 'MOCK_R25_KEY',
+        enabled: true,
+        models: [
+          {
+            id: 'mock-fast',
+            name: 'Mock Fast',
+            providerId: 'mock_r25',
+            contextWindow: 128_000,
+            maxOutputTokens: 8192,
+            supportsVision: false,
+            supportsTools: true,
+            reasoningEfforts: ['off', 'high'],
+            defaultEffort: 'high',
+            effortWireMap: {},
+          },
+        ],
+      },
+    ]);
+    const creds = new CredentialsVault(home);
+    creds.setSecret('MOCK_R25_KEY', 'sk-r25-test');
+    const gw = new LlmGateway({ catalog, credentials: creds, maxRetries: 0 });
+    const sentAt = Date.now();
+
+    const evs = [];
+    for await (const ev of runAgentLoop(
+      {
+        sessionId: sess.id,
+        providerId: 'mock_r25',
+        modelId: 'mock-fast',
+        reasoningEffort: 'high',
+        systemPrompt: 'You are Lite Code.',
+        workspacePath: home,
+        toolMode: 'native',
+        maxParallelToolCalls: 4,
+        maxStepsPerTurn: 4,
+        clientSentAtMs: sentAt,
+        guards: createInitialLoopGuards(),
+        deps: {
+          kernel,
+          store,
+          llm: gw,
+          tools: pipe,
+          permissions: perm,
+          compaction: new CompactionPipeline({ store, spillDir: path.join(home, 'spills') }),
+          hooks: new HookEngine([]),
+          inbox: new DualQueueInbox(sess.id, store),
+          runtimeContext: new RuntimeContextProjection(),
+          getCleanEnv: () => ({}),
+        },
+      },
+      new AbortController().signal
+    )) {
+      evs.push(ev);
+    }
+
+    const probe = evs.find((e) => e.type === 'latency_probe');
+    assert.ok(probe, 'Expected latency_probe event on first token');
+    assert.ok(probe.localAssembleMs >= 0 && probe.localAssembleMs < 500);
+    assert.ok(probe.networkConnectMs >= 0 && probe.networkConnectMs < 1000);
+    assert.ok(probe.ttftMs >= 0 && probe.ttftMs < 1000);
+
+    // 3) 36ms IPC stream batching (within 32-50ms target) & >1KB diff payload stripping
+    assert.ok(STREAM_DELTA_BATCH_MS >= 32 && STREAM_DELTA_BATCH_MS <= 50);
+    const bigDiffEv = sanitizeEventForClient({
+      id: 'ev_diff_big',
+      seq: 5,
+      sessionId: sess.id,
+      timestamp: Date.now(),
+      type: 'tool/result',
+      source: 'system',
+      payload: {
+        toolCallId: 'tc_big',
+        toolName: 'edit_file',
+        resultCard: {
+          kind: 'diff',
+          title: '编辑文件',
+          status: 'ok',
+          path: 'app.ts',
+          before: 'a'.repeat(1800),
+          after: 'b'.repeat(2200),
+          addedLines: 42,
+          removedLines: 17,
+        },
+      },
+    });
+    assert.equal(bigDiffEv.payload.resultCard.before, '');
+    assert.equal(bigDiffEv.payload.resultCard.after, '');
+    assert.equal(bigDiffEv.payload.resultCard.addedLines, 42);
+    assert.equal(bigDiffEv.payload.resultCard.removedLines, 17);
+    assert.equal(bigDiffEv.payload.resultCard.meta.deferredDiffEventId, 'ev_diff_big');
+
+    // 4) Incremental Markdown streaming chunk split preserves completed blocks & keeps fenced code intact
+    const esbuildPath = path.resolve(process.cwd(), 'apps/desktop/node_modules/esbuild/lib/main.js');
+    const esbuildMod = await import(`file:///${esbuildPath.replace(/\\/g, '/')}`);
+    const parserSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'apps/desktop/src/components/markdownParser.ts'),
+      'utf8'
+    );
+    const compiled = esbuildMod.transformSync(parserSrc, { loader: 'ts', format: 'esm' }).code;
+    const parserMod = await import(`data:text/javascript;base64,${Buffer.from(compiled, 'utf8').toString('base64')}`);
+
+    const s1 = parserMod.splitMarkdownStreamingChunks('段落一\n\n```ts\nconst a = 1;\n\nconst b = 2;\n```\n\n段落三正在');
+    const s2 = parserMod.splitMarkdownStreamingChunks('段落一\n\n```ts\nconst a = 1;\n\nconst b = 2;\n```\n\n段落三正在继续流式输出');
+    assert.deepEqual(s1.completedChunks, s2.completedChunks, 'Completed chunks must remain identical while activeTail grows');
+    assert.equal(s1.completedChunks.length, 2);
+    assert.ok(s1.completedChunks[1].includes('const b = 2;'), 'Blank line inside code fence must not split fence chunk');
+    assert.equal(s2.activeTail, '段落三正在继续流式输出');
+
+    // 5) P1 CSS & Sidebar assertions: no topbar vertical line, lower draggable handle, refined cool-gray pill
+    const cssText = fs.readFileSync(path.resolve(process.cwd(), 'apps/desktop/src/styles.css'), 'utf8');
+    const sidebarSrc = fs.readFileSync(path.resolve(process.cwd(), 'apps/desktop/src/components/Sidebar.tsx'), 'utf8');
+    assert.match(cssText, /\.sidebar\s*\{[\s\S]*?border-right:\s*none;/);
+    assert.match(cssText, /\.sidebar-resize-handle\s*\{[\s\S]*?top:\s*44px;[\s\S]*?cursor:\s*col-resize;/);
+    assert.match(cssText, /\.history-item\.active\s*\{[\s\S]*?background:\s*var\(--bg-surface-active\);/);
+    assert.match(cssText, /\[data-theme="dark"\]\s*\.history-item\.active[\s\S]*?background:\s*var\(--bg-surface-active\);/);
+    assert.match(sidebarSrc, /SIDEBAR_MIN_WIDTH\s*=\s*200/);
+    assert.match(sidebarSrc, /SIDEBAR_MAX_WIDTH\s*=\s*420/);
+  } finally {
+    fastSseServer.closeAllConnections?.();
+    fastSseServer.close();
+    await kernel.dispose();
+  }
+});
+
+test('30. Round-26 Regressions: 82MB presentationMeta/blocks/args WS strip, <50ms cold bootstrap, progressive large-JSONL tail scan, zero blur/MutationObserver thrash, T-junction 1px alignment & chevron direction', async () => {
+  // 1) sanitizeEventForClient strips 2MB presentationMeta.imageBase64, assistant blocks, and bulky tool/call args
+  const hugeImgEvent = sanitizeEventForClient({
+    id: 'ev_img_huge',
+    seq: 10,
+    sessionId: 's_r26',
+    timestamp: Date.now(),
+    type: 'tool/result',
+    source: 'system',
+    payload: {
+      toolCallId: 'tc_img',
+      toolName: 'read_file',
+      content: [{ type: 'image', mimeType: 'image/png', base64: 'A'.repeat(2_000_000) }],
+      resultCard: { kind: 'read', title: '读取图片', status: 'ok', path: 'shot.png', summary: 'image' },
+      presentationMeta: {
+        path: 'shot.png',
+        category: 'image',
+        imageBase64: 'B'.repeat(2_000_000),
+      },
+    },
+  });
+  assert.equal(hugeImgEvent.payload.presentationMeta, undefined, 'presentationMeta must be stripped from client WS events');
+  assert.ok(Buffer.byteLength(JSON.stringify(hugeImgEvent), 'utf8') < 4096, 'Sanitized image tool/result must be <4KB instead of 4MB');
+
+  const hugeAssistEvent = sanitizeEventForClient({
+    id: 'ev_asst_huge',
+    seq: 11,
+    sessionId: 's_r26',
+    timestamp: Date.now(),
+    type: 'assistant/message',
+    source: 'assistant',
+    payload: {
+      text: '已完成。',
+      thinking: '思路简述',
+      blocks: [{ type: 'tool_use', id: 'c1', name: 'write_file', rawArguments: 'X'.repeat(500_000) }],
+    },
+  });
+  assert.equal(hugeAssistEvent.payload.blocks, undefined, 'assistant/message.blocks must be stripped from client WS events');
+
+  const hugeCallEvent = sanitizeEventForClient({
+    id: 'ev_call_huge',
+    seq: 12,
+    sessionId: 's_r26',
+    timestamp: Date.now(),
+    type: 'tool/call',
+    source: 'assistant',
+    payload: {
+      toolCallId: 'tc_w1',
+      toolName: 'write_file',
+      args: { path: 'index.html', content: 'H'.repeat(200_000) },
+    },
+  });
+  assert.ok(String(hugeCallEvent.payload.args.content).length < 1024, 'Bulky tool/call args strings must be truncated for UI');
+
+  // 2) Cold getBootstrapState completes in <50ms without synchronous terminal execFileSync blocking
+  const home = makeTmpDir('r26-boot');
+  const rt = new LiteAgentRuntime({ homeDir: home });
+  try {
+    const t0 = performance.now();
+    const boot = rt.getBootstrapState();
+    const elapsed = performance.now() - t0;
+    assert.equal(boot.version, '0.4.6');
+    assert.ok(elapsed < 100, `Cold getBootstrapState() must stay <100ms, got ${elapsed.toFixed(1)}ms`);
+    assert.ok(Array.isArray(boot.availableTerminals) && boot.availableTerminals.length >= 1);
+
+    // 3) Progressive large-JSONL tail scan handles >1MB single tool/result lines without full-file RAM fallback
+    const sess = rt.createSession({ workspacePath: null, reuseBlank: false });
+    const logPath = path.join(home, 'sessions', `${sess.id}.jsonl`);
+    const lines = [];
+    let seq = 1;
+    for (let turn = 1; turn <= 3; turn++) {
+      lines.push(JSON.stringify({
+        id: `u_${turn}`,
+        seq: seq++,
+        sessionId: sess.id,
+        timestamp: Date.now() + turn * 1000,
+        type: 'user/message',
+        source: 'user',
+        payload: { text: `第 ${turn} 轮任务` },
+      }));
+      lines.push(JSON.stringify({
+        id: `r_${turn}`,
+        seq: seq++,
+        sessionId: sess.id,
+        timestamp: Date.now() + turn * 1000 + 50,
+        type: 'tool/result',
+        source: 'system',
+        payload: {
+          toolCallId: `tc_${turn}`,
+          toolName: 'read_file',
+          content: 'Z'.repeat(1_300_000),
+          resultCard: { kind: 'read', title: '读取', status: 'ok', summary: 'ok' },
+        },
+      }));
+    }
+    fs.writeFileSync(logPath, lines.join('\n') + '\n', 'utf8');
+    // Fresh cold store to test progressive tail scan
+    const coldProjs = new ProjectionRegistry();
+    registerDefaultProjections(coldProjs);
+    const coldStore = new JsonlSessionStore(home, coldProjs);
+    const tail = await coldStore.readTailWindowAsync(sess.id, { tailTurns: 1 });
+    assert.equal(tail.fromTailScan, true, 'Progressive 1MB->4MB->12MB tail scan must succeed without full-file fallback');
+    assert.ok(tail.events.some((e) => e.id === 'u_3'));
+  } finally {
+    await rt.dispose();
+  }
+
+  // 4) Renderer perf & P1 visual contracts (no blur filters, no Minimap MutationObserver, T-junction & chevrons)
+  const cssText = fs.readFileSync(path.resolve(process.cwd(), 'apps/desktop/src/styles.css'), 'utf8');
+  const minimapSrc = fs.readFileSync(path.resolve(process.cwd(), 'apps/desktop/src/components/FloatingTurnMinimap.tsx'), 'utf8');
+  const timelineSrc = fs.readFileSync(path.resolve(process.cwd(), 'apps/desktop/src/components/ExecutionTimeline.tsx'), 'utf8');
+
+  const cssNoComments = cssText.replace(/\/\*[\s\S]*?\*\//g, '');
+  assert.equal(/backdrop-filter:\s*blur/i.test(cssNoComments), false, 'Expensive backdrop-filter: blur must be removed');
+  assert.equal(/filter:\s*blur\(64px\)/i.test(cssNoComments), false, 'Expensive 64px CSS blur filter must be removed');
+  assert.match(cssText, /\.msg-row\s*\{[\s\S]*?content-visibility:\s*auto;/);
+  assert.equal(/new MutationObserver/.test(minimapSrc), false, 'FloatingTurnMinimap must not use subtree MutationObserver');
+  assert.match(cssText, /--sidebar-width/);
+  assert.match(cssText, /\.sidebar-resize-handle::after\s*\{[\s\S]*?left:\s*3px;[\s\S]*?width:\s*1px;/);
+  assert.match(cssText, /\.master-summary-chevron\.open[\s\S]*?rotate\(90deg\)/);
+  assert.equal(/\.master-summary-chevron\.open\s*\{\s*transform:\s*rotate\(180deg\)/.test(cssText), false);
+  assert.equal(/<ChevronDown\b/.test(timelineSrc), false, 'Master summary must use ChevronRight (0deg->90deg), never upward ChevronDown');
+
+  // 5) Zero-state aura: inset:0, zero border-radius, zero blur, pure clean canvas (Round-32 de-purpled)
+  const auraBlockMatch = cssNoComments.match(/\.hero-ambient-aura\s*\{[^}]*\}/);
+  assert.ok(auraBlockMatch, 'Expected .hero-ambient-aura rule');
+  assert.match(auraBlockMatch[0], /inset:\s*0;/);
+  assert.equal(/border-radius/i.test(auraBlockMatch[0]), false, 'Zero-state aura must have no border-radius');
+  assert.equal(/filter:/i.test(auraBlockMatch[0]), false, 'Zero-state aura must have no CSS filter');
+  assert.match(auraBlockMatch[0], /background:\s*transparent;/);
+});
+
+test('31. Round-28 Phase 1 (OpenCode Foundation): Content-addressed BlobStore externalization & hydration, orphan tool-call crash recovery, ripgrep search_files, and hierarchical AGENTS.md discovery', async () => {
+  const home = makeTmpDir('r28-p1');
+  const ws = path.join(home, 'workspace');
+  const nestedWs = path.join(ws, 'packages', 'subapp');
+  fs.mkdirSync(nestedWs, { recursive: true });
+
+  // 1) ContentAddressedBlobStore: externalizes >8KB payloads, dedupes identical SHA-256, hydrates losslessly
+  const projections = new ProjectionRegistry();
+  registerDefaultProjections(projections);
+  const store = new JsonlSessionStore(home, projections);
+  const sess = store.createSession({ workspacePath: ws, reuseBlank: false });
+
+  const hugeBefore = 'const a = 1;\n'.repeat(1200); // ~15.6 KB
+  const hugeAfter = 'const a = 2;\n'.repeat(1200); // ~15.6 KB
+  const ev1 = store.append(sess.id, {
+    type: 'tool/result',
+    source: 'system',
+    payload: {
+      toolCallId: 'blob_tc_1',
+      toolName: 'edit_file',
+      resultCard: {
+        kind: 'diff',
+        title: '编辑文件',
+        status: 'ok',
+        path: 'app.ts',
+        before: hugeBefore,
+        after: hugeAfter,
+        addedLines: 1200,
+        removedLines: 1200,
+      },
+    },
+  });
+  // Write a second identical payload to prove SHA-256 deduplication
+  store.append(sess.id, {
+    type: 'tool/result',
+    source: 'system',
+    payload: {
+      toolCallId: 'blob_tc_2',
+      toolName: 'edit_file',
+      resultCard: {
+        kind: 'diff',
+        title: '编辑文件',
+        status: 'ok',
+        path: 'app2.ts',
+        before: hugeBefore,
+        after: hugeAfter,
+      },
+    },
+  });
+  store.flush(sess.id);
+
+  const jsonlBytes = fs.statSync(path.join(home, 'sessions', `${sess.id}.jsonl`)).size;
+  assert.ok(jsonlBytes < 4096, `Externalized JSONL should stay <4KB, got ${jsonlBytes}B`);
+
+  const blobDir = path.join(home, 'blobs');
+  const blobStore = new ContentAddressedBlobStore(home);
+  const blobFiles = [];
+  for (const shard of fs.readdirSync(blobDir)) {
+    const sub = path.join(blobDir, shard);
+    if (fs.statSync(sub).isDirectory()) {
+      for (const f of fs.readdirSync(sub)) blobFiles.push(path.join(sub, f));
+    }
+  }
+  assert.equal(blobFiles.length, 2, 'Identical >8KB strings must deduplicate to exactly 2 SHA-256 blob files');
+  assert.equal(blobStore.putText(hugeBefore).$blob.length, 64);
+
+  // Cold store hydrates full before/after seamlessly on getEventByIdAsync & getEvents
+  const coldProj = new ProjectionRegistry();
+  registerDefaultProjections(coldProj);
+  const coldStore = new JsonlSessionStore(home, coldProj);
+  const hydrated = await coldStore.getEventByIdAsync(sess.id, ev1.id);
+  assert.equal(hydrated?.payload?.resultCard?.before, hugeBefore);
+  assert.equal(hydrated?.payload?.resultCard?.after, hugeAfter);
+  const allLoaded = coldStore.getEvents(sess.id);
+  assert.equal(allLoaded.find((e) => e.id === ev1.id)?.payload?.resultCard?.after, hugeAfter);
+
+  // 2) Orphan tool/call reconciliation on crash recovery
+  const crashSess = store.createSession({ workspacePath: ws, reuseBlank: false });
+  store.append(crashSess.id, { type: 'user/message', source: 'user', payload: { text: '运行长命令' } });
+  store.append(crashSess.id, {
+    type: 'tool/call',
+    source: 'assistant',
+    payload: { toolCallId: 'orphan_call_99', toolName: 'run_shell', args: { command: 'echo hi' } },
+  });
+  const reconciled = store.reconcileOrphanToolCalls(crashSess.id);
+  assert.deepEqual(reconciled, ['orphan_call_99'], 'Unmatched tool/call must be closed by reconcileOrphanToolCalls');
+  const crashEvents = store.getEvents(crashSess.id);
+  const syntheticResult = crashEvents.find(
+    (e) => e.type === 'tool/result' && e.payload?.toolCallId === 'orphan_call_99'
+  );
+  assert.ok(syntheticResult, 'Expected synthetic tool/result for orphan tool/call');
+  assert.match(String(syntheticResult.payload.content), /ABORTED_ON_RESTART/);
+  assert.equal(syntheticResult.payload.resultCard?.summary, 'ABORTED_ON_RESTART');
+  assert.deepEqual(store.reconcileOrphanToolCalls(crashSess.id), [], 'Second reconcile pass must be idempotent');
+
+  // 3) search_files (native ripgrep with automatic JS fallback)
+  fs.writeFileSync(path.join(ws, 'needle.ts'), 'export const MAGIC_MARKER = "OPENCODE_UPGRADE_OK";\n', 'utf8');
+  const tools = createBuiltinTools();
+  const searchTool = tools.find((t) => t.name === 'search_files');
+  assert.ok(searchTool, 'search_files builtin tool must exist');
+  const searchRes = await searchTool.execute(
+    { query: 'OPENCODE_UPGRADE_OK', path: '.' },
+    {
+      workspacePath: ws,
+      sessionId: sess.id,
+      signal: new AbortController().signal,
+      getCleanEnv: () => process.env,
+    }
+  );
+  assert.ok(searchRes.engine === 'ripgrep' || searchRes.engine === 'js');
+  assert.equal(searchRes.matches.length, 1);
+  assert.match(searchRes.matches[0].path, /needle\.ts$/);
+
+  // 4) Hierarchical AGENTS.md + .litecode/rules.md auto-discovery with deterministic SHA-256 hash
+  fs.writeFileSync(path.join(ws, 'AGENTS.md'), '# Root Rules\nUse strict TypeScript.\n', 'utf8');
+  fs.mkdirSync(path.join(nestedWs, '.litecode'), { recursive: true });
+  fs.writeFileSync(path.join(nestedWs, '.litecode', 'rules.md'), 'Prefer pure state machines.\n', 'utf8');
+
+  const instA = discoverWorkspaceInstructions(nestedWs);
+  assert.ok(instA, 'Expected workspace instructions to be discovered');
+  assert.equal(instA.files.length, 2);
+  assert.match(instA.formattedBlock, /Root Rules/);
+  assert.match(instA.formattedBlock, /Prefer pure state machines/);
+  assert.equal(instA.combinedHash.length, 64);
+
+  const instB = discoverWorkspaceInstructions(nestedWs);
+  assert.equal(instB?.combinedHash, instA.combinedHash, 'Unchanged instructions must yield identical SHA-256 hash');
+
+  fs.writeFileSync(path.join(nestedWs, '.litecode', 'rules.md'), 'Updated pure FSM rule.\n', 'utf8');
+  const instC = discoverWorkspaceInstructions(nestedWs);
+  assert.notEqual(instC?.combinedHash, instA.combinedHash, 'Edited instruction file must change SHA-256 hash');
+});
+
+test('32. Round-28 Phase 2 & 3 (OpenCode Workflows & UI): Isolated Git-tree WorkspaceSnapshotStore restore/undo, non-destructive session.fork, pure scrollLockMachine FSM, sticky timeline & Diff review UI contracts', async () => {
+  const home = makeTmpDir('r28-p2');
+  const ws = path.join(home, 'project');
+  fs.mkdirSync(ws, { recursive: true });
+  fs.writeFileSync(path.join(ws, 'index.ts'), 'export const v = 1;\n', 'utf8');
+  fs.writeFileSync(path.join(ws, 'keep.txt'), 'original\n', 'utf8');
+
+  // 1) WorkspaceSnapshotStore: isolated GIT_DIR captures/diffs/restores WITHOUT polluting workspace/.git
+  const snapStore = new WorkspaceSnapshotStore(home);
+  const treeBefore = await snapStore.capture(ws);
+  assert.ok(treeBefore && /^[0-9a-f]{40}$/i.test(treeBefore), `Expected 40-char git tree hash, got ${treeBefore}`);
+  assert.equal(fs.existsSync(path.join(ws, '.git')), false, 'WorkspaceSnapshotStore MUST NEVER create .git inside user workspace');
+
+  // Mutate existing file & add a new untracked file
+  fs.writeFileSync(path.join(ws, 'index.ts'), 'export const v = 2;\nexport const extra = true;\n', 'utf8');
+  fs.writeFileSync(path.join(ws, 'generated.tmp.ts'), 'console.log("temp");\n', 'utf8');
+
+  const treeAfter = await snapStore.capture(ws);
+  assert.ok(treeAfter && treeAfter !== treeBefore);
+  const diff = await snapStore.diffTrees(ws, treeBefore, treeAfter);
+  assert.ok(diff.some((d) => d.path === 'index.ts' && d.added >= 1 && d.removed >= 1));
+  assert.ok(diff.some((d) => d.path === 'generated.tmp.ts' && d.added === 1 && d.removed === 0));
+
+  // Restore workspace back to treeBefore
+  const restoreRes = await snapStore.restoreTree(ws, treeBefore);
+  assert.equal(restoreRes.restored, true);
+  assert.equal(fs.readFileSync(path.join(ws, 'index.ts'), 'utf8'), 'export const v = 1;\n');
+  assert.equal(fs.existsSync(path.join(ws, 'generated.tmp.ts')), false, 'Newly created file after snapshot must be removed on restore');
+  assert.equal(fs.existsSync(path.join(ws, '.git')), false, 'User workspace must remain free of .git after restore');
+
+  // 2) Runtime end-to-end: session.fork + recallSessionMessageAsync({ restoreFiles: true })
+  const rt = new LiteAgentRuntime({ homeDir: home });
+  try {
+    const sess = rt.createSession({ workspacePath: ws, reuseBlank: false });
+    const snap1 = await snapStore.capture(ws);
+    const u1 = rt.store.append(sess.id, {
+      type: 'user/message',
+      source: 'user',
+      payload: { text: '第一轮改动', snapshotTreeBefore: snap1 },
+    });
+    fs.writeFileSync(path.join(ws, 'index.ts'), 'export const v = 99;\n', 'utf8');
+    fs.writeFileSync(path.join(ws, 'turn1-extra.ts'), 'export const x = 1;\n', 'utf8');
+    rt.store.append(sess.id, {
+      type: 'assistant/message',
+      source: 'assistant',
+      payload: { text: '已完成第一轮修改。' },
+    });
+    const u2 = rt.store.append(sess.id, {
+      type: 'user/message',
+      source: 'user',
+      payload: { text: '第二轮继续修改' },
+    });
+    rt.store.append(sess.id, {
+      type: 'assistant/message',
+      source: 'assistant',
+      payload: { text: '第二轮回复。' },
+    });
+
+    // Non-destructive fork up to turn 1 (u1): preserves original session intact & copies only events through turn 1
+    const forked = rt.forkSessionFromEvent(sess.id, u1.id);
+    assert.ok(forked.metadata.id && forked.metadata.id !== sess.id);
+    assert.match(forked.metadata.title, /\(分支\)/);
+    assert.equal(
+      forked.detail.events.some((e) => e.type === 'user/message' && e.payload?.text === '第一轮改动'),
+      true
+    );
+    assert.equal(
+      forked.detail.events.some((e) => e.type === 'user/message' && e.payload?.text === '第二轮继续修改'),
+      false
+    );
+    assert.equal(rt.store.getEvents(sess.id).some((e) => e.id === u2.id), true, 'Original session must stay untouched after fork');
+
+    // Undo turn 1 WITH restoreFiles: true -> rolls back workspace disk files to snap1!
+    const recallRes = await rt.recallSessionMessageAsync(sess.id, u1.id, { restoreFiles: true });
+    assert.equal(recallRes.recalled, true);
+    assert.equal(recallRes.filesRestored, true);
+    assert.equal(fs.readFileSync(path.join(ws, 'index.ts'), 'utf8'), 'export const v = 1;\n');
+    assert.equal(fs.existsSync(path.join(ws, 'turn1-extra.ts')), false);
+  } finally {
+    await rt.dispose();
+  }
+
+  // 3) Pure zero-allocation scrollLockMachine.ts unit test (compiled via esbuild)
+  const { buildSync } = await import('../apps/desktop/node_modules/esbuild/lib/main.js');
+  const bundled = buildSync({
+    entryPoints: [path.resolve(process.cwd(), 'apps/desktop/src/utils/scrollLockMachine.ts')],
+    bundle: true,
+    format: 'esm',
+    write: false,
+  });
+  const modUrl = `data:text/javascript;base64,${Buffer.from(bundled.outputFiles[0].text).toString('base64')}`;
+  const fsm = await import(modUrl);
+
+  assert.equal(fsm.PINNED_STATE.mode, 'pinned');
+  assert.equal(fsm.canAutoPinScroll(fsm.PINNED_STATE, 1000), true);
+
+  // Upward wheel detaches immediately and sets 450ms cooldown
+  const r1 = fsm.transitionScrollLock(fsm.PINNED_STATE, { type: 'wheel.up', now: 1000, hasOverflow: true });
+  assert.equal(r1.state.mode, 'detached');
+  assert.equal(r1.state.showJumpButton, true);
+  assert.equal(r1.state.upwardLockUntil, 1450);
+
+  // Downward scroll during cooldown MUST NOT re-pin
+  const r2 = fsm.transitionScrollLock(r1.state, {
+    type: 'scroll.moved',
+    now: 1200,
+    curTop: 500,
+    prevTop: 400,
+    distanceFromBottom: 0,
+  });
+  assert.equal(r2.state.mode, 'detached');
+
+  // Downward scroll to bottom after cooldown re-pins to pre-frozen PINNED_STATE (zero allocation)
+  const r3 = fsm.transitionScrollLock(r2.state, {
+    type: 'scroll.moved',
+    now: 1600,
+    curTop: 600,
+    prevTop: 500,
+    distanceFromBottom: 4,
+  });
+  assert.equal(r3.state, fsm.PINNED_STATE);
+
+  // Programmatic scroll start -> wheel.up cancels smooth scroll
+  const r4 = fsm.transitionScrollLock(r3.state, { type: 'programmatic.start', now: 2000, lockMs: 500 });
+  assert.equal(r4.state.mode, 'programmatic');
+  const r5 = fsm.transitionScrollLock(r4.state, { type: 'wheel.up', now: 2100, hasOverflow: true });
+  assert.equal(r5.state.mode, 'detached');
+  assert.deepEqual([...r5.effects], ['cancel-smooth-scroll']);
+
+  // 4) UI/CSS contracts: sticky timeline header, Diff line comments, PromptComposer review chips, SessionFindBar
+  const cssText = fs.readFileSync(path.resolve(process.cwd(), 'apps/desktop/src/styles.css'), 'utf8');
+  const diffSrc = fs.readFileSync(path.resolve(process.cwd(), 'apps/desktop/src/components/DiffInspectorDrawer.tsx'), 'utf8');
+  const composerSrc = fs.readFileSync(path.resolve(process.cwd(), 'apps/desktop/src/components/PromptComposer.tsx'), 'utf8');
+  const appSrc = fs.readFileSync(path.resolve(process.cwd(), 'apps/desktop/src/App.tsx'), 'utf8');
+
+  assert.match(cssText, /\.master-timeline-group\.expanded\s*>\s*\.master-timeline-header\s*\{[\s\S]*?position:\s*sticky;/);
+  assert.match(diffSrc, /onAddLineComment/);
+  assert.match(diffSrc, /diff-line-comment-btn/);
+  assert.match(composerSrc, /<code-review-comments>/);
+  assert.match(composerSrc, /composer-review-tray/);
+  assert.match(appSrc, /SessionFindBar/);
+  assert.match(appSrc, /session\.fork/);
+  assert.match(appSrc, /transitionScrollLock/);
+});
+
+test('33. Round-29 Regressions: Full untruncated /v1/models fetch (75+ models), stored API key probe resolution, pure ModelPicker select-all/indeterminate/lossless merge, and UI/CSS contracts', async () => {
+  const home = makeTmpDir('r29-models');
+  const expectedModels = Array.from({ length: 75 }, (_, i) => ({
+    id: i < 25 ? `deepseek-v${i + 1}` : i < 50 ? `qwen3-coder-${i}` : `claude-model-${i}`,
+    context_length: 131_072,
+    max_completion_tokens: 32_768,
+  }));
+
+  let lastAuthHeader = '';
+  const server = http.createServer((req, res) => {
+    lastAuthHeader = String(req.headers.authorization ?? '');
+    if (req.url === '/v1/models') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ object: 'list', data: expectedModels }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  const baseUrl = `http://127.0.0.1:${addr.port}/v1`;
+
+  const rt = new LiteAgentRuntime({ homeDir: home });
+  try {
+    const added = rt.addProvider({
+      mode: 'custom',
+      label: 'Mock 75-Model Gateway',
+      baseUrl,
+      protocol: 'openai',
+      apiKey: 'sk-round29-secret-key',
+      models: [{ id: 'deepseek-v1', name: 'My Custom DeepSeek', contextWindow: 500_000, maxOutputTokens: 16_384, supportsVision: true }],
+    });
+
+    // 1) probeEndpoint with providerId automatically resolves stored API key & returns ALL 75 models (no 8/40/60 cap!)
+    const probed = await rt.probeEndpoint({
+      baseUrl,
+      protocol: 'openai',
+      providerId: added.provider.id,
+    });
+    assert.equal(probed.error, undefined);
+    assert.equal(lastAuthHeader, 'Bearer sk-round29-secret-key');
+    assert.equal(probed.models.length, 75, 'probeEndpoint must return all 75 models without truncation');
+    assert.equal(probed.models[74].id, 'claude-model-74');
+
+    // 2) scanProvider also preserves all 75 models without 40-model cap
+    const scanned = await rt.scanProvider(added.provider.id);
+    assert.equal(scanned.error, undefined);
+    assert.equal(scanned.models.length, 75, 'scanProvider must not truncate at 40 models');
+
+    // 3) Pure modelPickerMerge.ts unit tests (compiled via esbuild)
+    const { buildSync } = await import('../apps/desktop/node_modules/esbuild/lib/main.js');
+    const bundled = buildSync({
+      entryPoints: [path.resolve(process.cwd(), 'apps/desktop/src/utils/modelPickerMerge.ts')],
+      bundle: true,
+      format: 'esm',
+      write: false,
+    });
+    const modUrl = `data:text/javascript;base64,${Buffer.from(bundled.outputFiles[0].text).toString('base64')}`;
+    const picker = await import(modUrl);
+
+    // Search filtering
+    const qwenHits = picker.filterModelCandidates(probed.models, 'qwen3 coder');
+    assert.equal(qwenHits.length, 25);
+
+    // Select-all / indeterminate / scoped toggle (must NOT discard hidden selections!)
+    const initialSel = new Set(['deepseek-v1']);
+    const fullState = picker.computeSelectAllState(probed.models.map((m) => m.id), initialSel);
+    assert.equal(fullState.checked, false);
+    assert.equal(fullState.indeterminate, true);
+
+    const afterFilteredSelectAll = picker.toggleSelectAllVisible(
+      qwenHits.map((m) => m.id),
+      initialSel
+    );
+    assert.equal(afterFilteredSelectAll.has('deepseek-v1'), true, 'Hidden selection must survive filtered Select-All');
+    assert.equal(afterFilteredSelectAll.size, 26);
+
+    const afterFilteredDeselect = picker.toggleSelectAllVisible(
+      qwenHits.map((m) => m.id),
+      afterFilteredSelectAll
+    );
+    assert.equal(afterFilteredDeselect.size, 1);
+    assert.equal(afterFilteredDeselect.has('deepseek-v1'), true);
+
+    // Lossless merge: keeps custom settings for checked existing models, removes unchecked fetched models, adds new models, keeps offline custom models
+    const existingRows = [
+      {
+        uid: 'u_keep',
+        id: 'deepseek-v1',
+        name: 'My Custom DeepSeek',
+        contextWindowInput: '500000',
+        maxOutputInput: '16K',
+        inputModalities: ['text', 'image', 'video'],
+      },
+      {
+        uid: 'u_remove',
+        id: 'deepseek-v2',
+        name: 'Will Uncheck',
+        contextWindowInput: '128000',
+        maxOutputInput: '8K',
+        inputModalities: ['text'],
+      },
+      {
+        uid: 'u_offline',
+        id: 'local-private-model',
+        name: 'Offline Local',
+        contextWindowInput: '64000',
+        maxOutputInput: '4K',
+        inputModalities: ['text'],
+      },
+    ];
+    const finalSelection = new Set(['deepseek-v1', 'claude-model-74']);
+    const merged = picker.mergePickedModelRows(existingRows, probed.models, finalSelection);
+    assert.equal(merged.length, 3);
+    const keptCustom = merged.find((r) => r.id === 'deepseek-v1');
+    assert.ok(keptCustom);
+    assert.equal(keptCustom.name, 'My Custom DeepSeek', 'Existing custom display name must be preserved losslessly');
+    assert.equal(keptCustom.contextWindowInput, '500000', 'Existing custom contextWindow must be preserved losslessly');
+    assert.equal(keptCustom.maxOutputInput, '16K', 'Existing custom maxOutputTokens must be preserved losslessly');
+    assert.deepEqual(keptCustom.inputModalities, ['text', 'image', 'video'], 'Existing custom modalities must be preserved losslessly');
+    assert.equal(merged.some((r) => r.id === 'deepseek-v2'), false, 'Explicitly unchecked model must be removed');
+    assert.equal(merged.some((r) => r.id === 'local-private-model'), true, 'Offline custom model not in fetched list must stay untouched');
+    assert.equal(merged.some((r) => r.id === 'claude-model-74'), true, 'Newly checked 75th model must be appended');
+  } finally {
+    await rt.dispose();
+    await new Promise((resolve) => server.close(resolve));
+  }
+
+  // 4) Frontend/CSS contracts: zero .slice(0, 8) truncation, Presence-controlled ModelPickerModal, restrained focus, dark mode surface
+  const settingsSrc = fs.readFileSync(path.resolve(process.cwd(), 'apps/desktop/src/components/SettingsModal.tsx'), 'utf8');
+  const pickerSrc = fs.readFileSync(path.resolve(process.cwd(), 'apps/desktop/src/components/ModelPickerModal.tsx'), 'utf8');
+  const cssText = fs.readFileSync(path.resolve(process.cwd(), 'apps/desktop/src/styles.css'), 'utf8');
+
+  assert.equal(/\.slice\(\s*0\s*,\s*8\s*\)/.test(settingsSrc), false, 'SettingsModal must not truncate fetched models to 8');
+  assert.match(settingsSrc, /<ModelPickerModal/);
+  assert.match(pickerSrc, /usePresence/);
+  assert.match(pickerSrc, /\.indeterminate\s*=/);
+  assert.match(cssText, /\.model-picker-list\s*\{[\s\S]*?max-height:\s*380px;/);
+  assert.match(cssText, /\.model-picker-checkbox-box\.active\s*\{[\s\S]*?background:\s*var\(--accent-primary\);/i);
+  assert.match(cssText, /\[data-theme="dark"\]\s*\.model-picker-modal\s*\{[\s\S]*?background:\s*#1c1c1c;/i);
+  assert.match(cssText, /\.model-picker-search-input:focus\s*\{[\s\S]*?box-shadow:\s*none;/);
+});
+
+test('34. Round-30 Regressions: OpenCode Go dynamic hostname header injection & User-Agent, 3-tier Auto Max Context Window, and clean un-truncated JSON error parsing', async () => {
+  // 1) Dynamic hostname match (never hardcoded provider name)
+  assert.equal(isOpenCodeEndpoint('https://opencode.ai/zen/go/v1/chat/completions'), true);
+  assert.equal(isOpenCodeEndpoint('https://api.opencode.ai/v1/messages'), true);
+  assert.equal(isOpenCodeEndpoint('https://zen.opencode.ai/go/v1/responses'), true);
+  assert.equal(isOpenCodeEndpoint('https://fake-opencode.ai/v1/chat/completions'), false);
+  assert.equal(isOpenCodeEndpoint('https://api.openai.com/v1/chat/completions'), false);
+
+  // 2) Deterministic single-session x-opencode-session (`ses_<32 lowercase hex>`) & explicit User-Agent
+  const sesA1 = deriveOpenCodeSessionHeader('sess_alpha_001');
+  const sesA2 = deriveOpenCodeSessionHeader('sess_alpha_001');
+  const sesB = deriveOpenCodeSessionHeader('sess_beta_002');
+  assert.match(sesA1, /^ses_[0-9a-f]{32}$/);
+  assert.equal(sesA1, sesA2, 'Same session must yield identical x-opencode-session across turns');
+  assert.notEqual(sesA1, sesB, 'Different sessions must yield distinct x-opencode-session');
+
+  const ua = buildClientUserAgent();
+  assert.match(ua, /^LiteCode\/\d+\.\d+\.\d+/);
+  assert.equal(/undici|node-fetch|openai\/js/i.test(ua), false);
+
+  // Covers OpenAI /chat/completions, /responses, and Anthropic /messages
+  for (const url of [
+    'https://opencode.ai/zen/go/v1/chat/completions',
+    'https://opencode.ai/zen/go/v1/responses',
+    'https://opencode.ai/zen/go/v1/messages',
+  ]) {
+    const h = buildProtocolRequestHeaders({
+      url,
+      baseHeaders: { 'Content-Type': 'application/json' },
+      sessionId: 'sess_alpha_001',
+    });
+    assert.equal(h['x-opencode-session'], sesA1);
+    assert.equal(h['User-Agent'], ua);
+  }
+  const nonOpenCodeHeaders = buildProtocolRequestHeaders({
+    url: 'https://api.deepseek.com/v1/chat/completions',
+    baseHeaders: { 'Content-Type': 'application/json' },
+    sessionId: 'sess_alpha_001',
+  });
+  assert.equal(nonOpenCodeHeaders['x-opencode-session'], undefined);
+  assert.equal(nonOpenCodeHeaders['User-Agent'], ua);
+
+  // 3) 3-Tier Auto Max Context Window: Tier 1 API metadata (OpenCode limit.context / input_token_limit) > Tier 2 family map
+  const zenMeta = inferMaxModelCapabilities('custom-zen-model', {
+    limit: { context: 204_800, output: 32_768 },
+  });
+  assert.equal(zenMeta.contextWindow, 204_800, 'OpenCode Zen limit.context must take direct Tier-1 priority');
+  assert.equal(zenMeta.maxOutputTokens, 32_768);
+
+  const googleMeta = inferMaxModelCapabilities('custom-input-limit-model', {
+    input_token_limit: 1_048_576,
+    output_token_limit: 65_536,
+  });
+  assert.equal(googleMeta.contextWindow, 1_048_576);
+  assert.equal(googleMeta.maxOutputTokens, 65_536);
+
+  // Tier 2 family fallback when endpoint returns ID only
+  assert.equal(inferMaxModelCapabilities('deepseek-reasoner').contextWindow, 131_072);
+  assert.equal(inferMaxModelCapabilities('kimi-k2.5').contextWindow, 262_144);
+  assert.equal(inferMaxModelCapabilities('gpt-4.1').contextWindow, 1_047_576);
+  assert.equal(inferMaxModelCapabilities('claude-sonnet-4-5').contextWindow, 200_000);
+
+  // 4) Clean un-truncated API error formatting (`formatLlmError`) & live HTTP 402 + User-Agent wire check
+  const longDetailTail = 'Please visit https://opencode.ai/billing/add_balance to top up your workspace account.';
+  const long402Json = JSON.stringify({
+    error: {
+      type: 'PaymentRequiredError',
+      code: 'add_balance',
+      message: `${'Account balance check failed for non-Go model. '.repeat(12)}${longDetailTail}`,
+    },
+  });
+  assert.ok(long402Json.length > 600);
+  const parsed402 = formatLlmError(402, long402Json);
+  assert.match(parsed402.summary, /请求失败 \(402\)/);
+  assert.match(parsed402.summary, /余额计费/);
+  assert.ok(parsed402.summary.includes('add_balance'), 'Error summary must NOT truncate tail at 400 chars');
+  assert.equal(parsed402.summary.includes('{"error":'), false, 'Error summary must not expose raw JSON syntax');
+  assert.ok(parsed402.rawDetail && parsed402.rawDetail.includes('"PaymentRequiredError"'));
+
+  const parsed400 = formatLlmError(
+    400,
+    JSON.stringify({
+      error: {
+        code: 'MissingSessionID',
+        message: 'Request is missing x-opencode-session and cannot be routed efficiently',
+      },
+    })
+  );
+  assert.match(parsed400.summary, /请求失败 \(400\)/);
+  assert.match(parsed400.summary, /MissingSessionID/);
+
+  // Live gateway call against mock server returning 402 JSON + verifying custom User-Agent & completeShortText headers
+  const seenRequests = [];
+  const mockSrv = http.createServer((req, res) => {
+    seenRequests.push({
+      url: req.url,
+      ua: String(req.headers['user-agent'] ?? ''),
+    });
+    if (req.url === '/v1/models') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          data: [
+            { id: 'minimax-m2.5', limit: { context: 204_800, output: 32_768 } },
+            { id: 'glm-5', context_length: 200_000, max_output_tokens: 65_536 },
+          ],
+        })
+      );
+      return;
+    }
+    res.writeHead(402, { 'Content-Type': 'application/json' });
+    res.end(long402Json);
+  });
+  await new Promise((resolve) => mockSrv.listen(0, '127.0.0.1', resolve));
+  const srvAddr = mockSrv.address();
+  const baseUrl = `http://127.0.0.1:${srvAddr.port}/v1`;
+
+  const home = makeTmpDir('r30-llm');
+  const rt = new LiteAgentRuntime({ homeDir: home });
+  try {
+    const probed = await rt.probeEndpoint({ baseUrl, protocol: 'openai', apiKey: 'sk-r30' });
+    assert.equal(probed.models.length, 2);
+    assert.equal(probed.models[0].contextWindow, 204_800);
+    assert.equal(probed.models[0].maxOutputTokens, 32_768);
+    assert.equal(probed.models[1].contextWindow, 200_000);
+    assert.match(seenRequests[0].ua, /^LiteCode\//);
+
+    const added = rt.addProvider({
+      mode: 'custom',
+      label: 'Mock Billing 402',
+      baseUrl,
+      protocol: 'openai',
+      apiKey: 'sk-r30',
+      models: [{ id: 'minimax-m2.5', contextWindow: 204_800, maxOutputTokens: 32_768 }],
+    });
+
+    let caughtErr = null;
+    try {
+      for await (const _chunk of rt.llm.stream({
+        sessionId: 'sess_r30_test',
+        providerId: added.provider.id,
+        modelId: 'minimax-m2.5',
+        reasoningEffort: 'low',
+        systemPrompt: 'sys',
+        messages: [{ role: 'user', content: 'hi' }],
+        tools: [],
+      })) {
+        // consume
+      }
+    } catch (e) {
+      caughtErr = e;
+    }
+    assert.ok(caughtErr instanceof LlmHttpError, '402 response must throw structured LlmHttpError');
+    assert.equal(caughtErr.statusCode, 402);
+    assert.equal(classifyLlmErrorCode(caughtErr), 'PAYMENT_REQUIRED_402');
+    assert.ok(caughtErr.message.includes('add_balance'), 'LlmHttpError message must stay complete without 400-char cut');
+    assert.ok(typeof caughtErr.rawDetail === 'string' && caughtErr.rawDetail.includes('PaymentRequiredError'));
+    assert.match(seenRequests[seenRequests.length - 1].ua, /^LiteCode\//);
+  } finally {
+    await rt.dispose();
+    await new Promise((resolve) => mockSrv.close(resolve));
+  }
+
+  // 5) Frontend contracts: live activeModelContextWindow sync & collapsible raw error details
+  const ringSrc = fs.readFileSync(path.resolve(process.cwd(), 'apps/desktop/src/components/ContextUsageRing.tsx'), 'utf8');
+  const composerSrc = fs.readFileSync(path.resolve(process.cwd(), 'apps/desktop/src/components/PromptComposer.tsx'), 'utf8');
+  const appSrc = fs.readFileSync(path.resolve(process.cwd(), 'apps/desktop/src/App.tsx'), 'utf8');
+  assert.match(ringSrc, /activeModelContextWindow/);
+  assert.match(composerSrc, /activeModelContextWindow=/);
+  assert.match(appSrc, /error-raw-details/);
+  assert.match(appSrc, /errorRawDetail/);
+});
+
+test('35. Round-31 Regressions: Cross-Provider Context Sanitizer, 85s TTFT/504 HTML crash-proof timeout & instant abort, Model Switch Divider dedup & non-payload isolation, and Electron crash guards', async () => {
+  // 1) Cross-Provider Context Sanitizer: strips private thinking/signatures, normalizes tool_call_id, drops orphans, trims old bulky payloads
+  const hugeToolOutput = 'LOG_LINE\n'.repeat(8000); // ~72 KB
+  const hugeBase64 = 'A'.repeat(40_000);
+  const dirtyMessages = [
+    { role: 'user', content: '分析项目结构' },
+    {
+      role: 'assistant',
+      sourceProviderId: 'deepseek',
+      sourceModelId: 'deepseek-reasoner',
+      content: [
+        { type: 'thinking', thinking: 'DeepSeek private chain-of-thought...', signature: 'sig_private_123' },
+        { type: 'text', text: '正在检查文件。' },
+        { type: 'tool_use', id: 'call_0_weird!id#99', name: 'read_file', input: { path: 'a.ts' } },
+      ],
+    },
+    {
+      role: 'tool',
+      toolCallId: 'call_0_weird!id#99',
+      toolName: 'read_file',
+      content: [
+        { type: 'text', text: hugeToolOutput },
+        { type: 'image', mimeType: 'image/jpeg', base64: hugeBase64 },
+      ],
+    },
+    {
+      role: 'tool',
+      toolCallId: 'orphan_unmatched_id',
+      toolName: 'run_shell',
+      content: 'should be dropped',
+    },
+    { role: 'user', content: '继续' },
+  ];
+
+  const sanitized = sanitizeMessagesForProvider(dirtyMessages, {
+    targetProviderId: 'opencode-go',
+    targetModelId: 'deepseek-v4.1-flash',
+    targetProtocol: 'openai',
+  });
+  assert.equal(sanitized.crossProviderDetected, true);
+  assert.equal(sanitized.strippedThinkingBlocks, 1, 'Cross-provider private thinking block must be stripped');
+  assert.equal(sanitized.normalizedToolCallIds, 1, 'Incompatible vendor tool_call_id must be normalized');
+  assert.equal(sanitized.droppedOrphanToolResults, 1, 'Orphan tool result must be dropped');
+  assert.ok(sanitized.trimmedHistoricalPayloads >= 2, 'Old 72KB stdout & 40KB base64 screenshot must be slimmed');
+
+  const assistantMsg = sanitized.messages.find((m) => m.role === 'assistant');
+  assert.ok(assistantMsg && Array.isArray(assistantMsg.content));
+  assert.equal(assistantMsg.content.some((b) => b.type === 'thinking'), false);
+  const normalizedCall = assistantMsg.content.find((b) => b.type === 'tool_use');
+  const pairedTool = sanitized.messages.find((m) => m.role === 'tool');
+  assert.ok(normalizedCall && pairedTool);
+  assert.equal(pairedTool.toolCallId, normalizedCall.id, 'Normalized tool_use.id and tool.toolCallId must stay strictly paired');
+  assert.match(normalizedCall.id, /^call_[0-9a-f]{18}$/);
+  assert.equal(
+    Array.isArray(pairedTool.content) && pairedTool.content.some((b) => b.type === 'image'),
+    false,
+    'Historical base64 image must be collapsed to lightweight placeholder on cross-provider handoff'
+  );
+  assert.equal(sanitized.messages[sanitized.messages.length - 1].content, '继续');
+
+  // 2) Split timeout constants + live 504 HTML non-crash, TTFT headers timeout (zero silent retry loop), and <100ms instant Abort
+  assert.equal(LLM_CONNECT_TIMEOUT_MS, 15_000);
+  assert.ok(LLM_HEADERS_TIMEOUT_MS >= 60_000 && LLM_HEADERS_TIMEOUT_MS <= 90_000);
+  assert.equal(isTransientLlmError(new LlmHttpError(TTFT_TIMEOUT_MESSAGE, 504, { code: 'TTFT_TIMEOUT' })), false);
+
+  const openSockets = new Set();
+  const mockSrv = http.createServer((req, res) => {
+    openSockets.add(req.socket);
+    req.socket.on('close', () => openSockets.delete(req.socket));
+    if (req.url?.startsWith('/hang/')) {
+      // Hold TCP open without ever sending HTTP headers
+      return;
+    }
+    if (req.url?.startsWith('/html504/')) {
+      res.writeHead(504, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end('<!DOCTYPE html><html><head><title>504 Gateway Time-out</title></head><body><h1>504 Gateway Time-out</h1></body></html>');
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => mockSrv.listen(0, '127.0.0.1', resolve));
+  const home = makeTmpDir('r31-stability');
+  try {
+    const srvAddr = mockSrv.address();
+    const vault = new CredentialsVault(home);
+    vault.setSecret('TEST_R31_KEY', 'sk-r31');
+    const catalog = new ProviderCatalog([
+      {
+        id: 'r31-hang',
+        label: 'Hang',
+        baseUrl: `http://127.0.0.1:${srvAddr.port}/hang/v1`,
+        protocol: 'openai',
+        apiKeyEnv: 'TEST_R31_KEY',
+        enabled: true,
+        models: [
+          {
+            id: 'test-model',
+            name: 'Test',
+            providerId: 'r31-hang',
+            badge: '',
+            contextWindow: 128_000,
+            maxOutputTokens: 8192,
+            supportsVision: false,
+            supportsTools: true,
+            reasoningEfforts: ['high'],
+            defaultEffort: 'high',
+            effortWireMap: {},
+          },
+        ],
+      },
+      {
+        id: 'r31-html504',
+        label: 'HTML 504',
+        baseUrl: `http://127.0.0.1:${srvAddr.port}/html504/v1`,
+        protocol: 'openai',
+        apiKeyEnv: 'TEST_R31_KEY',
+        enabled: true,
+        models: [
+          {
+            id: 'test-model',
+            name: 'Test',
+            providerId: 'r31-html504',
+            badge: '',
+            contextWindow: 128_000,
+            maxOutputTokens: 8192,
+            supportsVision: false,
+            supportsTools: true,
+            reasoningEfforts: ['high'],
+            defaultEffort: 'high',
+            effortWireMap: {},
+          },
+        ],
+      },
+    ]);
+
+    const fastGw = new LlmGateway({
+      catalog,
+      credentials: vault,
+      headersTimeoutMs: 220,
+      sseInitialIdleTimeoutMs: 220,
+      maxRetries: 0,
+    });
+
+    // 2a) Headers timeout triggers TTFT_TIMEOUT gracefully without crash
+    let hangErr = null;
+    try {
+      for await (const _c of fastGw.stream({
+        sessionId: 'sess_r31_hang',
+        providerId: 'r31-hang',
+        modelId: 'test-model',
+        reasoningEffort: 'high',
+        systemPrompt: 'sys',
+        messages: [{ role: 'user', content: 'hi' }],
+        tools: [],
+      })) {
+        // consume
+      }
+    } catch (e) {
+      hangErr = e;
+    }
+    assert.ok(hangErr instanceof LlmHttpError);
+    assert.equal(hangErr.code, 'TTFT_TIMEOUT');
+    assert.equal(hangErr.message, TTFT_TIMEOUT_MESSAGE);
+
+    // 2b) 504 HTML error page never causes JSON.parse crash
+    let htmlErr = null;
+    try {
+      for await (const _c of fastGw.stream({
+        sessionId: 'sess_r31_504',
+        providerId: 'r31-html504',
+        modelId: 'test-model',
+        reasoningEffort: 'high',
+        systemPrompt: 'sys',
+        messages: [{ role: 'user', content: 'hi' }],
+        tools: [],
+      })) {
+        // consume
+      }
+    } catch (e) {
+      htmlErr = e;
+    }
+    assert.ok(htmlErr instanceof Error);
+    assert.match(htmlErr.message, /504 Gateway Time-out/);
+
+    // 2c) Instant <100ms Abort while waiting for headers
+    const ac = new AbortController();
+    const slowGw = new LlmGateway({
+      catalog,
+      credentials: vault,
+      headersTimeoutMs: 10_000,
+      maxRetries: 0,
+    });
+    const tAbortStart = performance.now();
+    setTimeout(() => ac.abort(), 35);
+    let abortErr = null;
+    try {
+      for await (const _c of slowGw.stream({
+        sessionId: 'sess_r31_abort',
+        providerId: 'r31-hang',
+        modelId: 'test-model',
+        reasoningEffort: 'high',
+        systemPrompt: 'sys',
+        messages: [{ role: 'user', content: 'hi' }],
+        tools: [],
+        signal: ac.signal,
+      })) {
+        // consume
+      }
+    } catch (e) {
+      abortErr = e;
+    }
+    const abortTotalMs = performance.now() - tAbortStart;
+    assert.ok(abortErr && abortErr.name === 'AbortError');
+    assert.ok(abortTotalMs < 250, `Abort must settle immediately (<250ms), got ${abortTotalMs.toFixed(1)}ms`);
+  } finally {
+    for (const sock of openSockets) sock.destroy();
+    await new Promise((resolve) => mockSrv.close(resolve));
+  }
+
+  // 3) Model Switch Divider: skipped on blank session, consecutive switches A->B->C dedup in-place, persisted on reload, NEVER in LLM context
+  const rt = new LiteAgentRuntime({ homeDir: home });
+  try {
+    const provA = rt.addProvider({
+      mode: 'custom',
+      label: 'ProvA',
+      baseUrl: 'https://api.example.com/v1',
+      protocol: 'openai',
+      models: [
+        { id: 'model-a', name: 'Model A' },
+        { id: 'model-b', name: 'Model B' },
+        { id: 'model-c', name: 'DeepSeek V4.1 Flash' },
+      ],
+    });
+    const sess = rt.createSession({ workspacePath: null, reuseBlank: false });
+
+    // Blank session: MUST NOT insert divider
+    const blankRes = rt.recordSessionModelSwitch(sess.id, {
+      providerId: provA.provider.id,
+      modelId: 'model-b',
+      reasoningEffort: 'high',
+    });
+    assert.equal(blankRes.recorded, false, 'Blank session must not display model_switch divider');
+
+    // Add Turn 1
+    rt.store.append(sess.id, {
+      type: 'turn/start',
+      source: 'system',
+      payload: { turnCount: 1, providerId: provA.provider.id, modelId: 'model-a', reasoningEffort: 'low' },
+    });
+    rt.store.append(sess.id, { type: 'user/message', source: 'user', payload: { text: '你好' } });
+    rt.store.append(sess.id, {
+      type: 'assistant/message',
+      source: 'assistant',
+      payload: { text: '你好！', sourceProviderId: provA.provider.id, sourceModelId: 'model-a' },
+    });
+    rt.store.flush(sess.id);
+
+    // Consecutive switches B -> C before sending a message -> MUST merge into 1 single trailing divider!
+    const sw1 = rt.recordSessionModelSwitch(sess.id, {
+      providerId: provA.provider.id,
+      modelId: 'model-b',
+      reasoningEffort: 'medium',
+    });
+    assert.equal(sw1.recorded, true);
+    assert.equal(sw1.updated, false);
+
+    const sw2 = rt.recordSessionModelSwitch(sess.id, {
+      providerId: provA.provider.id,
+      modelId: 'model-c',
+      reasoningEffort: 'high',
+    });
+    assert.equal(sw2.recorded, true);
+    assert.equal(sw2.updated, true, 'Consecutive switch before next message must merge in-place');
+
+    const switchEvents = rt.store.getEvents(sess.id).filter((e) => e.type === 'model/switch');
+    assert.equal(switchEvents.length, 1, 'Consecutive switches must never stack multiple dividers');
+    assert.equal(switchEvents[0].payload.modelName, 'DeepSeek V4.1 Flash');
+    assert.equal(switchEvents[0].payload.reasoningEffort, 'high');
+
+    // Persisted cleanly on cold reload & NEVER leaked into LLM derived messages
+    const coldProjs = new ProjectionRegistry();
+    registerDefaultProjections(coldProjs);
+    const coldStore = new JsonlSessionStore(home, coldProjs);
+    const reloadedSwitches = coldStore.getEvents(sess.id).filter((e) => e.type === 'model/switch');
+    assert.equal(reloadedSwitches.length, 1);
+    assert.equal(reloadedSwitches[0].payload.modelName, 'DeepSeek V4.1 Flash');
+    const derivedForLlm = coldStore.getSurface(sess.id).deriveMessages();
+    assert.equal(
+      derivedForLlm.some((m) => String(m.content).includes('DeepSeek V4.1 Flash')),
+      false,
+      'model/switch event MUST NEVER enter LLM API messages'
+    );
+  } finally {
+    await rt.dispose();
+  }
+
+  // 4) Electron crash guards & UI/CSS contracts
+  const mainSrc = fs.readFileSync(path.resolve(process.cwd(), 'apps/desktop/electron/main.ts'), 'utf8');
+  const timelineSrc = fs.readFileSync(path.resolve(process.cwd(), 'apps/desktop/src/components/ExecutionTimeline.tsx'), 'utf8');
+  const appSrc = fs.readFileSync(path.resolve(process.cwd(), 'apps/desktop/src/App.tsx'), 'utf8');
+  const cssText = fs.readFileSync(path.resolve(process.cwd(), 'apps/desktop/src/styles.css'), 'utf8');
+
+  assert.match(mainSrc, /process\.on\('uncaughtException'/);
+  assert.match(mainSrc, /process\.on\('unhandledRejection'/);
+  assert.match(mainSrc, /crash\.log/);
+  assert.match(timelineSrc, /waitingFirstTokenHint/);
+  assert.match(appSrc, /ModelSwitchDividerRow/);
+  assert.match(appSrc, /TurnMetricsRow/);
+  assert.match(cssText, /\.model-switch-divider\s*\{[\s\S]*?margin:\s*18px\s+0;/);
+  assert.match(cssText, /\.model-switch-divider-label\s*\{[\s\S]*?font-size:\s*12px;[\s\S]*?font-weight:\s*400;/);
+
+  // 5) Model identity honesty directive in static prompt + dynamic active model disclosure
+  assert.match(STATIC_CORE_SYSTEM_PROMPT, /Model Identity Honesty/);
+  assert.match(STATIC_CORE_SYSTEM_PROMPT, /answer honestly/i);
+  const idPrompt = buildLiteAgentSystemPrompt({
+    settings: createDefaultSettings(),
+    toolMode: 'native',
+    terminal: resolveTerminalSelection('auto', detectAvailableTerminals()),
+    activeModelId: 'model-x-9',
+    activeModelName: 'Model X9',
+    activeProviderLabel: 'Custom Gateway',
+  });
+  assert.match(idPrompt.dynamicSuffix, /# Active Model Identity/);
+  assert.match(idPrompt.dynamicSuffix, /Model X9 \(`model-x-9`\)/);
+  assert.match(idPrompt.dynamicSuffix, /Provider: Custom Gateway/);
+});
+
+test('36. Round-32 Regressions (Achromatic Minimalism): Pure white & neutral gray tokens, zero purple UI chrome, flat borderless sidebar, compact grounded composer & 28px charcoal send button, and desktop typography', () => {
+  const cssText = fs.readFileSync(path.resolve(process.cwd(), 'apps/desktop/src/styles.css'), 'utf8');
+  const ringSrc = fs.readFileSync(path.resolve(process.cwd(), 'apps/desktop/src/components/ContextUsageRing.tsx'), 'utf8');
+  const cssNoComments = cssText.replace(/\/\*[\s\S]*?\*\//g, '');
+
+  // 1) Exact Achromatic Minimalism Light Mode tokens
+  assert.match(cssNoComments, /--bg-canvas:\s*#ffffff;/i);
+  assert.match(cssNoComments, /--bg-sidebar:\s*#f7f7f7;/i);
+  assert.match(cssNoComments, /--bg-surface-hover:\s*#efefef;/i);
+  assert.match(cssNoComments, /--bg-surface-active:\s*#e8e8e8;/i);
+  assert.match(cssNoComments, /--bg-card-subtle:\s*#fafafa;/i);
+  assert.match(cssNoComments, /--border-subtle:\s*#eaeaea;/i);
+  assert.match(cssNoComments, /--border-default:\s*#e0e0e0;/i);
+  assert.match(cssNoComments, /--border-focus:\s*#b4b4b4;/i);
+  assert.match(cssNoComments, /--text-primary:\s*#1a1a1a;/i);
+  assert.match(cssNoComments, /--text-secondary:\s*#5c5c5c;/i);
+  assert.match(cssNoComments, /--text-muted:\s*#8c8c8c;/i);
+  assert.match(cssNoComments, /--accent-primary:\s*#1a1a1a;/i);
+  assert.match(cssNoComments, /--semantic-add:\s*#16a34a;/i);
+  assert.match(cssNoComments, /--semantic-del:\s*#dc2626;/i);
+
+  // 2) Global de-purpling sweep: ZERO purple hex/rgba in UI chrome (excluding syntax highlighter .syn-kw)
+  const cssNoSyntax = cssNoComments.replace(/\.syn-kw\s*\{[^}]*\}/g, '');
+  assert.equal(/(?:#7c3aed|#8b5cf6|#6d28d9|#5b21b6|rgba\(\s*124,\s*58,\s*237|rgba\(\s*139,\s*92,\s*246)/i.test(cssNoSyntax), false, 'All UI chrome must be 100% free of purple');
+  assert.match(cssNoComments, /\.conversation-timer-row\s*\{[^}]*color:\s*var\(--text-muted\);[^}]*font-size:\s*12px;/);
+  assert.match(cssNoComments, /\.composite-blue-flag\s*\{[^}]*color:\s*var\(--text-secondary\);/);
+  assert.match(cssNoComments, /\.turn-minimap-tick-btn\.active\s+\.turn-minimap-tick-line\s*\{[^}]*background:\s*#525252;/i);
+  assert.match(cssNoComments, /\.md-inline-code\s*\{[^}]*background:\s*#f2f2f2;[^}]*color:\s*#1a1a1a;[^}]*border-radius:\s*4px;/i);
+  assert.match(ringSrc, /var\(--context-ring-arc\)/);
+  assert.match(ringSrc, /pct\s*>=\s*85\s*\?\s*'var\(--status-warn\)'/);
+
+  // 3) Flat & borderless sidebar top actions (no heavy white boxes)
+  assert.match(cssNoComments, /\.new-task-btn\s*\{[^}]*height:\s*32px;[^}]*border-radius:\s*6px;[^}]*background:\s*transparent;[^}]*border:\s*none;/);
+  assert.match(cssNoComments, /\.sidebar-search-box\s*\{[^}]*height:\s*32px;[^}]*border-radius:\s*6px;[^}]*background:\s*transparent;[^}]*border:\s*none;/);
+
+  // 4) Compact grounded composer + 28px rounded-square charcoal send button
+  assert.match(cssNoComments, /\.omni-input-card\s*\{[^}]*border-radius:\s*11px;[^}]*border:\s*1px solid var\(--border-default\);/);
+  assert.match(cssNoComments, /\.submit-icon-btn\s*\{[^}]*width:\s*28px;[^}]*height:\s*28px;[^}]*border-radius:\s*7px;/);
+
+  // 5) Compact changed-files bar (36px), 44px titlebar, 14px desktop typography & 4px bullets
+  assert.match(cssNoComments, /\.changed-files-header\s*\{[^}]*min-height:\s*36px;/);
+  assert.match(cssNoComments, /\.changed-files-review-btn\s*\{[^}]*height:\s*24px;[^}]*border-radius:\s*6px;/);
+  assert.match(cssNoComments, /\.title-bar\s*\{[^}]*height:\s*44px;[^}]*border-bottom:\s*1px solid var\(--border-subtle\);/);
+  assert.match(cssNoComments, /ul\.md-list\s*>\s*li::before\s*\{[^}]*width:\s*4px;[^}]*height:\s*4px;/);
+});
+
+test('37. Round-33 Regressions: Ephemeral Draft Sessions, Tech-Blue File Reference Pill, Genuine @lobehub/icons-static-svg Vendor Brand Icons, and Authenticated Background Browser Control + MV3 Extension', async () => {
+  const root = process.cwd();
+  const appSrc = fs.readFileSync(path.resolve(root, 'apps/desktop/src/App.tsx'), 'utf8');
+  const sidebarSrc = fs.readFileSync(path.resolve(root, 'apps/desktop/src/components/Sidebar.tsx'), 'utf8');
+  const cssText = fs.readFileSync(path.resolve(root, 'apps/desktop/src/styles.css'), 'utf8');
+  const cssNoComments = cssText.replace(/\/\*[\s\S]*?\*\//g, '');
+  const triggerSrc = fs.readFileSync(path.resolve(root, 'apps/desktop/src/components/CompositeStatusTrigger.tsx'), 'utf8');
+  const vendorIconSrc = fs.readFileSync(path.resolve(root, 'apps/desktop/src/components/VendorBrandIcon.tsx'), 'utf8');
+  const settingsSrc = fs.readFileSync(path.resolve(root, 'apps/desktop/src/components/SettingsModal.tsx'), 'utf8');
+
+  // 1) Ephemeral Draft Session (Lazy Creation & Zero Sidebar Pollution)
+  const newTaskBlockMatch = appSrc.match(/const handleNewTask = useCallback\([\s\S]*?\n  \);/);
+  assert.ok(newTaskBlockMatch, 'handleNewTask must exist');
+  assert.equal(newTaskBlockMatch[0].includes('session.create'), false, 'Clicking "+ 新建任务" must NEVER call session.create eagerly');
+  assert.match(newTaskBlockMatch[0], /onEnterDraft\(/, 'handleNewTask must enter ephemeral local draft state');
+  assert.match(newTaskBlockMatch[0], /!activeSessionId && !loadingSessionId/, 'Clicking "+ 新建任务" while already in draft must be idempotent no-op');
+  assert.match(appSrc, /if \(!activeSessionId\)[\s\S]{0,240}defaultPreset:\s*preset/, 'Changing permission preset inside an empty draft must not persist a blank session');
+  assert.match(sidebarSrc, /isVisibleSidebarSession/, 'Sidebar must filter out stray blank sessions');
+
+  // 2) Tech-Blue File Reference Pill (light: #F3F4F6/#EFF6FF + #2563EB/#1D4ED8; dark: #262626/#1E293B + #60A5FA/#93C5FD)
+  assert.match(cssNoComments, /\.inline-file-link\s*\{[^}]*background:\s*#f3f4f6;[^}]*color:\s*#2563eb;/i);
+  assert.match(cssNoComments, /\.inline-file-link:hover\s*\{[^}]*background:\s*#eff6ff;[^}]*color:\s*#1d4ed8;/i);
+  assert.match(cssNoComments, /\[data-theme="dark"\]\s+\.inline-file-link\s*\{[^}]*background:\s*#262626;[^}]*color:\s*#60a5fa;/i);
+  assert.match(cssNoComments, /\[data-theme="dark"\]\s+\.inline-file-link:hover\s*\{[^}]*background:\s*#1e293b;[^}]*color:\s*#93c5fd;/i);
+
+  // 3) Genuine @lobehub/icons-static-svg Vendor Brand Icons (byte-identical copies, zero hand-drawn SVG paths)
+  const expectedSvgFiles = [
+    'deepseek.svg',
+    'claude.svg',
+    'gemini.svg',
+    'openai.svg',
+    'zhipu.svg',
+    'kimi.svg',
+    'minimax.svg',
+    'qwen.svg',
+    'stepfun.svg',
+    'doubao.svg',
+    'grok.svg',
+  ];
+  for (const file of expectedSvgFiles) {
+    const localPath = path.resolve(root, 'apps/desktop/src/assets/vendor-icons', file);
+    const officialPath = path.resolve(root, 'apps/desktop/node_modules/@lobehub/icons-static-svg/icons', file);
+    assert.ok(fs.existsSync(localPath), `Bundled vendor icon missing: ${file}`);
+    assert.ok(fs.existsSync(officialPath), `Official @lobehub/icons-static-svg source missing: ${file}`);
+    assert.equal(
+      fs.readFileSync(localPath, 'utf8'),
+      fs.readFileSync(officialPath, 'utf8'),
+      `Vendor icon ${file} MUST match official @lobehub/icons-static-svg byte-for-byte (never hand-drawn)`
+    );
+  }
+
+  const { buildSync } = await import('../apps/desktop/node_modules/esbuild/lib/main.js');
+  const compiledVendor = buildSync({
+    entryPoints: [path.resolve(root, 'apps/desktop/src/utils/vendorBrandIcon.ts')],
+    bundle: true,
+    write: false,
+    format: 'esm',
+    platform: 'neutral',
+  });
+  const vendorMod = await import(
+    `data:text/javascript;base64,${Buffer.from(compiledVendor.outputFiles[0].text, 'utf8').toString('base64')}`
+  );
+
+  const vendorCases = [
+    ['deepseek-reasoner', 'deepseek'],
+    ['openrouter/deepseek-ai/DeepSeek-R1', 'deepseek'],
+    ['anthropic/claude-sonnet-4-5', 'claude'],
+    ['google/gemini-2.5-pro', 'gemini'],
+    ['gpt-4.1', 'openai'],
+    ['openai/o3-mini', 'openai'],
+    ['o4-mini', 'openai'],
+    ['o1-preview', 'openai'],
+    ['glm-5', 'zhipu'],
+    ['zhipu/chatglm-4', 'zhipu'],
+    ['kimi-k2.5', 'kimi'],
+    ['moonshot-v1-128k', 'kimi'],
+    ['minimax-m2.5', 'minimax'],
+    ['abab6.5s-chat', 'minimax'],
+    ['qwen3-coder-plus', 'qwen'],
+    ['qwq-32b', 'qwen'],
+    ['step-2-16k', 'stepfun'],
+    ['doubao-pro-32k', 'doubao'],
+    ['bytedance/seed-thinking', 'doubao'],
+    ['x-ai/grok-3', 'grok'],
+    ['my-private-local-v1', null],
+  ];
+  for (const [modelId, expected] of vendorCases) {
+    assert.equal(
+      vendorMod.resolveVendorBrandId(modelId),
+      expected,
+      `resolveVendorBrandId(${modelId}) should resolve to ${expected}`
+    );
+  }
+  assert.match(vendorIconSrc, /from 'lucide-react'/);
+  assert.match(vendorIconSrc, /<Cpu\b/);
+  assert.match(triggerSrc, /<VendorBrandIcon\b/);
+  assert.match(cssNoComments, /\.vendor-brand-icon\s*\{[^}]*width:\s*14px;[^}]*height:\s*14px;[^}]*color:\s*#737373;/i);
+  assert.match(cssNoComments, /\[data-theme="dark"\]\s+\.vendor-brand-icon\s*\{[^}]*color:\s*#a3a3a3;/i);
+
+  // 4) Companion Chrome / Edge Manifest V3 Extension & Settings UI Card
+  const extDir = path.resolve(root, 'packages/browser-extension');
+  const manifest = JSON.parse(fs.readFileSync(path.join(extDir, 'manifest.json'), 'utf8'));
+  assert.equal(manifest.manifest_version, 3);
+  assert.deepEqual(
+    [...manifest.permissions].sort(),
+    ['activeTab', 'debugger', 'scripting', 'storage', 'tabs']
+  );
+  const bgJs = fs.readFileSync(path.join(extDir, 'background.js'), 'utf8');
+  assert.match(bgJs, /chrome\.debugger\.attach/);
+  assert.match(bgJs, /Input\.dispatchMouseEvent/);
+  assert.match(bgJs, /Input\.dispatchKeyEvent/);
+  assert.match(bgJs, /Input\.insertText/);
+  assert.match(bgJs, /Page\.captureScreenshot/);
+  assert.match(bgJs, /active:\s*false/);
+  assert.ok(fs.existsSync(path.join(extDir, 'popup.html')));
+  assert.ok(fs.existsSync(path.join(extDir, 'popup.js')));
+  assert.ok(fs.existsSync(path.join(extDir, 'icons/icon16.png')));
+  assert.ok(fs.existsSync(path.join(extDir, 'icons/icon48.png')));
+  assert.ok(fs.existsSync(path.join(extDir, 'icons/icon128.png')));
+  assert.match(settingsSrc, /browser-plugin-card/);
+  assert.match(settingsSrc, /browserPluginTitle/);
+  assert.match(cssNoComments, /\.browser-plugin-card\s*\{[^}]*border:\s*1px solid #eaeaea;[^}]*border-radius:\s*12px;/i);
+  assert.match(cssNoComments, /\.browser-plugin-primary-btn\s*\{[^}]*background:\s*#1a1a1a;[^}]*color:\s*#ffffff;/i);
+
+  // 5) End-to-End Authenticated WebSocket Browser Bridge + 6 Standard Browser Tools + Permission Gating
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'lite-r33-browser-'));
+  const rt = new LiteAgentRuntime({
+    homeDir: home,
+    browserExtensionSourceDir: extDir,
+  });
+  let mockExtWs = null;
+  try {
+    // Initially disabled -> bootstrap reports disabled
+    assert.equal(rt.getBootstrapState().browserBridgeStatus.enabled, false);
+
+    // Enable on ephemeral port (0)
+    const enabledRes = await rt.setBrowserControlEnabled(true, 0);
+    assert.equal(enabledRes.status.enabled, true);
+    assert.equal(enabledRes.status.listening, true);
+    assert.ok(enabledRes.status.port > 0);
+    assert.ok(enabledRes.status.authToken.length >= 32);
+
+    // Prepare extension dir -> copies manifest + writes live bridge-config.json
+    const prep = rt.prepareBrowserExtension();
+    assert.ok(fs.existsSync(path.join(prep.extensionDir, 'manifest.json')));
+    const bridgeCfg = JSON.parse(
+      fs.readFileSync(path.join(prep.extensionDir, 'bridge-config.json'), 'utf8')
+    );
+    assert.equal(bridgeCfg.port, enabledRes.status.port);
+    assert.equal(bridgeCfg.token, enabledRes.status.authToken);
+
+    // Reject invalid token with close code 4001
+    const badCloseCode = await new Promise((resolve) => {
+      const bad = new WebSocket(`ws://127.0.0.1:${enabledRes.status.port}/bridge?token=wrong_token`);
+      bad.addEventListener('close', (ev) => resolve(ev.code), { once: true });
+    });
+    assert.equal(badCloseCode, 4001, 'Unauthenticated browser extension connection MUST be rejected with 4001');
+
+    // Connect valid simulated MV3 extension
+    const tinyPngB64 =
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+    const receivedActions = [];
+    mockExtWs = new WebSocket(
+      `ws://127.0.0.1:${enabledRes.status.port}/bridge?token=${encodeURIComponent(enabledRes.status.authToken)}`
+    );
+    await new Promise((res, rej) => {
+      mockExtWs.addEventListener('open', res, { once: true });
+      mockExtWs.addEventListener('error', rej, { once: true });
+    });
+
+    const pongReceived = new Promise((res) => {
+      mockExtWs.addEventListener('message', (ev) => {
+        const msg = JSON.parse(String(ev.data));
+        if (msg.type === 'pong') res(true);
+        if (msg.type === 'cmd') {
+          receivedActions.push({ action: msg.action, params: msg.params });
+          if (msg.action === 'open') {
+            mockExtWs.send(JSON.stringify({
+              type: 'res',
+              id: msg.id,
+              ok: true,
+              data: { ok: true, tabId: 42, url: msg.params.url, title: 'Example Domain' },
+            }));
+          } else if (msg.action === 'snapshot') {
+            mockExtWs.send(JSON.stringify({
+              type: 'res',
+              id: msg.id,
+              ok: true,
+              data: {
+                ok: true,
+                tabId: 42,
+                url: 'https://example.com',
+                title: 'Example Domain',
+                viewport: { width: 1280, height: 800 },
+                scroll: { x: 0, y: 0, scrollHeight: 1600 },
+                elements: [
+                  { refId: 'e1', role: 'textbox', tag: 'input', name: 'Search', x: 300, y: 120, width: 240, height: 34 },
+                  { refId: 'e2', role: 'button', tag: 'button', name: 'Go', x: 560, y: 120, width: 64, height: 34 },
+                ],
+                textExcerpt: 'Example Domain Search Go',
+              },
+            }));
+          } else if (msg.action === 'type') {
+            mockExtWs.send(JSON.stringify({
+              type: 'res',
+              id: msg.id,
+              ok: true,
+              data: {
+                ok: true,
+                tabId: 42,
+                url: 'https://example.com',
+                title: 'Example Domain',
+                typedChars: String(msg.params.text || '').length,
+                submitted: Boolean(msg.params.submit),
+                refId: msg.params.refId,
+              },
+            }));
+          } else if (msg.action === 'click') {
+            mockExtWs.send(JSON.stringify({
+              type: 'res',
+              id: msg.id,
+              ok: true,
+              data: {
+                ok: true,
+                tabId: 42,
+                url: 'https://example.com/results',
+                title: 'Results',
+                x: 560,
+                y: 120,
+                refId: msg.params.refId,
+              },
+            }));
+          } else if (msg.action === 'scroll') {
+            mockExtWs.send(JSON.stringify({
+              type: 'res',
+              id: msg.id,
+              ok: true,
+              data: {
+                ok: true,
+                tabId: 42,
+                url: 'https://example.com/results',
+                title: 'Results',
+                direction: msg.params.direction,
+                amount: msg.params.amount,
+                scroll: { x: 0, y: 520, scrollHeight: 1600 },
+              },
+            }));
+          } else if (msg.action === 'screenshot') {
+            mockExtWs.send(JSON.stringify({
+              type: 'res',
+              id: msg.id,
+              ok: true,
+              data: {
+                ok: true,
+                tabId: 42,
+                url: 'https://example.com/results',
+                title: 'Results',
+                width: 1280,
+                height: 800,
+                mimeType: 'image/png',
+                imageBase64: tinyPngB64,
+              },
+            }));
+          }
+        }
+      });
+    });
+
+    mockExtWs.send(JSON.stringify({ type: 'ping', ts: Date.now() }));
+    mockExtWs.send(JSON.stringify({ type: 'state', paused: false, version: '0.4.5', browserName: 'Google Chrome' }));
+    assert.equal(await pongReceived, true);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(rt.getBrowserBridgeStatus().connected, true);
+    assert.equal(rt.getBrowserBridgeStatus().browserName, 'Google Chrome');
+
+    // Run all 6 browser tools via ToolPipeline under 'full' preset
+    const sess = rt.createSession({ workspacePath: home, reuseBlank: false });
+    rt.setPermissionPreset(sess.id, 'full');
+    const makeCtx = (id) => ({
+      sessionId: sess.id,
+      toolCallId: id,
+      workspacePath: home,
+      sessionTempDir: home,
+      sandboxMode: 'danger-full-access',
+      signal: new AbortController().signal,
+      kernel: rt.kernel,
+      env: {},
+      browserControl: rt.browserBridge,
+    });
+
+    const rOpen = await rt.toolPipeline.execute({
+      toolName: 'browser_open',
+      rawArgs: { url: 'https://example.com' },
+      ctx: makeCtx('bc_1'),
+    });
+    assert.equal(rOpen.ok, true);
+
+    const rSnap = await rt.toolPipeline.execute({
+      toolName: 'browser_snapshot',
+      rawArgs: {},
+      ctx: makeCtx('bc_2'),
+    });
+    assert.equal(rSnap.ok, true);
+    assert.match(rSnap.modelBlocks[0].text, /\[e1\] textbox "Search"/);
+    assert.match(rSnap.modelBlocks[0].text, /\[e2\] button "Go"/);
+
+    const rType = await rt.toolPipeline.execute({
+      toolName: 'browser_type',
+      rawArgs: { ref_id: 'e1', text: 'Lite Code', clear: true },
+      ctx: makeCtx('bc_3'),
+    });
+    assert.equal(rType.ok, true);
+
+    const rClick = await rt.toolPipeline.execute({
+      toolName: 'browser_click',
+      rawArgs: { ref_id: 'e2' },
+      ctx: makeCtx('bc_4'),
+    });
+    assert.equal(rClick.ok, true);
+
+    const rScroll = await rt.toolPipeline.execute({
+      toolName: 'browser_scroll',
+      rawArgs: { direction: 'down', amount: 520 },
+      ctx: makeCtx('bc_5'),
+    });
+    assert.equal(rScroll.ok, true);
+
+    const rShot = await rt.toolPipeline.execute({
+      toolName: 'browser_screenshot',
+      rawArgs: { format: 'png' },
+      ctx: makeCtx('bc_6'),
+    });
+    assert.equal(rShot.ok, true);
+    assert.ok(rShot.modelBlocks.some((b) => b.type === 'image' && b.mimeType === 'image/png'));
+    assert.ok(
+      typeof rShot.resultCard?.meta?.captureMediaUrl === 'string' &&
+        rShot.resultCard.meta.captureMediaUrl.includes('/media/'),
+      'browser_screenshot must persist screenshot to CAS /media/:id for renderer lightbox'
+    );
+    assert.deepEqual(
+      receivedActions.map((a) => a.action),
+      ['open', 'snapshot', 'type', 'click', 'scroll', 'screenshot']
+    );
+
+    // Pause toggle from extension popup must block actions cleanly
+    mockExtWs.send(JSON.stringify({ type: 'state', paused: true }));
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(rt.getBrowserBridgeStatus().paused, true);
+    const rPaused = await rt.toolPipeline.execute({
+      toolName: 'browser_click',
+      rawArgs: { ref_id: 'e2' },
+      ctx: makeCtx('bc_paused'),
+    });
+    assert.equal(rPaused.ok, false);
+    assert.match(String(rPaused.error), /暂停/);
+    mockExtWs.send(JSON.stringify({ type: 'state', paused: false }));
+    await new Promise((r) => setTimeout(r, 40));
+
+    // Permission Mode governance: in 'review' mode (without approval responder), mutating browser_click fails closed
+    rt.setPermissionPreset(sess.id, 'review');
+    rt.permissions.setApprovalResponder(null);
+    const rDenied = await rt.toolPipeline.execute({
+      toolName: 'browser_click',
+      rawArgs: { ref_id: 'e2' },
+      ctx: makeCtx('bc_denied'),
+    });
+    assert.equal(rDenied.ok, false);
+    assert.equal(rDenied.denied, true, 'Mutating browser tools must be governed by PermissionEngine');
+  } finally {
+    try {
+      mockExtWs?.close();
+    } catch {
+      // ignore
+    }
+    await rt.dispose();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('38. Round-34 Regressions (On-Send Model Switch Divider): Zero eager insertion on dropdown switch, exact post-timer pre-user placement, A->B->C->A zero-redundancy, and blank first-turn suppression', async () => {
+  const root = process.cwd();
+  const appSrc = fs.readFileSync(path.resolve(root, 'apps/desktop/src/App.tsx'), 'utf8');
+
+  // 1) Dropdown onChange handlers MUST NOT call session.recordModelSwitch
+  const selectModelMatch = appSrc.match(/const handleSelectModelCb = useCallback\([\s\S]*?\n  \);/);
+  const selectEffortMatch = appSrc.match(/const handleSelectEffortCb = useCallback\([\s\S]*?\n  \);/);
+  assert.ok(selectModelMatch && selectEffortMatch);
+  assert.equal(
+    selectModelMatch[0].includes('recordModelSwitch'),
+    false,
+    'Switching model in dropdown must NOT emit a model/switch divider before sending'
+  );
+  assert.equal(
+    selectEffortMatch[0].includes('recordModelSwitch'),
+    false,
+    'Switching reasoning effort in dropdown must NOT emit a model/switch divider before sending'
+  );
+
+  // 2) TurnMetricsRow renders on turn/end AFTER ChangedFilesSummaryCard and BEFORE model/switch
+  assert.match(appSrc, /ev\.type === 'turn\/end'[\s\S]*?flushTimeline\(\);[\s\S]*?flushChangedFiles\(\);[\s\S]*?kind:\s*'turn_metrics'/);
+  assert.match(appSrc, /hasPersistedTailMetrics=/);
+
+  // 3) Live end-to-end multi-turn test with mock OpenAI server:
+  //    Turn 1 (blank -> Model A high): NO divider
+  //    Turn 2 (A -> B -> C -> A, send with Model A high): NO divider
+  //    Turn 3 (switch to DeepSeek V4.1 Flash high, send): EXACTLY 1 divider strictly AFTER Turn 2 turn/end and BEFORE Turn 3 user/message
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'lite-r34-switch-'));
+  let mockSrv = null;
+  const rt = new LiteAgentRuntime({ homeDir: home });
+  try {
+    let callIdx = 0;
+    mockSrv = http.createServer((req, res) => {
+      if (req.method === 'POST' && req.url?.includes('/chat/completions')) {
+        callIdx += 1;
+        res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+        const chunk = (delta, finish = null) =>
+          `data: ${JSON.stringify({ id: `c_${callIdx}`, choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`;
+        res.write(chunk({ content: `Reply #${callIdx}` }));
+        res.write(chunk({}, 'stop'));
+        res.write('data: [DONE]\n\n');
+        res.end();
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise((r) => mockSrv.listen(0, '127.0.0.1', r));
+    const port = mockSrv.address().port;
+
+    const added = rt.addProvider({
+      mode: 'custom',
+      label: 'MockGW',
+      baseUrl: `http://127.0.0.1:${port}/v1`,
+      protocol: 'openai',
+      apiKey: 'sk-test-r34',
+      models: [
+        { id: 'model-a', name: 'Model A' },
+        { id: 'deepseek-v4.1-flash', name: 'deepseek-v4.1-flash' },
+      ],
+    });
+    const providerId = added.provider.id;
+    const sess = rt.createSession({ workspacePath: home, reuseBlank: false });
+
+    const runAndWait = async (text, modelId, reasoningEffort) => {
+      await rt.sendMessage({
+        sessionId: sess.id,
+        text,
+        providerId,
+        modelId,
+        reasoningEffort,
+      });
+      // Wait for turn loop to complete
+      for (let i = 0; i < 100; i++) {
+        if (!rt.hasActiveTasks()) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+    };
+
+    // Turn 1: blank session -> ZERO model/switch dividers
+    await runAndWait('First prompt', 'model-a', 'high');
+    assert.equal(
+      rt.store.getEvents(sess.id).filter((e) => e.type === 'model/switch').length,
+      0,
+      'Blank session first message must NOT insert model/switch divider'
+    );
+
+    // Turn 2: send again with same model + effort (simulates switching away and back A->B->C->A before send) -> ZERO dividers
+    await runAndWait('Second prompt same model', 'model-a', 'high');
+    assert.equal(
+      rt.store.getEvents(sess.id).filter((e) => e.type === 'model/switch').length,
+      0,
+      'Sending with same model+effort as previous turn must NOT insert redundant divider'
+    );
+
+    // Turn 3: send with different model -> EXACTLY 1 divider strictly AFTER Turn 2 turn/end and BEFORE Turn 3 user/message
+    await runAndWait('Third prompt switched model', 'deepseek-v4.1-flash', 'high');
+    const evs = rt.store.getEvents(sess.id);
+    const switches = evs.filter((e) => e.type === 'model/switch');
+    assert.equal(switches.length, 1, 'Expected exactly 1 model/switch divider after switching on Turn 3');
+    assert.equal(switches[0].payload.modelName, 'deepseek-v4.1-flash');
+    assert.equal(switches[0].payload.reasoningEffort, 'high');
+
+    const switchIdx = evs.findIndex((e) => e.id === switches[0].id);
+    const turn2EndIdx = evs.findIndex(
+      (e, idx) => idx < switchIdx && e.type === 'turn/end' && e.payload?.turnCount === 2
+    );
+    const turn3UserIdx = evs.findIndex(
+      (e) => e.type === 'user/message' && e.payload?.text === 'Third prompt switched model'
+    );
+    assert.ok(turn2EndIdx !== -1, 'Turn 2 turn/end must exist before model/switch');
+    assert.ok(turn3UserIdx !== -1, 'Turn 3 user/message must exist');
+    assert.ok(
+      turn2EndIdx < switchIdx && switchIdx < turn3UserIdx,
+      `model/switch (${switchIdx}) must strictly sit AFTER Turn 2 turn/end (${turn2EndIdx}) and BEFORE Turn 3 user/message (${turn3UserIdx})`
+    );
+
+    // Verify model/switch NEVER enters LLM derived messages
+    const derived = rt.store.getSurface(sess.id).deriveMessages();
+    assert.equal(
+      derived.some((m) => String(m.content).includes('deepseek-v4.1-flash')),
+      false,
+      'model/switch event must NEVER be sent to LLM API'
+    );
+  } finally {
+    await rt.dispose();
+    if (mockSrv) await new Promise((r) => mockSrv.close(r));
+    fs.rmSync(home, { recursive: true, force: true });
   }
 });

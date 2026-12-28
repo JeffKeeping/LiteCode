@@ -5,9 +5,26 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <link rel="icon" type="image/png" href="./brand-icon.png" />
     <title>Lite Code</title>
+    <style>
+      html, body, #root { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #ffffff; }
+      @media (prefers-color-scheme: dark) {
+        html, body, #root { background: #111118; }
+        .boot-skel-sidebar { background: #161621 !important; border-color: #262638 !important; }
+        .boot-skel-topbar { border-color: #262638 !important; }
+      }
+      .boot-skel { display: flex; width: 100%; height: 100%; }
+      .boot-skel-sidebar { width: 260px; height: 100%; background: #f7f7fb; box-sizing: border-box; flex-shrink: 0; }
+      .boot-skel-topbar { height: 44px; border-bottom: 1px solid #e8e8f2; box-sizing: border-box; }
+      .boot-skel-main { flex: 1; height: 100%; }
+    </style>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <div class="boot-skel" aria-hidden="true">
+        <div class="boot-skel-sidebar"><div class="boot-skel-topbar"></div></div>
+        <div class="boot-skel-main"><div class="boot-skel-topbar"></div></div>
+      </div>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

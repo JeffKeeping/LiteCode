@@ -9,9 +9,11 @@ import {
   checkpointPolicyPlugin,
   ContentAddressedAttachmentStore,
   extractTurnOutlineFromEvents,
+  isBlobRef,
   JsonlSessionStore,
   ProjectionRegistry,
   registerDefaultProjections,
+  WorkspaceSnapshotStore,
   type AttachmentMeta,
   type ProjectionSnapshot,
   type SessionEvent,
@@ -41,6 +43,7 @@ import {
   type LoopStreamEvent,
 } from '@lite-agent/loop';
 import {
+  BROWSER_TOOL_NAMES,
   classifyFileExtension,
   createBuiltinTools,
   FsObservationGuard,
@@ -49,6 +52,7 @@ import {
   parseAnyDocumentOrMedia,
   ToolPipeline,
   ToolRegistry,
+  type BrowserScreenshotResult,
   type OffscreenVideoDecoder,
   type PageCaptureRequest,
   type PageCaptureResult,
@@ -90,21 +94,33 @@ import {
 import { HookEngine, McpClientBridge, type DeclarativeHookRule, type McpServerConfig } from '@lite-agent/hooks';
 import { SettingsScope, type ConfiguredProviderEntry, type LiteAgentSettings } from './settings.js';
 import { buildLiteAgentSystemPrompt } from './system-prompt.js';
+import { discoverWorkspaceInstructions } from './instructions.js';
+import {
+  BrowserBridgeServer,
+  DEFAULT_BROWSER_BRIDGE_PORT,
+  type BrowserBridgeStatus,
+} from './browser-bridge.js';
 
 export type HostPushMessage =
   | { type: 'session/event'; sessionId: string; event: SessionEvent }
+  | { type: 'session/event-updated'; sessionId: string; event: SessionEvent }
   | { type: 'session/stream'; sessionId: string; event: LoopStreamEvent }
   | { type: 'session/status'; sessionId: string; running: boolean }
   | { type: 'session/metadata'; metadata: SessionMetadata }
   | { type: 'projection/snapshot'; snapshot: ProjectionSnapshot; changedKeys: string[] }
   | { type: 'settings/updated'; revision: number; settings: LiteAgentSettings; providers: ProviderRouteConfig[]; credentialsStatus: Record<string, { configured: boolean; preview: string }> }
   | { type: 'approval/request'; request: ApprovalRequestPayload }
-  | { type: 'sessions/changed'; groups: WorkspaceSessionGroup[] };
+  | { type: 'sessions/changed'; groups: WorkspaceSessionGroup[] }
+  | { type: 'browser/status'; status: BrowserBridgeStatus };
+
+export const STREAM_DELTA_BATCH_MS = 36;
+const CLIENT_DIFF_INLINE_MAX_BYTES = 1024;
 
 export interface LiteAgentRuntimeOptions {
   homeDir?: string;
   pageCaptureHandler?: (req: PageCaptureRequest) => Promise<PageCaptureResult>;
   videoDecoder?: OffscreenVideoDecoder;
+  browserExtensionSourceDir?: string;
 }
 
 /**
@@ -144,6 +160,9 @@ export function sanitizeEventForClient(event: SessionEvent): SessionEvent {
       nextPayload.content = stripped;
       changed = true;
     }
+  } else if (event.type === 'tool/result' && isBlobRef(payload.content)) {
+    nextPayload.content = `${payload.content.preview}\n… (${payload.content.bytes} bytes externalized)`;
+    changed = true;
   } else if (
     event.type === 'tool/result' &&
     typeof payload.content === 'string' &&
@@ -156,6 +175,44 @@ export function sanitizeEventForClient(event: SessionEvent): SessionEvent {
   if (event.type === 'tool/result' && Array.isArray(payload.modelBlocks) && payload.modelBlocks.length > 0) {
     nextPayload.modelBlocks = undefined;
     changed = true;
+  }
+
+  // Round-26 P0 (82MB WS Payload Root Cause): UI renders strictly from `resultCard`, NEVER from
+  // raw `presentationMeta` (which held 1.94MB `imageBase64` & duplicated file diffs) or `assistant/message.blocks`.
+  if (event.type === 'tool/result' && 'presentationMeta' in payload && payload.presentationMeta !== undefined) {
+    nextPayload.presentationMeta = undefined;
+    changed = true;
+  }
+
+  if (event.type === 'assistant/message' && Array.isArray(payload.blocks)) {
+    nextPayload.blocks = undefined;
+    changed = true;
+  }
+
+  if (
+    event.type === 'tool/call' &&
+    payload.args &&
+    typeof payload.args === 'object' &&
+    !Array.isArray(payload.args)
+  ) {
+    const rawArgs = payload.args as Record<string, unknown>;
+    let argsChanged = false;
+    const slimArgs: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(rawArgs)) {
+      if (isBlobRef(v)) {
+        slimArgs[k] = `${v.preview}… (${v.bytes} bytes externalized)`;
+        argsChanged = true;
+      } else if (typeof v === 'string' && v.length > 2048) {
+        slimArgs[k] = `${v.slice(0, 512)}… (${v.length} chars)`;
+        argsChanged = true;
+      } else {
+        slimArgs[k] = v;
+      }
+    }
+    if (argsChanged) {
+      nextPayload.args = slimArgs;
+      changed = true;
+    }
   }
 
   if (Array.isArray(payload.attachments)) {
@@ -193,11 +250,28 @@ export function sanitizeEventForClient(event: SessionEvent): SessionEvent {
     const stdoutLen = typeof rc.stdout === 'string' ? rc.stdout.length : 0;
     const stderrLen = typeof rc.stderr === 'string' ? rc.stderr.length : 0;
 
-    // Round-13 Item 2: Defer bulky >4KB full-file diff snapshots off the initial session-switch payload
-    // so switching into long 3D/code editing sessions transfers ~25KB instead of 15MB!
-    if (beforeLen > 4096 || afterLen > 4096 || contentLen > 16_384 || stdoutLen > 16_384 || stderrLen > 16_384) {
+    // Round-13 + Round-25 P0 (IPC Payload Stripping): Defer >1KB full-file diff snapshots off live WS
+    // pushes & session switches (retaining exact precomputed addedLines/removedLines) so large edits
+    // NEVER serialize tens of KB on the main thread or cause mouse freeze!
+    if (
+      beforeLen > CLIENT_DIFF_INLINE_MAX_BYTES ||
+      afterLen > CLIENT_DIFF_INLINE_MAX_BYTES ||
+      isBlobRef(rc.before) ||
+      isBlobRef(rc.after) ||
+      isBlobRef(rc.content) ||
+      isBlobRef(rc.stdout) ||
+      isBlobRef(rc.stderr) ||
+      contentLen > 16_384 ||
+      stdoutLen > 16_384 ||
+      stderrLen > 16_384
+    ) {
       const nextRc: Record<string, any> = { ...rc };
-      if (beforeLen > 4096 || afterLen > 4096) {
+      if (
+        beforeLen > CLIENT_DIFF_INLINE_MAX_BYTES ||
+        afterLen > CLIENT_DIFF_INLINE_MAX_BYTES ||
+        isBlobRef(rc.before) ||
+        isBlobRef(rc.after)
+      ) {
         nextRc.before = '';
         nextRc.after = '';
         nextRc.meta = {
@@ -205,13 +279,19 @@ export function sanitizeEventForClient(event: SessionEvent): SessionEvent {
           deferredDiffEventId: event.id,
         };
       }
-      if (contentLen > 16_384) {
+      if (isBlobRef(rc.content)) {
+        nextRc.content = `${rc.content.preview}\n… (${rc.content.bytes} bytes externalized)`;
+      } else if (contentLen > 16_384) {
         nextRc.content = `${(rc.content as string).slice(0, 16_384)}\n… (truncated for viewport)`;
       }
-      if (stdoutLen > 16_384) {
+      if (isBlobRef(rc.stdout)) {
+        nextRc.stdout = `${rc.stdout.preview}\n… (${rc.stdout.bytes} bytes externalized)`;
+      } else if (stdoutLen > 16_384) {
         nextRc.stdout = `${(rc.stdout as string).slice(0, 16_384)}\n… (truncated for viewport)`;
       }
-      if (stderrLen > 16_384) {
+      if (isBlobRef(rc.stderr)) {
+        nextRc.stderr = `${rc.stderr.preview}\n… (${rc.stderr.bytes} bytes externalized)`;
+      } else if (stderrLen > 16_384) {
         nextRc.stderr = `${(rc.stderr as string).slice(0, 16_384)}\n… (truncated for viewport)`;
       }
       nextPayload.resultCard = nextRc;
@@ -301,6 +381,7 @@ export class LiteAgentRuntime {
   readonly llm: LlmGateway;
   readonly projections: ProjectionRegistry;
   readonly store: JsonlSessionStore;
+  readonly snapshots: WorkspaceSnapshotStore;
   readonly attachments: ContentAddressedAttachmentStore;
   readonly permissions: PermissionEngine;
   readonly toolRegistry: ToolRegistry;
@@ -315,6 +396,7 @@ export class LiteAgentRuntime {
   readonly subagents: SubagentManager;
   readonly goals: GoalOrchestrator;
   readonly runtimeContext: RuntimeContextProjection;
+  readonly browserBridge: BrowserBridgeServer;
 
   private readonly pushListeners = new Set<(msg: HostPushMessage) => void>();
   private readonly sessionInboxes = new Map<string, DualQueueInbox>();
@@ -327,6 +409,7 @@ export class LiteAgentRuntime {
   private readonly videoDecoder?: OffscreenVideoDecoder;
   private readonly mediaRegistry = new Map<string, { filePath: string; mimeType: string; name: string }>();
   private readonly mediaIndexPath: string;
+  private readonly sessionInstructionHashes = new Map<string, string>();
   private httpBaseUrl = 'http://127.0.0.1:17321';
   private cachedTerminals: DetectedTerminal[] | null = null;
 
@@ -362,6 +445,7 @@ export class LiteAgentRuntime {
     registerDefaultProjections(this.projections);
 
     this.store = new JsonlSessionStore(this.homeDir, this.projections);
+    this.snapshots = new WorkspaceSnapshotStore(this.homeDir);
     this.attachments = new ContentAddressedAttachmentStore(this.homeDir);
 
     this.permissions = new PermissionEngine();
@@ -404,6 +488,23 @@ export class LiteAgentRuntime {
     });
     this.goals = new GoalOrchestrator();
     this.runtimeContext = new RuntimeContextProjection();
+
+    const browserCfg = snap.value.tools?.browserControl;
+    this.browserBridge = new BrowserBridgeServer({
+      homeDir: this.homeDir,
+      extensionSourceDir: options.browserExtensionSourceDir,
+      port: browserCfg?.port ?? DEFAULT_BROWSER_BRIDGE_PORT,
+      authToken: browserCfg?.authToken || undefined,
+      onStatusChange: (status) => {
+        this.broadcast({ type: 'browser/status', status });
+      },
+      persistScreenshot: (shot) => this.persistBrowserScreenshot(shot),
+    });
+    if (browserCfg?.enabled) {
+      void this.browserBridge.start().catch(() => {
+        // Non-fatal: status object surfaces bind error cleanly in Settings UI
+      });
+    }
 
     // Register core microkernel plugins & bidirectional bridges
     void this.kernel.use(checkpointPolicyPlugin, { store: this.store });
@@ -455,6 +556,7 @@ export class LiteAgentRuntime {
     const stopWatch = this.settingsScope.startWatching();
     this.kernel.onDispose(stopWatch);
     this.kernel.onDispose(async () => {
+      await this.browserBridge.stop();
       this.fts5.close();
       await this.mcp.disconnectAll();
       this.store.flushAll();
@@ -529,6 +631,80 @@ export class LiteAgentRuntime {
     }
     this.cachedTerminals = detectAvailableTerminals();
     return this.cachedTerminals;
+  }
+
+  /**
+   * Round-26 P0 (Zero Cold-Start Sync Process Spawns): Returns cached terminals immediately (0ms)
+   * without running synchronous `where.exe` / `reg.exe` scans on the Electron main thread during
+   * initial app.bootstrap; kicks off background detection asynchronously right after first paint.
+   */
+  getFastBootstrapTerminals(): DetectedTerminal[] {
+    if (this.cachedTerminals) {
+      return this.cachedTerminals;
+    }
+    setTimeout(() => {
+      try {
+        this.cachedTerminals = detectAvailableTerminals();
+      } catch {
+        // non-fatal
+      }
+    }, 80);
+    if (process.platform === 'win32') {
+      const list: DetectedTerminal[] = [];
+      const pf = process.env.ProgramFiles || 'C:\\Program Files';
+      const localApp = process.env.LOCALAPPDATA || '';
+      const fastPwshCandidates = [
+        path.join(pf, 'PowerShell', '7', 'pwsh.exe'),
+        ...(localApp ? [path.join(localApp, 'Microsoft', 'WindowsApps', 'pwsh.exe')] : []),
+      ];
+      const pwshExe = fastPwshCandidates.find((p) => {
+        try {
+          fs.lstatSync(p);
+          return true;
+        } catch {
+          return false;
+        }
+      });
+      if (pwshExe) {
+        list.push({
+          id: 'pwsh',
+          label: 'PowerShell 7 (pwsh)',
+          kind: 'pwsh',
+          executable: pwshExe,
+          syntaxHint: 'PowerShell 7 (pwsh) syntax',
+          recommended: true,
+        });
+      }
+      list.push(
+        {
+          id: 'powershell',
+          label: 'Windows PowerShell 5.1',
+          kind: 'powershell',
+          executable: 'powershell.exe',
+          syntaxHint: 'Windows PowerShell syntax',
+          recommended: !pwshExe,
+        },
+        {
+          id: 'cmd',
+          label: 'Command Prompt (cmd)',
+          kind: 'cmd',
+          executable: process.env.ComSpec || 'cmd.exe',
+          syntaxHint: 'Windows cmd.exe syntax',
+          recommended: false,
+        }
+      );
+      return list;
+    }
+    return [
+      {
+        id: 'bash',
+        label: 'Bash',
+        kind: 'bash',
+        executable: '/bin/bash',
+        syntaxHint: 'POSIX bash syntax',
+        recommended: true,
+      },
+    ];
   }
 
   resolveActiveTerminal(settings?: LiteAgentSettings): DetectedTerminal {
@@ -617,10 +793,11 @@ export class LiteAgentRuntime {
     const settingsSnap = this.settingsScope.getSnapshot();
     const groups = this.getGroupedSessions();
     const providers = this.catalog.listConfigurableProviders();
-    const availableTerminals = this.getDetectedTerminals(true);
+    // Round-26 P0: Zero synchronous execFileSync during cold bootstrap (deferred async scan)
+    const availableTerminals = this.getFastBootstrapTerminals();
     return {
       appName: 'Lite Code',
-      version: '0.3.0',
+      version: '0.4.6',
       homeDir: this.homeDir,
       sandbox: probeSandboxCapabilities(),
       availableTerminals,
@@ -637,6 +814,7 @@ export class LiteAgentRuntime {
       memories: this.memory.listAll(),
       skills: this.skills.list(),
       mcpConnected: this.mcp.listConnected(),
+      browserBridgeStatus: this.browserBridge.getStatus(),
       ftsEngine: this.fts5.engineName,
     };
   }
@@ -985,6 +1163,7 @@ export class LiteAgentRuntime {
 
       const isCjk = /[\u4e00-\u9fff]/.test(userPrompt);
       const llmTitle = await this.llm.completeShortText({
+        sessionId,
         providerId,
         modelId,
         maxTokens: 32,
@@ -1259,6 +1438,7 @@ export class LiteAgentRuntime {
     modelId?: string;
     reasoningEffort?: ReasoningEffort;
     toolMode?: ToolsPresentationMode;
+    clientSentAtMs?: number;
   }): Promise<{ queued: boolean; queueMode?: 'followup' | 'steer'; messageId?: string }> {
     const { sessionId, text } = params;
     const settings = this.settingsScope.getSnapshot().value;
@@ -1306,7 +1486,52 @@ export class LiteAgentRuntime {
     const ctrl = this.activeControllers.get(sessionId);
     if (!ctrl) return false;
     ctrl.abort();
+    // Round-31 P1: Immediately emit running=false on user cancel so UI unlocks in <30ms
+    this.broadcast({ type: 'session/status', sessionId, running: false });
     return true;
+  }
+
+  /**
+   * Round-31 P1 (Model Switch Divider):
+   * Records or merges in-place a non-payload `model/switch` event for non-blank sessions.
+   */
+  recordSessionModelSwitch(
+    sessionId: string,
+    params: {
+      providerId: ProviderId;
+      modelId: string;
+      reasoningEffort?: ReasoningEffort;
+    }
+  ): { recorded: boolean; updated: boolean; event?: SessionEvent } {
+    if (!sessionId || !params.providerId || !params.modelId) {
+      return { recorded: false, updated: false };
+    }
+    const modelEntry = this.catalog.getModel(params.providerId, params.modelId);
+    const modelName = modelEntry?.name?.trim() || params.modelId;
+    const supportsReasoning = Boolean(
+      !modelEntry ||
+        (modelEntry.reasoningEfforts &&
+          modelEntry.reasoningEfforts.some((e) => e !== 'off'))
+    );
+    const res = this.store.recordOrMergeModelSwitch(sessionId, {
+      providerId: params.providerId,
+      modelId: params.modelId,
+      modelName,
+      reasoningEffort: params.reasoningEffort ?? 'off',
+      supportsReasoning,
+    });
+    if (!res) {
+      return { recorded: false, updated: false };
+    }
+    // `append()` already broadcasts `session/event`; only in-place merged updates need an explicit push
+    if (res.updated) {
+      this.broadcast({
+        type: 'session/event-updated',
+        sessionId,
+        event: sanitizeEventForClient(res.event),
+      });
+    }
+    return { recorded: true, updated: res.updated, event: res.event };
   }
 
   resolveApproval(requestId: string, resolution: ApprovalResolution): boolean {
@@ -1372,7 +1597,7 @@ export class LiteAgentRuntime {
     if (!slot.timer) {
       slot.timer = setTimeout(() => {
         this.flushCoalescedDeltas(sessionId);
-      }, 16);
+      }, STREAM_DELTA_BATCH_MS);
     }
   }
 
@@ -1406,6 +1631,47 @@ export class LiteAgentRuntime {
       changedKeys: ['todos', 'tokenMeter', 'subagents', 'permissions', 'pendingApprovals', 'diffs', 'inbox'],
     });
     return { ...res, detail };
+  }
+
+  /**
+   * Round-28 (OpenCode-inspired Snapshot Rollback): Recalls a message and optionally restores
+   * workspace files back to the exact Git-tree snapshot captured right before that turn started!
+   */
+  async recallSessionMessageAsync(
+    sessionId: string,
+    eventId: string,
+    options?: { restoreFiles?: boolean }
+  ) {
+    const metaBefore = this.store.getMetadata(sessionId);
+    const base = this.recallSessionMessage(sessionId, eventId);
+    let filesRestored = false;
+    let restoredFiles: string[] = [];
+    let removedFiles: string[] = [];
+
+    if (options?.restoreFiles && base.recalled && base.snapshotTreeBefore) {
+      const ws = this.resolveSessionWorkspace(sessionId, metaBefore?.workspacePath);
+      const restoreRes = await this.snapshots.restoreTree(ws, base.snapshotTreeBefore);
+      filesRestored = restoreRes.restored;
+      restoredFiles = restoreRes.restoredFiles;
+      removedFiles = restoreRes.removedFiles;
+    }
+
+    return {
+      ...base,
+      filesRestored,
+      restoredFiles,
+      removedFiles,
+    };
+  }
+
+  /**
+   * Round-28 (OpenCode-inspired Session Fork): Branches a new independent session up through `upToEventId`.
+   */
+  forkSessionFromEvent(sessionId: string, upToEventId?: string) {
+    const forkedMeta = this.store.forkFromEvent(sessionId, upToEventId);
+    this.broadcast({ type: 'sessions/changed', groups: this.getGroupedSessions() });
+    const detail = this.getSessionDetail(forkedMeta.id);
+    return { metadata: forkedMeta, detail };
   }
 
   previewFile(params: { filePath: string; sessionId?: string | null; workspacePath?: string | null }) {
@@ -1856,8 +2122,23 @@ export class LiteAgentRuntime {
     return result;
   }
 
-  async probeEndpoint(params: { baseUrl: string; protocol: 'openai' | 'anthropic'; apiKey?: string }) {
-    return this.catalog.probeEndpointModels(params);
+  async probeEndpoint(params: {
+    baseUrl: string;
+    protocol: 'openai' | 'anthropic';
+    apiKey?: string;
+    providerId?: string;
+  }) {
+    let resolvedKey = params.apiKey?.trim() || undefined;
+    if (!resolvedKey && params.providerId) {
+      const provider = this.catalog.getProvider(params.providerId);
+      if (provider) {
+        resolvedKey = this.credentials.resolve(provider.apiKeyEnv);
+      }
+    }
+    return this.catalog.probeEndpointModels({
+      ...params,
+      apiKey: resolvedKey,
+    });
   }
 
   addProvider(params: {
@@ -2177,7 +2458,12 @@ export class LiteAgentRuntime {
       providerId,
       modelId,
       reasoningEffort: (meta?.reasoningEffort as ReasoningEffort) ?? settings.model.reasoningEffort,
-      parentSystemPrompt: this.buildSystemPrompt(meta?.toolMode ?? settings.model.toolMode, settings),
+      parentSystemPrompt: this.buildSystemPrompt(
+        meta?.toolMode ?? settings.model.toolMode,
+        settings,
+        (meta?.reasoningEffort as ReasoningEffort) ?? settings.model.reasoningEffort,
+        { providerId, modelId }
+      ),
       parentMessages: surfaceMsgs,
       parentTools: visibleTools.map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema })),
       pendingSiblingToolCallIds: branches.map((_, i) => `fork_call_${i}`),
@@ -2238,12 +2524,20 @@ export class LiteAgentRuntime {
   buildSystemPrompt(
     toolMode: ToolsPresentationMode,
     settings: LiteAgentSettings,
-    reasoningEffort?: ReasoningEffort
+    reasoningEffort?: ReasoningEffort,
+    activeModel?: { providerId?: ProviderId; modelId?: string }
   ): string {
     const terminal = this.resolveActiveTerminal(settings);
     const codeModeSdk =
       toolMode === 'code' || toolMode === 'both'
         ? generateTypeScriptSdk(this.toolRegistry.listAll())
+        : undefined;
+    const resolvedProviderId = activeModel?.providerId ?? settings.model.activeProviderId ?? undefined;
+    const resolvedModelId = activeModel?.modelId ?? settings.model.activeModelId ?? undefined;
+    const providerCfg = resolvedProviderId ? this.catalog.getProvider(resolvedProviderId) : undefined;
+    const modelCfg =
+      resolvedProviderId && resolvedModelId
+        ? this.catalog.getModel(resolvedProviderId, resolvedModelId)
         : undefined;
     return buildLiteAgentSystemPrompt({
       settings,
@@ -2252,6 +2546,11 @@ export class LiteAgentRuntime {
       codeModeSdk,
       multiAgentEnabled: settings.model.multiAgentEnabled,
       reasoningEffort: reasoningEffort ?? settings.model.reasoningEffort,
+      activeModelId: resolvedModelId,
+      activeModelName: modelCfg?.name,
+      activeProviderLabel: providerCfg?.label,
+      browserControlEnabled: this.browserBridge.isEnabled(),
+      browserControlConnected: this.browserBridge.isConnected(),
     }).fullPrompt;
   }
 
@@ -2264,11 +2563,16 @@ export class LiteAgentRuntime {
       modelId?: string;
       reasoningEffort?: ReasoningEffort;
       toolMode?: ToolsPresentationMode;
+      clientSentAtMs?: number;
     }
   ): Promise<void> {
     const inbox = this.getOrCreateInbox(sessionId);
     let currentText: string | undefined = initialText;
     let currentAttachments = params.attachments;
+    let turnSentAtMs =
+      typeof params.clientSentAtMs === 'number' && params.clientSentAtMs > 0
+        ? params.clientSentAtMs
+        : Date.now();
 
     while (currentText !== undefined) {
       const settings = this.settingsScope.getSnapshot().value;
@@ -2283,10 +2587,45 @@ export class LiteAgentRuntime {
       const toolMode = params.toolMode ?? meta?.toolMode ?? settings.model.toolMode;
       const workspacePath = this.resolveSessionWorkspace(sessionId, meta?.workspacePath);
 
+      // Round-25 P0: Arm controller & broadcast running=true IMMEDIATELY (<10ms) before any async
+      // pre-flight work (memory/attachments/hooks) so UI enters active state with zero lag!
+      const controller = new AbortController();
+      const startedAt = Date.now();
+      this.activeControllers.set(sessionId, controller);
+      this.activeStreams.set(sessionId, {
+        stepNumber: 0,
+        startedAt,
+        thinking: '',
+        text: '',
+        updatedAt: startedAt,
+      });
+      this.broadcast({ type: 'session/status', sessionId, running: true });
+
+      // Round-31 P1: Ensure a model/switch divider exists when continuing a non-blank session on a new model/effort
+      if (meta && !meta.blank) {
+        this.recordSessionModelSwitch(sessionId, {
+          providerId,
+          modelId,
+          reasoningEffort,
+        });
+      }
+
       this.store.updateMetadata(sessionId, { providerId, modelId, reasoningEffort, toolMode });
 
-      // Dual-track async memory prefetch (capped 2000ms, never blocks first token on miss)
-      const recalled = await this.memory.prefetchRecall({ sessionId, query: currentText });
+      // Fast pre-flight: skip memory recall when memory store is empty or auto-prefetch disabled
+      const recalled =
+        settings.memory.fastModelPrefetch || this.memory.listAll().length > 0
+          ? await Promise.race([
+              this.memory.prefetchRecall({ sessionId, query: currentText }),
+              new Promise<{ records: []; trackAUsed: false; trackBUsed: false; totalBytes: 0; elapsedMs: number }>(
+                (r) =>
+                  setTimeout(
+                    () => r({ records: [], trackAUsed: false, trackBUsed: false, totalBytes: 0, elapsedMs: 120 }),
+                    120
+                  )
+              ),
+            ])
+          : { records: [], trackAUsed: false, trackBUsed: false, totalBytes: 0, elapsedMs: 0 };
       const matchedSkills = this.skills.matchRelevant(currentText);
       const contextPrefix: string[] = [];
       if (recalled.records.length > 0) {
@@ -2468,6 +2807,26 @@ export class LiteAgentRuntime {
         }
       }
 
+      // Round-28 (OpenCode-inspired): Auto-reconcile any crash-orphaned tool/call before continuing
+      this.store.reconcileOrphanToolCalls(sessionId);
+
+      // Round-28 (OpenCode-inspired): Hierarchical AGENTS.md / CLAUDE.md / .litecode/rules.md discovery
+      // Cached by SHA-256 per session so unchanged workspace rules never break prompt KV cache!
+      const discoveredInstructions = discoverWorkspaceInstructions(workspacePath);
+      if (
+        discoveredInstructions &&
+        this.sessionInstructionHashes.get(sessionId) !== discoveredInstructions.combinedHash
+      ) {
+        this.sessionInstructionHashes.set(sessionId, discoveredInstructions.combinedHash);
+        contextPrefix.push(discoveredInstructions.formattedBlock);
+      }
+
+      // Round-28: Capture pre-turn isolated Git-tree snapshot (bounded 500ms budget so T0->T1 stays fast)
+      const snapshotTreeBefore = await Promise.race([
+        this.snapshots.capture(workspacePath),
+        new Promise<null>((r) => setTimeout(() => r(null), 500)),
+      ]);
+
       if (contextPrefix.length > 0) {
         this.store.append(sessionId, {
           type: 'user/message',
@@ -2486,6 +2845,7 @@ export class LiteAgentRuntime {
       const userMessagePayload: Record<string, unknown> = {
         text: currentText,
         attachments: currentAttachments,
+        ...(snapshotTreeBefore ? { snapshotTreeBefore } : {}),
       };
       if (mediaBlocks.length > 0) {
         userMessagePayload.content = [
@@ -2510,25 +2870,16 @@ export class LiteAgentRuntime {
         this.broadcast({ type: 'session/metadata', metadata: updatedMeta });
         void this.refineSessionTitleAsync(sessionId, titleSeed, providerId, modelId);
       }
-      this.broadcast({ type: 'sessions/changed', groups: this.getGroupedSessions() });
+      // Defer sidebar session-list regrouping off the critical LLM dispatch path
+      setImmediate(() => {
+        this.broadcast({ type: 'sessions/changed', groups: this.getGroupedSessions() });
+      });
 
       let guards = this.sessionGuards.get(sessionId);
       if (!guards) {
         guards = createInitialLoopGuards();
         this.sessionGuards.set(sessionId, guards);
       }
-
-      const controller = new AbortController();
-      const startedAt = Date.now();
-      this.activeControllers.set(sessionId, controller);
-      this.activeStreams.set(sessionId, {
-        stepNumber: 0,
-        startedAt,
-        thinking: '',
-        text: '',
-        updatedAt: startedAt,
-      });
-      this.broadcast({ type: 'session/status', sessionId, running: true });
 
       let lastAssistantText = '';
       try {
@@ -2546,9 +2897,15 @@ export class LiteAgentRuntime {
             providerId,
             modelId,
             reasoningEffort,
-            systemPrompt: this.buildSystemPrompt(toolMode, settings, reasoningEffort),
+            systemPrompt: this.buildSystemPrompt(toolMode, settings, reasoningEffort, {
+              providerId,
+              modelId,
+            }),
             workspacePath,
             toolMode,
+            toolMask: this.browserBridge.isEnabled()
+              ? undefined
+              : { deny: [...BROWSER_TOOL_NAMES] },
             turnPermissionAxes,
             terminalId: activeTerminal.id,
             executionTerminal: {
@@ -2560,6 +2917,7 @@ export class LiteAgentRuntime {
             maxParallelToolCalls: settings.compaction.maxParallelToolCalls,
             // Round-16 Item 1: 0 = unlimited productive steps (no 30-min / 120-step cutoff)
             maxStepsPerTurn: 0,
+            clientSentAtMs: turnSentAtMs,
             guards,
             deps: {
               kernel: this.kernel,
@@ -2575,6 +2933,7 @@ export class LiteAgentRuntime {
               capturePage: this.pageCaptureHandler
                 ? (req) => this.capturePageWithPersistence(req)
                 : undefined,
+              browserControl: this.browserBridge,
             },
           },
           controller.signal
@@ -2649,6 +3008,10 @@ export class LiteAgentRuntime {
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         const errorCode = classifyLlmErrorCode(err);
+        const errorRawDetail =
+          err && typeof err === 'object' && typeof (err as { rawDetail?: unknown }).rawDetail === 'string'
+            ? String((err as { rawDetail?: string }).rawDetail)
+            : undefined;
         this.store.append(sessionId, {
           type: 'assistant/message',
           source: 'system',
@@ -2656,10 +3019,12 @@ export class LiteAgentRuntime {
             text: `任务已中止（错误码：${errorCode}）：${message}`,
             error: message,
             errorCode,
+            ...(errorRawDetail ? { errorRawDetail } : {}),
           },
         });
       } finally {
         this.flushCoalescedDeltas(sessionId);
+        this.store.flush(sessionId);
         this.streamDeltaBuffers.delete(sessionId);
         this.activeControllers.delete(sessionId);
         this.activeStreams.delete(sessionId);
@@ -2673,6 +3038,7 @@ export class LiteAgentRuntime {
       if (nextQueued) {
         currentText = nextQueued.text;
         currentAttachments = undefined;
+        turnSentAtMs = Date.now();
       } else {
         currentText = undefined;
       }
@@ -2726,6 +3092,114 @@ export class LiteAgentRuntime {
       }
     }
     return cap;
+  }
+
+  getBrowserBridgeStatus(): BrowserBridgeStatus {
+    return this.browserBridge.getStatus();
+  }
+
+  async setBrowserControlEnabled(
+    enabled: boolean,
+    portOverride?: number
+  ): Promise<{ status: BrowserBridgeStatus; settings: LiteAgentSettings; revision: number }> {
+    const snap = this.settingsScope.getSnapshot();
+    const cur = snap.value.tools?.browserControl;
+    const token =
+      cur?.authToken && cur.authToken.trim().length >= 16
+        ? cur.authToken.trim()
+        : this.browserBridge.getAuthToken();
+    const requestedPort =
+      typeof portOverride === 'number' && Number.isFinite(portOverride) && portOverride >= 0
+        ? Math.round(portOverride)
+        : cur?.port ?? this.browserBridge.getPort();
+
+    const status = await this.browserBridge.configure({
+      enabled,
+      port: requestedPort,
+      authToken: token,
+    });
+
+    const latestSnap = this.settingsScope.getSnapshot();
+    const updatedSnap = this.settingsScope.patch(latestSnap.revision, {
+      tools: {
+        ...(latestSnap.value.tools ?? { defaultTerminal: 'auto' }),
+        browserControl: {
+          enabled: status.enabled,
+          port: status.port,
+          authToken: status.authToken,
+        },
+      },
+    });
+    return {
+      status,
+      settings: updatedSnap.value,
+      revision: updatedSnap.revision,
+    };
+  }
+
+  prepareBrowserExtension(): { extensionDir: string; status: BrowserBridgeStatus } {
+    const extensionDir = this.browserBridge.prepareExtensionDir();
+    return { extensionDir, status: this.browserBridge.getStatus() };
+  }
+
+  async regenerateBrowserBridgeToken(): Promise<{
+    status: BrowserBridgeStatus;
+    settings: LiteAgentSettings;
+    revision: number;
+  }> {
+    const newToken = crypto.randomBytes(16).toString('hex');
+    const cur = this.browserBridge.getStatus();
+    const status = await this.browserBridge.configure({
+      enabled: cur.enabled,
+      port: cur.port,
+      authToken: newToken,
+    });
+    const snap = this.settingsScope.getSnapshot();
+    const updatedSnap = this.settingsScope.patch(snap.revision, {
+      tools: {
+        ...(snap.value.tools ?? { defaultTerminal: 'auto' }),
+        browserControl: {
+          enabled: status.enabled,
+          port: status.port,
+          authToken: status.authToken,
+        },
+      },
+    });
+    return {
+      status,
+      settings: updatedSnap.value,
+      revision: updatedSnap.revision,
+    };
+  }
+
+  private async persistBrowserScreenshot(
+    shot: BrowserScreenshotResult
+  ): Promise<BrowserScreenshotResult> {
+    if (!shot.ok || !shot.imageBase64 || shot.captureMediaUrl) {
+      return shot;
+    }
+    try {
+      const mimeType = shot.mimeType || 'image/jpeg';
+      const ext = mimeType.includes('png') ? '.png' : '.jpg';
+      const filename = `browser_capture_${Date.now().toString(36)}${ext}`;
+      const buf = Buffer.from(shot.imageBase64, 'base64');
+      const stored = this.attachments.put(buf, {
+        name: filename,
+        mimeType,
+        kind: 'image',
+        width: shot.width,
+        height: shot.height,
+      });
+      const fullPath = this.attachments.getFullPath(stored.id) ?? undefined;
+      return {
+        ...shot,
+        captureAttachmentId: stored.id,
+        captureMediaUrl: `${this.httpBaseUrl}/media/${encodeURIComponent(stored.id)}`,
+        captureLocalPath: fullPath,
+      };
+    } catch {
+      return shot;
+    }
   }
 
   async dispose(): Promise<void> {

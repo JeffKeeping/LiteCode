@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { usePresence } from './Presence';
 
 interface CrispTooltipProps {
   label: string;
@@ -14,7 +15,7 @@ export const CrispTooltip: React.FC<CrispTooltipProps> = ({
   label,
   sublabel,
   placement = 'top',
-  delayMs = 260,
+  delayMs = 200,
   disabled = false,
   children,
 }) => {
@@ -22,6 +23,8 @@ export const CrispTooltip: React.FC<CrispTooltipProps> = ({
   const [coords, setCoords] = useState<{ top: number; left: number } | null>(null);
   const anchorRef = useRef<HTMLSpanElement>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const presence = usePresence(visible && !disabled, 110);
 
   const clearTimer = useCallback(() => {
     if (timerRef.current) {
@@ -73,16 +76,19 @@ export const CrispTooltip: React.FC<CrispTooltipProps> = ({
       className="crisp-tooltip-anchor"
       onMouseEnter={show}
       onMouseLeave={hide}
-      onMouseDown={hide}
+      onPointerDown={hide}
+      onClick={hide}
       onBlur={hide}
     >
       {children}
-      {visible &&
+      {presence.present &&
         coords &&
         typeof document !== 'undefined' &&
         createPortal(
           <div
             className={`crisp-tooltip-bubble ${placement}`}
+            data-state={presence.state}
+            onAnimationEnd={presence.onAnimationEnd}
             role="tooltip"
             style={{ top: coords.top, left: coords.left }}
           >

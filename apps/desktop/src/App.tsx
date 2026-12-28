@@ -1,11 +1,12 @@
-import React, { startTransition, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ArrowDown, Check, Copy, Loader2, Pencil, Play, Undo2 } from 'lucide-react';
+import React, { lazy, startTransition, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { ArrowDown, Check, Copy, GitBranch, Loader2, Pencil, Play, RotateCcw, Undo2 } from 'lucide-react';
 import { LiteAgentRpcClient } from './rpc-client';
 import { I18nProvider, useI18n, useRotatingHeroHeadline } from './i18n';
 import type {
   AppUpdateState,
   AttachmentMeta,
   BootstrapPayload,
+  BrowserBridgeStatus,
   DetectedTerminal,
   FilePreviewData,
   InboxQueueState,
@@ -19,7 +20,6 @@ import type {
   SessionDeleteImpact,
   SessionEvent,
   SessionMetadata,
-  StreamingEditState,
   TurnOutlineItem,
   UsageAnalyticsSummary,
   WorkspaceSessionGroup,
@@ -37,7 +37,7 @@ import {
   PromptComposer,
   type ComposerDraftOverride,
 } from './components/PromptComposer';
-import { MediaLightbox, type LightboxMediaItem } from './components/MediaLightbox';
+import type { LightboxMediaItem } from './components/MediaLightbox';
 import { ApprovalCard } from './components/ToolCards';
 import { ExecutionTimeline, type TimelineStepItem } from './components/ExecutionTimeline';
 import {
@@ -46,17 +46,41 @@ import {
 } from './components/ChangedFilesSummaryCard';
 import { VirtualizedFeed, type VirtualizedFeedHandle } from './components/VirtualizedFeed';
 import { cancelSmoothScroll, smoothScrollTo } from './utils/smoothScroll';
+import {
+  liveStreamStore,
+  useSessionLiveStream,
+  useSessionRunning,
+  useSessionTimer,
+} from './utils/liveStreamStore';
 import { FloatingTurnMinimap } from './components/FloatingTurnMinimap';
 import { MarkdownRenderer } from './components/MarkdownRenderer';
-import { InspectorPane } from './components/InspectorPane';
+import { SessionFindBar } from './components/SessionFindBar';
+import type { DiffDrawerTarget, DiffLineComment } from './components/DiffInspectorDrawer';
 import {
-  countUnifiedDiffLines,
-  DiffInspectorDrawer,
-  type DiffDrawerTarget,
-} from './components/DiffInspectorDrawer';
-import { SettingsModal, type SettingsSectionId } from './components/SettingsModal';
+  PINNED_STATE,
+  canAutoPinScroll,
+  transitionScrollLock,
+  type ScrollLockEvent,
+  type ScrollLockState,
+} from './utils/scrollLockMachine';
+import type { SettingsSectionId } from './components/SettingsModal';
+import { ActivePopoverProvider, usePresence } from './components/Presence';
 import { ToastHost, type ToastItem } from './components/ToastHost';
 import { ErrorBoundary } from './components/ErrorBoundary';
+
+// Round-26 P0 (Code Splitting): Lazy-load heavy secondary drawers/modals off the cold-start bundle
+const LazyDiffInspectorDrawer = lazy(() =>
+  import('./components/DiffInspectorDrawer').then((m) => ({ default: m.DiffInspectorDrawer }))
+);
+const LazyInspectorPane = lazy(() =>
+  import('./components/InspectorPane').then((m) => ({ default: m.InspectorPane }))
+);
+const LazySettingsModal = lazy(() =>
+  import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal }))
+);
+const LazyMediaLightbox = lazy(() =>
+  import('./components/MediaLightbox').then((m) => ({ default: m.MediaLightbox }))
+);
 
 const DEFAULT_SETTINGS: LiteAgentSettings = {
   account: {
@@ -116,13 +140,6 @@ interface SessionClientBuffer {
   turnOutline?: TurnOutlineItem[];
   turnOutlineComplete?: boolean;
   projection: ProjectionSnapshot | null;
-  running: boolean;
-  startedAt: number | null;
-  lastDurationMs: number | null;
-  tokensPerSec: number | null;
-  thinking: string;
-  text: string;
-  streamingEdits?: Record<string, StreamingEditState>;
 }
 
 const EMPTY_BUFFER: SessionClientBuffer = {
@@ -132,13 +149,6 @@ const EMPTY_BUFFER: SessionClientBuffer = {
   turnOutline: [],
   turnOutlineComplete: true,
   projection: null,
-  running: false,
-  startedAt: null,
-  lastDurationMs: null,
-  tokensPerSec: null,
-  thinking: '',
-  text: '',
-  streamingEdits: undefined,
 };
 
 function summarizeClientTurnPrompt(ev: SessionEvent): string {
@@ -179,33 +189,6 @@ function extractTurnOutlineFromClientEvents(events: readonly SessionEvent[]): Tu
   return out;
 }
 
-/**
- * Surrogate-pair safe adaptive slice for 60fps rAF Token Smoothing.
- * Scales release speed dynamically to queue depth: silky typewriter feel on small bursts,
- * rapid catch-up on large bursts with zero visual lag.
- */
-function takeAdaptiveSmoothChunk(raw: string): { chunk: string; rest: string } {
-  const len = raw.length;
-  if (len <= 0) return { chunk: '', rest: '' };
-  let count: number;
-  if (len <= 10) count = Math.min(len, 3);
-  else if (len <= 48) count = Math.ceil(len / 5);
-  else if (len <= 200) count = Math.ceil(len / 3.5);
-  else count = Math.ceil(len / 2);
-
-  // Never split a UTF-16 surrogate pair
-  if (count < len) {
-    const code = raw.charCodeAt(count - 1);
-    if (code >= 0xd800 && code <= 0xdbff) {
-      count += 1;
-    }
-  }
-  return {
-    chunk: raw.slice(0, count),
-    rest: raw.slice(count),
-  };
-}
-
 function formatElapsedTabular(ms: number): string {
   const totalSec = Math.max(0, Math.floor(ms / 1000));
   const hrs = Math.floor(totalSec / 3600);
@@ -216,13 +199,12 @@ function formatElapsedTabular(ms: number): string {
   return `${pad(mins)}:${pad(secs)}`;
 }
 
-/* Bug #3 & Round-9 Item 6 & Round-15 Item 4: Pinned Borderless Execution Timer + 5s Throttled Throughput */
+/* Round-26 P0: Self-subscribed isolated leaf timer — NEVER re-renders App/Sidebar/History! */
 const PinnedExecutionTimer: React.FC<{
-  running: boolean;
-  startedAt: number | null;
-  lastDurationMs: number | null;
-  tokensPerSec: number | null;
-}> = React.memo(({ running, startedAt, lastDurationMs, tokensPerSec }) => {
+  sessionId: string | null;
+  hasPersistedTailMetrics?: boolean;
+}> = React.memo(({ sessionId, hasPersistedTailMetrics = false }) => {
+  const { running, startedAt, lastDurationMs, tokensPerSec } = useSessionTimer(sessionId);
   const { t } = useI18n();
   const [now, setNow] = useState(() => Date.now());
   const [displayedTps, setDisplayedTps] = useState<number | null>(tokensPerSec);
@@ -231,7 +213,8 @@ const PinnedExecutionTimer: React.FC<{
   useEffect(() => {
     if (!running || !startedAt) return;
     setNow(Date.now());
-    const id = setInterval(() => setNow(Date.now()), 250);
+    // 1000ms cadence matches HH:MM:SS / MM:SS display precision (4x less timer churn than 250ms!)
+    const id = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(id);
   }, [running, startedAt]);
 
@@ -292,7 +275,7 @@ const PinnedExecutionTimer: React.FC<{
     );
   }
 
-  if (lastDurationMs !== null && lastDurationMs > 0) {
+  if (!hasPersistedTailMetrics && lastDurationMs !== null && lastDurationMs > 0) {
     return (
       <div className="conversation-timer-row">
         <BrandTimerIcon size={12.5} strokeWidth={1.65} />
@@ -311,6 +294,33 @@ const PinnedExecutionTimer: React.FC<{
   return null;
 });
 
+/* Round-34 P1: Persisted per-turn elapsed/throughput footer strictly anchored right after each turn's ChangedFilesSummaryCard and before any next-turn model_switch divider */
+const TurnMetricsRow: React.FC<{
+  durationMs: number;
+  tokensPerSec?: number | null;
+}> = React.memo(({ durationMs, tokensPerSec }) => {
+  const { t } = useI18n();
+  const tpsText =
+    typeof tokensPerSec === 'number' && Number.isFinite(tokensPerSec) && tokensPerSec > 0
+      ? `${Math.round(tokensPerSec)} token/s`
+      : null;
+  return (
+    <div className="msg-row">
+      <div className="conversation-timer-row">
+        <BrandTimerIcon size={12.5} strokeWidth={1.65} />
+        <span>{t('timerFinished')}</span>
+        <span className="timer-digits">{formatElapsedTabular(durationMs)}</span>
+        {tpsText && (
+          <>
+            <span className="timer-sep">·</span>
+            <span className="timer-tps">{tpsText}</span>
+          </>
+        )}
+      </div>
+    </div>
+  );
+});
+
 const DeleteSessionDialog: React.FC<{
   impact: SessionDeleteImpact | null;
   deleting: boolean;
@@ -318,36 +328,12 @@ const DeleteSessionDialog: React.FC<{
   onConfirm: (sessionId: string) => void;
 }> = ({ impact, deleting, onCancel, onConfirm }) => {
   const { t } = useI18n();
-  const [renderedImpact, setRenderedImpact] = useState<SessionDeleteImpact | null>(impact);
-  const [closing, setClosing] = useState(false);
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastImpactRef = useRef<SessionDeleteImpact | null>(impact);
+  if (impact) lastImpactRef.current = impact;
+  const presence = usePresence(Boolean(impact), 150);
+  const shown = impact ?? lastImpactRef.current;
 
-  useEffect(() => {
-    if (impact) {
-      if (timerRef.current) {
-        clearTimeout(timerRef.current);
-        timerRef.current = null;
-      }
-      setClosing(false);
-      setRenderedImpact(impact);
-    } else if (renderedImpact) {
-      setClosing(true);
-      if (timerRef.current) clearTimeout(timerRef.current);
-      timerRef.current = setTimeout(() => {
-        timerRef.current = null;
-        setRenderedImpact(null);
-        setClosing(false);
-      }, 145);
-    }
-  }, [impact, renderedImpact]);
-
-  useEffect(() => {
-    return () => {
-      if (timerRef.current) clearTimeout(timerRef.current);
-    };
-  }, []);
-
-  if (!renderedImpact) return null;
+  if (!presence.present || !shown) return null;
 
   const formatKind = (kind: SessionDeleteImpact['files'][number]['kind']) => {
     if (kind === 'session_log') return t('fileKindSessionLog');
@@ -363,7 +349,8 @@ const DeleteSessionDialog: React.FC<{
   return (
     <div
       className="modal-scrim"
-      data-state={closing ? 'closing' : 'open'}
+      data-state={presence.state}
+      onAnimationEnd={presence.onAnimationEnd}
       role="alertdialog"
       aria-modal="true"
       aria-labelledby="delete-dialog-title"
@@ -381,10 +368,10 @@ const DeleteSessionDialog: React.FC<{
           {t('deleteDialogFilesTitle')}
         </div>
         <div className="affected-files-box">
-          {renderedImpact.files.length === 0 ? (
+          {shown.files.length === 0 ? (
             <div className="muted-note">{t('deleteDialogNoFiles')}</div>
           ) : (
-            renderedImpact.files.map((f) => (
+            shown.files.map((f) => (
               <div className="affected-file-row" key={f.path}>
                 <span className="tonal-meta-chip">{formatKind(f.kind)}</span>
                 <span className="affected-file-path" title={f.path}>
@@ -411,7 +398,7 @@ const DeleteSessionDialog: React.FC<{
             type="button"
             className={`btn-destructive ${deleting ? 'loading' : ''}`}
             disabled={deleting}
-            onClick={() => onConfirm(renderedImpact.sessionId)}
+            onClick={() => onConfirm(shown.sessionId)}
           >
             {deleting && <Loader2 size={13.5} strokeWidth={2.2} className="btn-spin" />}
             <span>{deleting ? t('deletingLabel') : t('confirm')}</span>
@@ -438,15 +425,19 @@ const UserMessageRow: React.FC<{
   eventId: string;
   text: string;
   attachments?: AttachmentMeta[];
+  hasSnapshot?: boolean;
+  findHighlighted?: boolean;
   disabled?: boolean;
   freshLaunch?: boolean;
   onEdit: (eventId: string, text: string, attachments?: AttachmentMeta[]) => void;
-  onRecall: (eventId: string) => void;
+  onRecall: (eventId: string, restoreFiles?: boolean) => void;
+  onFork: (eventId: string) => void;
   onCopied?: () => void;
   onOpenFilePreview: (filePath: string) => void;
   onOpenMediaLightbox: (item: LightboxMediaItem) => void;
-}> = React.memo(({ eventId, text, attachments, disabled, freshLaunch, onEdit, onRecall, onCopied, onOpenFilePreview, onOpenMediaLightbox }) => {
-  const { t } = useI18n();
+}> = React.memo(({ eventId, text, attachments, hasSnapshot, findHighlighted, disabled, freshLaunch, onEdit, onRecall, onFork, onCopied, onOpenFilePreview, onOpenMediaLightbox }) => {
+  const { t, locale } = useI18n();
+  const isEn = locale === 'en-US';
   const [copied, setCopied] = useState(false);
 
   const mediaAtts = useMemo(
@@ -510,7 +501,10 @@ const UserMessageRow: React.FC<{
   };
 
   return (
-    <div className={`msg-row user ${freshLaunch ? 'fresh-launch' : ''}`} data-turn-id={eventId}>
+    <div
+      className={`msg-row user ${freshLaunch ? 'fresh-launch' : ''} ${findHighlighted ? 'find-match-pulse' : ''}`}
+      data-turn-id={eventId}
+    >
       <div className="user-msg-group">
         {mediaAtts.length > 0 && (
           <div className="user-msg-media-strip">
@@ -604,11 +598,33 @@ const UserMessageRow: React.FC<{
           </button>
           <button
             type="button"
+            className="user-msg-action-btn"
+            disabled={disabled}
+            title={isEn ? 'Fork session from here' : '从此轮分叉为新会话'}
+            aria-label={isEn ? 'Fork session from here' : '从此轮分叉为新会话'}
+            onClick={() => onFork(eventId)}
+          >
+            <GitBranch size={13} strokeWidth={1.65} />
+          </button>
+          {hasSnapshot && (
+            <button
+              type="button"
+              className="user-msg-action-btn danger"
+              disabled={disabled}
+              title={isEn ? 'Undo turn & restore workspace files' : '撤回此轮并恢复工作区文件快照'}
+              aria-label={isEn ? 'Undo turn & restore workspace files' : '撤回此轮并恢复工作区文件快照'}
+              onClick={() => onRecall(eventId, true)}
+            >
+              <RotateCcw size={13} strokeWidth={1.65} />
+            </button>
+          )}
+          <button
+            type="button"
             className="user-msg-action-btn danger"
             disabled={disabled}
             title={t('actionRecall')}
             aria-label={t('actionRecall')}
-            onClick={() => onRecall(eventId)}
+            onClick={() => onRecall(eventId, false)}
           >
             <Undo2 size={13} strokeWidth={1.65} />
           </button>
@@ -618,31 +634,64 @@ const UserMessageRow: React.FC<{
   );
 });
 
-/* Round-9 Item 3: Render-isolated assistant Markdown block so 60fps streaming never re-renders history */
+/* Round-9 Item 3 + Round-30 P1: Render-isolated assistant Markdown block + collapsible raw error details */
 const AssistantMessageRow: React.FC<{
   text: string;
   interrupted?: boolean;
   streaming?: boolean;
+  errorRawDetail?: string;
+  findHighlighted?: boolean;
   onOpenFilePreview: (filePath: string) => void;
-}> = React.memo(({ text, interrupted, streaming, onOpenFilePreview }) => {
+}> = React.memo(({ text, interrupted, streaming, errorRawDetail, findHighlighted, onOpenFilePreview }) => {
   const { t } = useI18n();
   return (
-    <div className="msg-row">
+    <div className={`msg-row ${findHighlighted ? 'find-match-pulse' : ''}`}>
       <div className={`msg-assistant ${streaming ? 'streaming' : ''}`}>
         <ErrorBoundary compact>
           <MarkdownRenderer text={text} onOpenFilePreview={onOpenFilePreview} />
         </ErrorBoundary>
+        {errorRawDetail && (
+          <details className="error-raw-details">
+            <summary className="error-raw-summary">{t('errorViewDetails')}</summary>
+            <pre className="error-raw-pre">{errorRawDetail}</pre>
+          </details>
+        )}
       </div>
       {interrupted && <span className="muted-note">[{t('interruptedNote')}]</span>}
     </div>
   );
 });
 
+/* Round-31 P1: Minimalist centered Model Switch Divider (non-payload persisted UI separator) */
+const ModelSwitchDividerRow: React.FC<{
+  modelName: string;
+  reasoningEffort?: ReasoningEffort;
+  supportsReasoning?: boolean;
+}> = React.memo(({ modelName, reasoningEffort, supportsReasoning }) => {
+  const { t, effortLabel } = useI18n();
+  const showEffort =
+    supportsReasoning !== false &&
+    Boolean(reasoningEffort) &&
+    reasoningEffort !== 'off';
+  const label = showEffort
+    ? `${t('modelSwitchPrefix')}${modelName} · ${effortLabel(reasoningEffort!)}`
+    : `${t('modelSwitchPrefix')}${modelName}`;
+  return (
+    <div className="model-switch-divider" role="separator" aria-label={label}>
+      <span className="model-switch-divider-line" aria-hidden="true" />
+      <span className="model-switch-divider-label">{label}</span>
+      <span className="model-switch-divider-line" aria-hidden="true" />
+    </div>
+  );
+});
+
 type ConversationSegment =
-  | { kind: 'user'; id: string; turnId: string; text: string; attachments?: AttachmentMeta[] }
+  | { kind: 'user'; id: string; turnId: string; text: string; attachments?: AttachmentMeta[]; hasSnapshot?: boolean }
   | { kind: 'timeline'; id: string; turnId: string; items: TimelineStepItem[]; isActiveTurnTail?: boolean }
-  | { kind: 'assistant_text'; id: string; turnId: string; text: string; interrupted?: boolean; streaming?: boolean }
-  | { kind: 'changed_files'; id: string; turnId: string; files: ChangedFileEntry[] };
+  | { kind: 'assistant_text'; id: string; turnId: string; text: string; interrupted?: boolean; streaming?: boolean; errorRawDetail?: string }
+  | { kind: 'changed_files'; id: string; turnId: string; files: ChangedFileEntry[] }
+  | { kind: 'turn_metrics'; id: string; turnId: string; durationMs: number; tokensPerSec?: number | null }
+  | { kind: 'model_switch'; id: string; turnId: string; modelName: string; reasoningEffort?: ReasoningEffort; supportsReasoning?: boolean };
 
 function splitDisplayPath(rawPath: string): { fileName: string; dirPath: string } {
   const normalized = rawPath.replace(/\\/g, '/').replace(/\/+$/, '');
@@ -654,19 +703,24 @@ function splitDisplayPath(rawPath: string): { fileName: string; dirPath: string 
   };
 }
 
+interface PersistedConversationState {
+  segments: ConversationSegment[];
+  pendingTimeline: TimelineStepItem[];
+  turnChangedFiles: ChangedFileEntry[];
+  currentTurnAnchor: string;
+  turnTimelineOrdinal: number;
+  persistedCallIds: Set<string>;
+}
+
 /**
- * Groups persisted events + active session live stream into clean chronological segments
- * with 100% STABLE turn-anchored keys (Round-9 Item 1) so outer ExecutionTimeline containers
- * NEVER unmount/remount or flash-collapse when new steps arrive mid-turn.
+ * Round-25 P0 (Render Isolation & Zero Main-Thread LCS Diff):
+ * Folds persisted SessionEvents ONLY when `events` changes — NEVER on streaming text/thinking deltas.
+ * Uses backend-precomputed addedLines/removedLines instead of O(N*M) LCS diff on the UI thread!
  */
-function buildConversationSegments(
+function buildPersistedConversationState(
   events: readonly SessionEvent[],
-  liveThinking: string,
-  liveText: string,
-  showThinking: boolean,
-  sessionRunning: boolean,
-  streamingEdits?: Record<string, StreamingEditState>
-): ConversationSegment[] {
+  showThinking: boolean
+): PersistedConversationState {
   const safeEvents = Array.isArray(events) ? events : [];
   const toolResultsByCallId = new Map<string, SessionEvent>();
   const persistedCallIds = new Set<string>();
@@ -727,12 +781,14 @@ function buildConversationSegments(
         attachments: Array.isArray(ev.payload.attachments)
           ? (ev.payload.attachments as AttachmentMeta[])
           : undefined,
+        hasSnapshot:
+          typeof ev.payload.snapshotTreeBefore === 'string' &&
+          ev.payload.snapshotTreeBefore.length > 0,
       });
     } else if (ev.type === 'tool/call') {
       const callId = String(ev.payload.toolCallId ?? '');
       const toolName = String(ev.payload.toolName ?? '');
       const resEv = toolResultsByCallId.get(callId);
-      const liveEdit = !resEv && callId ? streamingEdits?.[callId] : undefined;
       pendingTimeline.push({
         id: callId ? `tool_call_${callId}` : `tool_${ev.id}`,
         kind: 'tool',
@@ -741,10 +797,6 @@ function buildConversationSegments(
         callCard: ev.payload.callCard,
         resultCard: resEv?.payload?.resultCard,
         pending: !resEv,
-        liveBytesWritten: liveEdit?.bytesWritten,
-        liveAddedLines: liveEdit?.addedLines,
-        liveRemovedLines: liveEdit?.removedLines,
-        liveCreated: liveEdit?.created,
         timestamp: ev.timestamp,
       });
 
@@ -768,54 +820,37 @@ function buildConversationSegments(
             : resEv?.id
               ? String(resEv.id)
               : undefined;
-          const exactCounts =
-            !isDeferred && (beforeStr.length > 0 || afterStr.length > 0)
-              ? countUnifiedDiffLines(beforeStr, afterStr)
-              : null;
+          // Use backend-precomputed exact line counts (O(1) — zero main-thread LCS freeze!)
           const added =
-            exactCounts !== null
-              ? exactCounts.added
-              : typeof rc.addedLines === 'number'
-                ? rc.addedLines
-                : afterStr
-                  ? afterStr.split(/\r?\n/).length
-                  : 0;
+            typeof rc.addedLines === 'number'
+              ? rc.addedLines
+              : afterStr
+                ? afterStr.split(/\r?\n/).length
+                : 0;
           const removed =
-            exactCounts !== null
-              ? exactCounts.removed
-              : typeof rc.removedLines === 'number'
-                ? rc.removedLines
-                : beforeStr
-                  ? beforeStr.split(/\r?\n/).length
-                  : 0;
+            typeof rc.removedLines === 'number'
+              ? rc.removedLines
+              : beforeStr
+                ? beforeStr.split(/\r?\n/).length
+                : 0;
           const isCreatedOp = Boolean(rc.meta?.created) || toolName === 'create_file';
           const prevEntry = turnChangedFiles.get(rawPath);
           if (prevEntry) {
             if (prevEntry.createdFirst) {
-              // File was created earlier in this same turn and subsequently edited:
-              // show the latest edit window (before -> after) so deleted lines & counts match 100%!
               prevEntry.before = beforeStr;
               prevEntry.after = afterStr;
               prevEntry.addedLines = added;
               prevEntry.removedLines = removed;
               prevEntry.deferredDiffEventId = resultEventId;
               prevEntry.beforeDiffEventId = resultEventId;
-              prevEntry.needsHydration = isDeferred;
+              prevEntry.needsHydration = isDeferred || (!beforeStr && !afterStr);
             } else {
-              // Existing file modified multiple times in this turn:
-              // compare turn-initial before (firstEventId) against latest after (resultEventId).
               prevEntry.after = afterStr;
               prevEntry.deferredDiffEventId = resultEventId;
               prevEntry.beforeDiffEventId = prevEntry.firstEventId;
-              if (prevEntry.needsHydration || isDeferred) {
-                prevEntry.needsHydration = true;
-                prevEntry.addedLines = added;
-                prevEntry.removedLines = removed;
-              } else {
-                const netCounts = countUnifiedDiffLines(prevEntry.before, afterStr);
-                prevEntry.addedLines = netCounts.added;
-                prevEntry.removedLines = netCounts.removed;
-              }
+              prevEntry.needsHydration = true;
+              prevEntry.addedLines += added;
+              prevEntry.removedLines += removed;
             }
           } else {
             const { fileName, dirPath } = splitDisplayPath(rawPath);
@@ -829,7 +864,7 @@ function buildConversationSegments(
               after: afterStr,
               deferredDiffEventId: resultEventId,
               beforeDiffEventId: resultEventId,
-              needsHydration: isDeferred,
+              needsHydration: isDeferred || (!beforeStr && !afterStr),
               createdFirst: isCreatedOp,
               firstEventId: resultEventId,
             });
@@ -855,76 +890,257 @@ function buildConversationSegments(
           turnId: currentTurnAnchor,
           text,
           interrupted: Boolean(ev.payload.interrupted),
+          errorRawDetail:
+            typeof ev.payload.errorRawDetail === 'string' && ev.payload.errorRawDetail.trim()
+              ? ev.payload.errorRawDetail
+              : undefined,
+        });
+      }
+    } else if (ev.type === 'turn/end') {
+      // Round-34 P1: Close out the completed turn atomically: [assistant_text] -> [changed_files] -> [turn_metrics]
+      // so any subsequent on-send `model/switch` divider strictly renders BELOW the previous turn's timer!
+      flushTimeline();
+      flushChangedFiles();
+      const durationMs =
+        typeof ev.payload.durationMs === 'number' && Number.isFinite(ev.payload.durationMs)
+          ? ev.payload.durationMs
+          : 0;
+      if (durationMs > 0) {
+        const tps =
+          typeof ev.payload.tokensPerSec === 'number' &&
+          Number.isFinite(ev.payload.tokensPerSec) &&
+          ev.payload.tokensPerSec > 0
+            ? ev.payload.tokensPerSec
+            : null;
+        segments.push({
+          kind: 'turn_metrics',
+          id: `tm_${ev.id}`,
+          turnId: currentTurnAnchor,
+          durationMs,
+          tokensPerSec: tps,
+        });
+      }
+    } else if (ev.type === 'model/switch') {
+      flushTimeline();
+      flushChangedFiles();
+      const modelName = String(ev.payload.modelName ?? ev.payload.modelId ?? '').trim();
+      if (modelName) {
+        segments.push({
+          kind: 'model_switch',
+          id: ev.id,
+          turnId: currentTurnAnchor,
+          modelName,
+          reasoningEffort:
+            typeof ev.payload.reasoningEffort === 'string'
+              ? (ev.payload.reasoningEffort as ReasoningEffort)
+              : undefined,
+          supportsReasoning: ev.payload.supportsReasoning !== false,
         });
       }
     }
   }
 
-  // Append active live stream seamlessly at the tail of the current session
-  if (showThinking && typeof liveThinking === 'string' && liveThinking.trim()) {
-    pendingTimeline.push({
-      id: 'live_thinking',
-      kind: 'thinking',
-      text: liveThinking,
-      streaming: true,
-    });
-  }
-  // Round-15 Item 1: Immediately mount streaming file edit steps with live +xx / -xx before tool_call_complete!
-  if (sessionRunning && streamingEdits) {
-    const activeEntries = Object.values(streamingEdits);
-    for (const edit of activeEntries) {
-      if (!edit.toolCallId || persistedCallIds.has(edit.toolCallId)) continue;
-      if (!edit.path) continue;
-      pendingTimeline.push({
-        id: `tool_call_${edit.toolCallId}`,
-        kind: 'tool',
-        toolName: edit.toolName,
-        args: { path: edit.path },
-        callCard: {
-          kind: 'diff',
-          title: edit.created ? '创建文件' : '编辑文件',
-          path: edit.path,
-        },
-        pending: true,
-        liveBytesWritten: edit.bytesWritten,
-        liveAddedLines: edit.addedLines,
-        liveRemovedLines: edit.removedLines,
-        liveCreated: edit.created,
-        timestamp: edit.updatedAt,
-      });
-    }
-  }
-  flushTimeline();
-
-  if (typeof liveText === 'string' && liveText.trim()) {
-    segments.push({
-      kind: 'assistant_text',
-      id: `live_text_${currentTurnAnchor}`,
-      turnId: currentTurnAnchor,
-      text: liveText,
-      streaming: true,
-    });
-  }
-
-  // Only render the tail turn's Changed Files Summary Card once the turn finishes (or when non-running)
-  if (!sessionRunning) {
-    flushChangedFiles();
-  }
-
-  // Mark the active turn's tail timeline so it stays smoothly open across inter-step pauses
-  if (sessionRunning) {
-    for (let i = segments.length - 1; i >= 0; i--) {
-      const seg = segments[i]!;
-      if (seg.kind === 'user') break;
-      if (seg.kind === 'timeline') {
-        seg.isActiveTurnTail = true;
-        break;
-      }
-    }
-  }
-
-  return segments;
+  return {
+    segments,
+    pendingTimeline,
+    turnChangedFiles: Array.from(turnChangedFiles.values()),
+    currentTurnAnchor,
+    turnTimelineOrdinal,
+    persistedCallIds,
+  };
 }
+
+/**
+ * Round-26 P0 (Leaf-Isolated Live Stream Tail):
+ * Subscribes directly to `liveStreamStore` via `useSyncExternalStore` so high-frequency 36ms
+ * streaming deltas update ONLY this tiny tail component — ZERO re-renders of `App`, `Sidebar`,
+ * `TitleBar`, `PromptComposer`, `VirtualizedFeed`, or any historical message above!
+ */
+const LiveTurnTail: React.FC<{
+  sessionId: string | null;
+  persisted: PersistedConversationState;
+  showThinking: boolean;
+  freshLaunchTurnId: string | null;
+  onOpenFilePreview: (filePath: string) => void;
+  onOpenDiffDrawer: (target: DiffDrawerTarget) => void;
+  onOpenMediaLightbox: (item: LightboxMediaItem) => void;
+  onContentGrow: () => void;
+}> = React.memo(
+  ({
+    sessionId,
+    persisted,
+    showThinking,
+    freshLaunchTurnId,
+    onOpenFilePreview,
+    onOpenDiffDrawer,
+    onOpenMediaLightbox,
+    onContentGrow,
+  }) => {
+    const live = useSessionLiveStream(sessionId);
+    const hasLiveFinalText = live.text.trim().length > 0;
+    const isAwaitingFirstToken =
+      live.running &&
+      !hasLiveFinalText &&
+      !live.thinking.trim() &&
+      persisted.pendingTimeline.length === 0 &&
+      (!live.streamingEdits || Object.keys(live.streamingEdits).length === 0);
+    const [waitingSlowFirstToken, setWaitingSlowFirstToken] = useState(false);
+
+    // Round-31 P1: After 15s waiting for first token, surface explicit "正在等待模型首包响应..." status
+    useEffect(() => {
+      if (!isAwaitingFirstToken || !live.startedAt) {
+        setWaitingSlowFirstToken(false);
+        return;
+      }
+      const elapsed = Date.now() - live.startedAt;
+      if (elapsed >= 15_000) {
+        setWaitingSlowFirstToken(true);
+        return;
+      }
+      setWaitingSlowFirstToken(false);
+      const timer = setTimeout(() => setWaitingSlowFirstToken(true), 15_000 - elapsed);
+      return () => clearTimeout(timer);
+    }, [isAwaitingFirstToken, live.startedAt]);
+
+    // Trigger throttled auto-scroll when live text/thinking grows
+    useEffect(() => {
+      if (live.text || live.thinking || live.running) {
+        onContentGrow();
+      }
+    }, [live.text, live.thinking, live.running, onContentGrow]);
+
+    const tailTimeline = useMemo(() => {
+      let items: TimelineStepItem[] = persisted.pendingTimeline;
+      let cloned = false;
+      const push = (it: TimelineStepItem) => {
+        if (!cloned) {
+          items = items.slice();
+          cloned = true;
+        }
+        items.push(it);
+      };
+
+      if (live.running && live.streamingEdits && items.length > 0) {
+        let patched = false;
+        const mapped = items.map((item) => {
+          if (item.kind !== 'tool' || !item.pending) return item;
+          const callId = item.id.startsWith('tool_call_') ? item.id.slice('tool_call_'.length) : '';
+          const liveEdit = callId ? live.streamingEdits?.[callId] : undefined;
+          if (!liveEdit) return item;
+          patched = true;
+          return {
+            ...item,
+            liveBytesWritten: liveEdit.bytesWritten,
+            liveAddedLines: liveEdit.addedLines,
+            liveRemovedLines: liveEdit.removedLines,
+            liveCreated: liveEdit.created,
+          };
+        });
+        if (patched) {
+          items = mapped;
+          cloned = true;
+        }
+      }
+
+      if (showThinking && live.thinking.trim()) {
+        push({
+          id: 'live_thinking',
+          kind: 'thinking',
+          text: live.thinking,
+          streaming: !hasLiveFinalText,
+        });
+      }
+
+      if (live.running && live.streamingEdits) {
+        for (const edit of Object.values(live.streamingEdits)) {
+          if (!edit.toolCallId || persisted.persistedCallIds.has(edit.toolCallId)) continue;
+          if (!edit.path) continue;
+          push({
+            id: `tool_call_${edit.toolCallId}`,
+            kind: 'tool',
+            toolName: edit.toolName,
+            args: { path: edit.path },
+            callCard: {
+              kind: 'diff',
+              title: edit.created ? '创建文件' : '编辑文件',
+              path: edit.path,
+            },
+            pending: true,
+            liveBytesWritten: edit.bytesWritten,
+            liveAddedLines: edit.addedLines,
+            liveRemovedLines: edit.removedLines,
+            liveCreated: edit.created,
+            timestamp: edit.updatedAt,
+          });
+        }
+      }
+
+      // Optimistic <100ms pulse before first SSE token arrives
+      if (live.running && !hasLiveFinalText && items.length === 0) {
+        push({
+          id: `live_connecting_${persisted.currentTurnAnchor}`,
+          kind: 'thinking',
+          text: '',
+          streaming: true,
+        });
+      }
+
+      return items;
+    }, [
+      hasLiveFinalText,
+      live.running,
+      live.streamingEdits,
+      live.thinking,
+      persisted.currentTurnAnchor,
+      persisted.pendingTimeline,
+      persisted.persistedCallIds,
+      showThinking,
+    ]);
+
+    const showChangedFiles = !live.running && persisted.turnChangedFiles.length > 0;
+    const isFreshReply = Boolean(
+      freshLaunchTurnId && persisted.currentTurnAnchor === freshLaunchTurnId
+    );
+
+    if (tailTimeline.length === 0 && !hasLiveFinalText && !showChangedFiles) {
+      return null;
+    }
+
+    return (
+      <div className="live-turn-tail">
+        {tailTimeline.length > 0 && (
+          <div className="msg-row">
+            <ExecutionTimeline
+              key={`tl_${persisted.currentTurnAnchor}_${persisted.turnTimelineOrdinal}`}
+              items={tailTimeline}
+              turnRunning={live.running && !hasLiveFinalText}
+              waitingFirstToken={waitingSlowFirstToken}
+              freshReply={isFreshReply}
+              onOpenFilePreview={onOpenFilePreview}
+              onOpenDiffDrawer={onOpenDiffDrawer}
+              onOpenMediaLightbox={onOpenMediaLightbox}
+            />
+          </div>
+        )}
+        {hasLiveFinalText && (
+          <AssistantMessageRow
+            text={live.text}
+            streaming
+            onOpenFilePreview={onOpenFilePreview}
+          />
+        )}
+        {showChangedFiles && (
+          <div className="msg-row">
+            <ChangedFilesSummaryCard
+              files={persisted.turnChangedFiles}
+              onOpenDiffDrawer={onOpenDiffDrawer}
+            />
+          </div>
+        )}
+      </div>
+    );
+  }
+);
 
 interface ShellProps {
   settings: LiteAgentSettings;
@@ -932,6 +1148,8 @@ interface ShellProps {
   providers: ProviderRouteConfig[];
   providerTemplates: ProviderRouteConfig[];
   availableTerminals: DetectedTerminal[];
+  browserBridgeStatus: BrowserBridgeStatus | null;
+  onSyncBrowserBridgeStatus: (status: BrowserBridgeStatus) => void;
   sessionGroups: WorkspaceSessionGroup[];
   clientRef: React.RefObject<LiteAgentRpcClient | null>;
   onPatchSettings: (patch: Partial<LiteAgentSettings>) => void;
@@ -945,6 +1163,7 @@ interface ShellProps {
   onRefreshTerminals: () => void;
   activeSessionId: string | null;
   loadingSessionId: string | null;
+  draftWorkspacePath: string | null;
   activeMeta: SessionMetadata | null;
   activeBuffer: SessionClientBuffer;
   loadingOlderHistory: boolean;
@@ -953,7 +1172,9 @@ interface ShellProps {
   onInstallUpdate: () => void;
   onLoadOlderHistory: (options?: { turns?: number; targetSeq?: number }) => Promise<number>;
   onLoadSession: (id: string) => Promise<void>;
+  onEnterDraft: (workspacePath?: string | null) => void;
   onResetSessionState: () => void;
+  onMarkOptimisticRunning: (sessionId: string, startedAt: number) => void;
   onUpdateActiveMeta: (meta: SessionMetadata) => void;
   onSetSessionDirect: (
     meta: SessionMetadata,
@@ -976,6 +1197,8 @@ const LiteAgentShell: React.FC<ShellProps> = ({
   providers,
   providerTemplates,
   availableTerminals,
+  browserBridgeStatus,
+  onSyncBrowserBridgeStatus,
   sessionGroups,
   clientRef,
   onPatchSettings,
@@ -984,6 +1207,7 @@ const LiteAgentShell: React.FC<ShellProps> = ({
   onRefreshTerminals,
   activeSessionId,
   loadingSessionId,
+  draftWorkspacePath,
   activeMeta,
   activeBuffer,
   loadingOlderHistory,
@@ -992,16 +1216,19 @@ const LiteAgentShell: React.FC<ShellProps> = ({
   onInstallUpdate,
   onLoadOlderHistory,
   onLoadSession,
+  onEnterDraft,
   onResetSessionState,
+  onMarkOptimisticRunning,
   onUpdateActiveMeta,
   onSetSessionDirect,
 }) => {
   const { t } = useI18n();
   const heroHeadline = useRotatingHeroHeadline(settings.account.language);
 
-  // Round-9 Item 2: Unified Directional Smart Scroll Detach refs & state (zero scroll fighting!)
+  // Round-9 Item 2 + Round-28 Pure Zero-Allocation ScrollLock FSM
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const feedRef = useRef<VirtualizedFeedHandle>(null);
+  const scrollLockStateRef = useRef<ScrollLockState>(PINNED_STATE);
   const isPinnedToBottomRef = useRef(true);
   const lastScrollTopRef = useRef(0);
   const upwardLockUntilRef = useRef(0);
@@ -1018,6 +1245,12 @@ const LiteAgentShell: React.FC<ShellProps> = ({
   const pendingJumpTurnIdRef = useRef<string | null>(null);
   const [jumpingTurnId, setJumpingTurnId] = useState<string | null>(null);
   const [showJumpToBottom, setShowJumpToBottom] = useState(false);
+
+  // Round-28: Diff inline review comments & floating Ctrl+F in-session find bar
+  const [reviewComments, setReviewComments] = useState<DiffLineComment[]>([]);
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState('');
+  const [findActiveIdx, setFindActiveIdx] = useState(0);
 
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -1052,57 +1285,84 @@ const LiteAgentShell: React.FC<ShellProps> = ({
   const conversationInnerRef = useRef<HTMLDivElement>(null);
   const permNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scrollRafRef = useRef<number | null>(null);
-  // Round-13 Item 2(2): Pre-computed UI Projection Snapshot Cache (12 sessions) — zero re-folding on revisit
-  const segmentsProjectionCacheRef = useRef<
+  // Round-25 P0: Cache ONLY persisted event folding (12 sessions) — streaming deltas never invalidate it!
+  const persistedStateCacheRef = useRef<
     Map<
       string,
       {
         events: SessionEvent[];
-        thinking: string;
-        text: string;
         showThinking: boolean;
-        running: boolean;
-        streamingEdits?: Record<string, StreamingEditState>;
-        segments: ConversationSegment[];
+        state: PersistedConversationState;
       }
     >
   >(new Map());
 
+  // Round-26 P0: Subscribe ONLY to primitive `running` boolean (flips twice per turn; 0 streaming renders!)
+  const sessionRunning = useSessionRunning(activeSessionId);
+  const lastAutoScrollAtRef = useRef(0);
+
   const scheduleScrollToBottom = useCallback(() => {
     if (isProgrammaticScrollingRef.current) return;
-    if (scrollRafRef.current !== null) {
-      cancelAnimationFrame(scrollRafRef.current);
-    }
+    const now = performance.now();
+    if (now - lastAutoScrollAtRef.current < 64 && scrollRafRef.current !== null) return;
+    if (scrollRafRef.current !== null) return;
     scrollRafRef.current = requestAnimationFrame(() => {
       scrollRafRef.current = null;
       if (isProgrammaticScrollingRef.current) return;
       const el = scrollContainerRef.current;
       if (!el) return;
-      if (isPinnedToBottomRef.current && Date.now() >= upwardLockUntilRef.current) {
+      if (canAutoPinScroll(scrollLockStateRef.current, Date.now())) {
+        lastAutoScrollAtRef.current = performance.now();
         el.scrollTop = el.scrollHeight;
         lastScrollTopRef.current = el.scrollTop;
       }
     });
   }, []);
 
-  // Round-20 Item 4 + Round-21 Item 2: Programmatic Scroll Lock synced directly with rAF easeInOutCubic lifecycle
-  const releaseProgrammaticScrollLock = useCallback(() => {
-    if (programmaticScrollTimerRef.current) {
-      clearTimeout(programmaticScrollTimerRef.current);
-      programmaticScrollTimerRef.current = null;
-    }
-    programmaticScrollEndCleanupRef.current?.();
-    programmaticScrollEndCleanupRef.current = null;
-    isProgrammaticScrollingRef.current = false;
-    const curEl = scrollContainerRef.current;
-    if (curEl) {
-      curEl.classList.remove('programmatic-scrolling');
-      lastScrollTopRef.current = curEl.scrollTop;
-    }
-  }, []);
+  const dispatchScrollLock = useCallback(
+    (event: ScrollLockEvent) => {
+      const prev = scrollLockStateRef.current;
+      const { state: next, effects } = transitionScrollLock(prev, event);
+      scrollLockStateRef.current = next;
+      isPinnedToBottomRef.current = next.mode === 'pinned';
+      isProgrammaticScrollingRef.current = next.mode === 'programmatic';
+      upwardLockUntilRef.current = next.upwardLockUntil;
+      if (prev.showJumpButton !== next.showJumpButton) {
+        setShowJumpToBottom(next.showJumpButton);
+      }
+      for (const eff of effects) {
+        if (eff === 'cancel-smooth-scroll') {
+          const el = scrollContainerRef.current;
+          if (el) cancelSmoothScroll(el);
+        } else if (eff === 'schedule-scroll-bottom') {
+          scheduleScrollToBottom();
+        }
+      }
+    },
+    [scheduleScrollToBottom]
+  );
+
+  // Round-20 Item 4 + Round-21 Item 2 + Round-28 FSM: Programmatic Scroll Lock synced with rAF easeInOutCubic
+  const releaseProgrammaticScrollLock = useCallback(
+    (pinnedAfter = false) => {
+      if (programmaticScrollTimerRef.current) {
+        clearTimeout(programmaticScrollTimerRef.current);
+        programmaticScrollTimerRef.current = null;
+      }
+      programmaticScrollEndCleanupRef.current?.();
+      programmaticScrollEndCleanupRef.current = null;
+      dispatchScrollLock({ type: 'programmatic.end', pinnedAfter });
+      const curEl = scrollContainerRef.current;
+      if (curEl) {
+        curEl.classList.remove('programmatic-scrolling');
+        lastScrollTopRef.current = curEl.scrollTop;
+      }
+    },
+    [dispatchScrollLock]
+  );
 
   const beginProgrammaticScrollLock = useCallback(
-    (fallbackMs = 680) => {
+    (fallbackMs = 680, showJump = true) => {
       const el = scrollContainerRef.current;
       if (scrollRafRef.current !== null) {
         cancelAnimationFrame(scrollRafRef.current);
@@ -1115,13 +1375,19 @@ const LiteAgentShell: React.FC<ShellProps> = ({
       programmaticScrollEndCleanupRef.current?.();
       programmaticScrollEndCleanupRef.current = null;
 
-      isProgrammaticScrollingRef.current = true;
-      isPinnedToBottomRef.current = false;
-      upwardLockUntilRef.current = Date.now() + Math.max(fallbackMs + 400, 1100);
+      dispatchScrollLock({
+        type: 'programmatic.start',
+        now: Date.now(),
+        lockMs: fallbackMs,
+        showJump,
+      });
       el?.classList.add('programmatic-scrolling');
-      programmaticScrollTimerRef.current = setTimeout(releaseProgrammaticScrollLock, fallbackMs);
+      programmaticScrollTimerRef.current = setTimeout(
+        () => releaseProgrammaticScrollLock(false),
+        fallbackMs
+      );
     },
-    [releaseProgrammaticScrollLock]
+    [dispatchScrollLock, releaseProgrammaticScrollLock]
   );
 
   const handleOpenDiffDrawer = useCallback(
@@ -1174,7 +1440,7 @@ const LiteAgentShell: React.FC<ShellProps> = ({
         const res = (await client.call('file.preview', {
           filePath,
           sessionId: activeSessionId,
-          workspacePath: activeMeta?.workspacePath ?? null,
+          workspacePath: activeMeta?.workspacePath ?? draftWorkspacePath ?? null,
         })) as FilePreviewData;
         setPreviewFile(res);
       } catch (err) {
@@ -1190,7 +1456,7 @@ const LiteAgentShell: React.FC<ShellProps> = ({
         setPreviewLoading(false);
       }
     },
-    [activeMeta?.workspacePath, activeSessionId, clientRef]
+    [activeMeta?.workspacePath, activeSessionId, clientRef, draftWorkspacePath]
   );
 
   const handleRevealInExplorer = useCallback(
@@ -1205,11 +1471,16 @@ const LiteAgentShell: React.FC<ShellProps> = ({
         workspacePath: activeMeta?.workspacePath ?? null,
       });
     },
-    [activeMeta?.workspacePath, activeSessionId, clientRef]
+    [activeMeta?.workspacePath, activeSessionId, clientRef, draftWorkspacePath]
   );
 
   const handleRecallMessage = useCallback(
-    async (eventId: string, refillText?: string, refillAttachments?: AttachmentMeta[]) => {
+    async (
+      eventId: string,
+      refillText?: string,
+      refillAttachments?: AttachmentMeta[],
+      restoreFiles = false
+    ) => {
       const client = clientRef.current;
       if (!client || !activeSessionId || recalling) return;
       setRecalling(true);
@@ -1217,6 +1488,7 @@ const LiteAgentShell: React.FC<ShellProps> = ({
         const res = await client.call('session.recallMessage', {
           sessionId: activeSessionId,
           eventId,
+          restoreFiles,
         });
         if (res?.detail?.metadata) {
           onSetSessionDirect(
@@ -1233,6 +1505,24 @@ const LiteAgentShell: React.FC<ShellProps> = ({
             }
           );
         }
+        if (restoreFiles) {
+          const restoredN = Array.isArray(res?.restoredFiles) ? res.restoredFiles.length : 0;
+          const removedN = Array.isArray(res?.removedFiles) ? res.removedFiles.length : 0;
+          const isEn = settings.account.language === 'en-US';
+          if (res?.filesRestored) {
+            pushToast(
+              'success',
+              isEn
+                ? `Restored workspace snapshot (${restoredN} reverted, ${removedN} removed)`
+                : `已恢复工作区文件快照（还原 ${restoredN} 个，清理 ${removedN} 个）`
+            );
+          } else {
+            pushToast(
+              'info',
+              isEn ? 'Turn undone (workspace already matched snapshot)' : '已撤回该轮（工作区文件无差异）'
+            );
+          }
+        }
         if (typeof refillText === 'string') {
           setDraftOverride({ seq: Date.now(), text: refillText, attachments: refillAttachments });
         }
@@ -1242,8 +1532,66 @@ const LiteAgentShell: React.FC<ShellProps> = ({
         setRecalling(false);
       }
     },
-    [activeSessionId, clientRef, onSetSessionDirect, recalling]
+    [activeSessionId, clientRef, onSetSessionDirect, pushToast, recalling, settings.account.language]
   );
+
+  const handleForkSession = useCallback(
+    async (upToEventId: string) => {
+      const client = clientRef.current;
+      if (!client || !activeSessionId || recalling) return;
+      setRecalling(true);
+      try {
+        const res = await client.call('session.fork', {
+          sessionId: activeSessionId,
+          upToEventId,
+        });
+        if (res?.detail?.metadata) {
+          onSetSessionDirect(
+            res.detail.metadata,
+            res.detail.events ?? [],
+            res.detail.projection ?? null,
+            null,
+            false,
+            {
+              hasMoreBefore: Boolean(res.detail.hasMoreBefore),
+              oldestSeq: res.detail.oldestSeq,
+              turnOutline: res.detail.turnOutline,
+              turnOutlineComplete: res.detail.turnOutlineComplete ?? true,
+            }
+          );
+          const isEn = settings.account.language === 'en-US';
+          pushToast('success', isEn ? 'Forked into new session branch' : '已分叉为独立新会话');
+        }
+      } catch (err) {
+        setGuardError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setRecalling(false);
+      }
+    },
+    [activeSessionId, clientRef, onSetSessionDirect, pushToast, recalling, settings.account.language]
+  );
+
+  const handleAddReviewComment = useCallback(
+    (comment: DiffLineComment) => {
+      setReviewComments((prev) => [...prev, comment]);
+      const isEn = settings.account.language === 'en-US';
+      pushToast(
+        'success',
+        isEn
+          ? `Added review note (${comment.displayName}:L${comment.lineNumber})`
+          : `已添加审查批注 (${comment.displayName}:L${comment.lineNumber})`
+      );
+    },
+    [pushToast, settings.account.language]
+  );
+
+  const handleRemoveReviewComment = useCallback((id: string) => {
+    setReviewComments((prev) => prev.filter((c) => c.id !== id));
+  }, []);
+
+  const handleClearReviewComments = useCallback(() => {
+    setReviewComments([]);
+  }, []);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -1251,6 +1599,9 @@ const LiteAgentShell: React.FC<ShellProps> = ({
         e.preventDefault();
         setSettingsInitialSection('appearance');
         setSettingsOpen((v) => !v);
+      } else if ((e.ctrlKey || e.metaKey) && (e.key === 'f' || e.key === 'F')) {
+        e.preventDefault();
+        setFindOpen(true);
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -1264,19 +1615,20 @@ const LiteAgentShell: React.FC<ShellProps> = ({
     }
   }, [settingsOpen, onRefreshTerminals]);
 
-  // Round-13 Item 2(3) + Round-17 Item 2: Async rAF scroll-to-bottom + lightweight GPU viewport-enter on session switch
+  // Round-13 Item 2(3) + Round-17 Item 2 + Round-28 FSM: Async rAF scroll-to-bottom + lightweight GPU viewport-enter
   useEffect(() => {
-    isPinnedToBottomRef.current = true;
-    upwardLockUntilRef.current = 0;
     pendingPrependAnchorRef.current = null;
     pendingJumpTurnIdRef.current = null;
     setJumpingTurnId(null);
-    setShowJumpToBottom(false);
     setDiffTarget(null);
     setPreviewFile(null);
+    setReviewComments([]);
+    setFindOpen(false);
+    setFindQuery('');
+    setFindActiveIdx(0);
     setHeroLeaving(false);
     setFreshLaunchTurnId(null);
-    scheduleScrollToBottom();
+    dispatchScrollLock({ type: 'session.switched' });
     const innerEl = conversationInnerRef.current;
     if (innerEl) {
       innerEl.classList.remove('viewport-enter');
@@ -1289,7 +1641,7 @@ const LiteAgentShell: React.FC<ShellProps> = ({
         scrollRafRef.current = null;
       }
     };
-  }, [activeSessionId, scheduleScrollToBottom]);
+  }, [activeSessionId, dispatchScrollLock]);
 
   useEffect(() => {
     return () => {
@@ -1306,9 +1658,7 @@ const LiteAgentShell: React.FC<ShellProps> = ({
     const el = scrollContainerRef.current;
 
     // Immediately detach auto-scroll so prepended events NEVER yank the viewport to the bottom
-    isPinnedToBottomRef.current = false;
-    upwardLockUntilRef.current = Date.now() + 900;
-    setShowJumpToBottom(true);
+    dispatchScrollLock({ type: 'wheel.up', now: Date.now() + 450, hasOverflow: true });
 
     let anchorSegId: string | null = null;
     let anchorTopBefore = 0;
@@ -1380,58 +1730,42 @@ const LiteAgentShell: React.FC<ShellProps> = ({
     pendingPrependAnchorRef.current = null;
   }, [activeBuffer.events.length]);
 
-  // Round-9 Item 2 + Round-13 Item 2(3): Asynchronous rAF smart auto-scroll (zero synchronous layout thrashing)
+  // Auto-scroll when persisted events grow (live stream growth handled directly by LiveTurnTail)
   useEffect(() => {
-    if (isPinnedToBottomRef.current && Date.now() >= upwardLockUntilRef.current) {
+    if (canAutoPinScroll(scrollLockStateRef.current, Date.now())) {
       scheduleScrollToBottom();
     }
-  }, [activeBuffer.events.length, activeBuffer.text, activeBuffer.thinking, scheduleScrollToBottom]);
+  }, [activeBuffer.events.length, scheduleScrollToBottom]);
 
   const handleScrollViewport = () => {
     const el = scrollContainerRef.current;
     if (!el) return;
-    if (isProgrammaticScrollingRef.current) {
-      lastScrollTopRef.current = el.scrollTop;
-      return;
-    }
     const curTop = el.scrollTop;
     const prevTop = lastScrollTopRef.current;
     lastScrollTopRef.current = curTop;
 
+    if (isProgrammaticScrollingRef.current) {
+      return;
+    }
+
+    const now = Date.now();
     const distanceFromBottom = el.scrollHeight - curTop - el.clientHeight;
+    dispatchScrollLock({
+      type: 'scroll.moved',
+      now,
+      curTop,
+      prevTop,
+      distanceFromBottom,
+    });
 
-    // Any upward movement (wheel, trackpad swipe, or scrollbar drag) detaches immediately
-    if (curTop < prevTop - 1) {
-      if (isPinnedToBottomRef.current) {
-        isPinnedToBottomRef.current = false;
-        setShowJumpToBottom(true);
-      }
-      if (
-        curTop < 80 &&
-        activeBuffer.hasMoreBefore &&
-        !loadingOlderHistory &&
-        Date.now() >= prependCooldownUntilRef.current
-      ) {
-        void handleLoadOlderHistory();
-      }
-      return;
-    }
-
-    // Never re-pin during the brief window right after an upward wheel gesture
-    if (Date.now() < upwardLockUntilRef.current) {
-      return;
-    }
-
-    if (curTop > prevTop && distanceFromBottom <= 24) {
-      if (!isPinnedToBottomRef.current) {
-        isPinnedToBottomRef.current = true;
-        setShowJumpToBottom(false);
-      }
-    } else if (distanceFromBottom > 48) {
-      if (isPinnedToBottomRef.current) {
-        isPinnedToBottomRef.current = false;
-        setShowJumpToBottom(true);
-      }
+    if (
+      curTop < prevTop - 1 &&
+      curTop < 80 &&
+      activeBuffer.hasMoreBefore &&
+      !loadingOlderHistory &&
+      now >= prependCooldownUntilRef.current
+    ) {
+      void handleLoadOlderHistory();
     }
   };
 
@@ -1439,41 +1773,33 @@ const LiteAgentShell: React.FC<ShellProps> = ({
     const el = scrollContainerRef.current;
     if (isProgrammaticScrollingRef.current && el) {
       cancelSmoothScroll(el);
-      releaseProgrammaticScrollLock();
+      releaseProgrammaticScrollLock(false);
     }
-    // Immediate zero-interference detach on ANY upward user wheel gesture
     if (e.deltaY < 0) {
-      if (el && el.scrollHeight > el.clientHeight + 12) {
-        isPinnedToBottomRef.current = false;
-        upwardLockUntilRef.current = Date.now() + 450;
-        setShowJumpToBottom(true);
-      }
+      const hasOverflow = Boolean(el && el.scrollHeight > el.clientHeight + 12);
+      dispatchScrollLock({ type: 'wheel.up', now: Date.now(), hasOverflow });
     }
   };
 
   const jumpToBottom = () => {
     const el = scrollContainerRef.current;
-    upwardLockUntilRef.current = 0;
     if (!el) return;
-    beginProgrammaticScrollLock(680);
+    beginProgrammaticScrollLock(680, false);
     smoothScrollTo(el, el.scrollHeight, {
       onEnd: (interrupted) => {
-        releaseProgrammaticScrollLock();
-        if (!interrupted) {
-          isPinnedToBottomRef.current = true;
-          setShowJumpToBottom(false);
-        }
+        releaseProgrammaticScrollLock(!interrupted);
       },
     });
   };
 
+  // Round-33 P1 (Ephemeral Draft Session): Materialize a persisted session ONLY when sending first message
   const ensureActiveSession = useCallback(async (): Promise<string> => {
     if (activeSessionId) return activeSessionId;
     const client = clientRef.current;
     if (!client) throw new Error('Host RPC unavailable');
     const created = (await client.call('session.create', {
-      workspacePath: activeMeta?.workspacePath ?? null,
-      reuseBlank: true,
+      workspacePath: draftWorkspacePath ?? activeMeta?.workspacePath ?? null,
+      reuseBlank: false,
     })) as SessionMetadata;
     const detail = await client.call('session.get', { sessionId: created.id });
     onSetSessionDirect(
@@ -1484,25 +1810,28 @@ const LiteAgentShell: React.FC<ShellProps> = ({
       Boolean(detail.running)
     );
     return created.id;
-  }, [activeSessionId, activeMeta, clientRef, onSetSessionDirect]);
+  }, [activeSessionId, activeMeta, clientRef, draftWorkspacePath, onSetSessionDirect]);
 
   const handleNewTask = useCallback(
-    async (targetWorkspacePath?: string | null) => {
+    (targetWorkspacePath?: string | null) => {
+      const normalizedWs =
+        typeof targetWorkspacePath === 'string' && targetWorkspacePath.trim()
+          ? targetWorkspacePath.trim()
+          : null;
+      // Idempotent guard: clicking "+ 新建任务" while already in the same empty draft is a clean no-op
+      if (!activeSessionId && !loadingSessionId && (draftWorkspacePath ?? null) === normalizedWs) {
+        setGuardError(null);
+        return;
+      }
       setGuardError(null);
       setHeroLeaving(false);
       setFreshLaunchTurnId(null);
-      const client = clientRef.current;
-      if (!client) {
-        onResetSessionState();
-        return;
-      }
-      const created = (await client.call('session.create', {
-        workspacePath: targetWorkspacePath ?? null,
-        reuseBlank: true,
-      })) as SessionMetadata;
-      await onLoadSession(created.id);
+      setReviewComments([]);
+      setDiffTarget(null);
+      setPreviewFile(null);
+      onEnterDraft(normalizedWs);
     },
-    [clientRef, onLoadSession, onResetSessionState]
+    [activeSessionId, draftWorkspacePath, loadingSessionId, onEnterDraft]
   );
 
   const handleMountWorkspace = useCallback(
@@ -1549,16 +1878,16 @@ const LiteAgentShell: React.FC<ShellProps> = ({
       if (deletingSession) return;
       setDeletingSession(true);
       try {
-        // Show inline loading state briefly, then smoothly collapse row and emit top pill toast
-        await new Promise((r) => setTimeout(r, 200));
+        // Round-23 Item 10: Inline loading -> simultaneous modal close + top pill toast + 180ms row collapse
+        await new Promise((r) => setTimeout(r, 180));
         setDeleteImpact(null);
         setExitingSessionIds((prev) => ({ ...prev, [sessionId]: true }));
+        pushToast('success', t('toastSessionDeleted'));
         await new Promise((r) => setTimeout(r, 185));
         await clientRef.current?.call('session.delete', { sessionId });
         if (sessionId === activeSessionId) {
           onResetSessionState();
         }
-        pushToast('success', t('toastSessionDeleted'));
       } finally {
         setDeletingSession(false);
         setExitingSessionIds((prev) => {
@@ -1604,16 +1933,18 @@ const LiteAgentShell: React.FC<ShellProps> = ({
         return;
       }
 
+      const sentAtMs = Date.now();
       setGuardError(null);
-      isPinnedToBottomRef.current = true;
-      setShowJumpToBottom(false);
+      dispatchScrollLock({ type: 'session.switched' });
       setHeroLeaving(true);
-      pendingSendLaunchRef.current = Date.now();
+      pendingSendLaunchRef.current = sentAtMs;
 
       const client = clientRef.current;
       if (!client) return;
       try {
         const sid = await ensureActiveSession();
+        // Round-25 P0: Immediate optimistic running feedback (<100ms) before RPC/network completes
+        onMarkOptimisticRunning(sid, sentAtMs);
         await client.call('session.sendMessage', {
           sessionId: sid,
           text,
@@ -1623,12 +1954,13 @@ const LiteAgentShell: React.FC<ShellProps> = ({
           modelId: activeMod,
           reasoningEffort: settings.model.reasoningEffort,
           toolMode: settings.model.toolMode,
+          clientSentAtMs: sentAtMs,
         });
       } catch (err) {
         setGuardError(err instanceof Error ? err.message : String(err));
       }
     },
-    [clientRef, ensureActiveSession, providers, settings.model, t]
+    [clientRef, ensureActiveSession, onMarkOptimisticRunning, providers, settings.model, t]
   );
 
   const handleImportLocalFiles = useCallback(
@@ -1666,8 +1998,19 @@ const LiteAgentShell: React.FC<ShellProps> = ({
     async (preset: 'strict' | 'review' | 'full') => {
       const client = clientRef.current;
       if (!client) return;
-      const sid = await ensureActiveSession();
-      const res = await client.call('permissions.setPreset', { sessionId: sid, preset });
+      // Round-33 P1: Changing permission mode inside an ephemeral draft updates defaultPreset without persisting a blank session
+      if (!activeSessionId) {
+        onPatchSettings({
+          permissions: {
+            ...settings.permissions,
+            defaultPreset: preset,
+          },
+        });
+        if (permNoticeTimerRef.current) clearTimeout(permNoticeTimerRef.current);
+        setPermissionNotice(null);
+        return;
+      }
+      const res = await client.call('permissions.setPreset', { sessionId: activeSessionId, preset });
       if (res?.deferredToNextTurn) {
         if (permNoticeTimerRef.current) clearTimeout(permNoticeTimerRef.current);
         setPermissionNotice(t('permissionNextTurnNotice'));
@@ -1680,7 +2023,7 @@ const LiteAgentShell: React.FC<ShellProps> = ({
         setPermissionNotice(null);
       }
     },
-    [clientRef, ensureActiveSession, t]
+    [activeSessionId, clientRef, onPatchSettings, settings.permissions, t]
   );
 
   const handleResolveApproval = useCallback(
@@ -1693,59 +2036,43 @@ const LiteAgentShell: React.FC<ShellProps> = ({
     [clientRef]
   );
 
-  // Round-13 Item 2(2): Pre-computed UI Projection Cache hit avoids re-folding on revisit
-  const segments = useMemo(() => {
+  // Round-25 P0 (Split Persisted vs Live Memos): Historical turns NEVER re-fold or re-render during streaming!
+  const persistedConversation = useMemo(() => {
     const cacheKey = activeSessionId ?? '__none__';
-    const hit = segmentsProjectionCacheRef.current.get(cacheKey);
+    const hit = persistedStateCacheRef.current.get(cacheKey);
     if (
       hit &&
       hit.events === activeBuffer.events &&
-      hit.thinking === activeBuffer.thinking &&
-      hit.text === activeBuffer.text &&
-      hit.showThinking === settings.appearance.showThinkingProcess &&
-      hit.running === activeBuffer.running &&
-      hit.streamingEdits === activeBuffer.streamingEdits
+      hit.showThinking === settings.appearance.showThinkingProcess
     ) {
-      return hit.segments;
+      return hit.state;
     }
-    const computed = buildConversationSegments(
+    const computed = buildPersistedConversationState(
       activeBuffer.events,
-      activeBuffer.thinking,
-      activeBuffer.text,
-      settings.appearance.showThinkingProcess,
-      activeBuffer.running,
-      activeBuffer.streamingEdits
+      settings.appearance.showThinkingProcess
     );
-    segmentsProjectionCacheRef.current.set(cacheKey, {
+    persistedStateCacheRef.current.set(cacheKey, {
       events: activeBuffer.events,
-      thinking: activeBuffer.thinking,
-      text: activeBuffer.text,
       showThinking: settings.appearance.showThinkingProcess,
-      running: activeBuffer.running,
-      streamingEdits: activeBuffer.streamingEdits,
-      segments: computed,
+      state: computed,
     });
-    if (segmentsProjectionCacheRef.current.size > 12) {
-      const oldestKey = segmentsProjectionCacheRef.current.keys().next().value;
+    if (persistedStateCacheRef.current.size > 12) {
+      const oldestKey = persistedStateCacheRef.current.keys().next().value;
       if (oldestKey && oldestKey !== cacheKey) {
-        segmentsProjectionCacheRef.current.delete(oldestKey);
+        persistedStateCacheRef.current.delete(oldestKey);
       }
     }
     return computed;
-  }, [
-    activeSessionId,
-    activeBuffer.events,
-    activeBuffer.thinking,
-    activeBuffer.text,
-    settings.appearance.showThinkingProcess,
-    activeBuffer.running,
-    activeBuffer.streamingEdits,
-  ]);
+  }, [activeSessionId, activeBuffer.events, settings.appearance.showThinkingProcess]);
+
+  const segments = persistedConversation.segments;
 
   const estimateSegmentHeight = useCallback((seg: ConversationSegment): number => {
     if (seg.kind === 'user') return 68;
     if (seg.kind === 'timeline') return 42;
     if (seg.kind === 'changed_files') return 56;
+    if (seg.kind === 'turn_metrics') return 30;
+    if (seg.kind === 'model_switch') return 46;
     return Math.min(360, Math.max(72, Math.ceil(seg.text.length / 3)));
   }, []);
 
@@ -1837,41 +2164,136 @@ const LiteAgentShell: React.FC<ShellProps> = ({
     [beginProgrammaticScrollLock, onLoadOlderHistory, releaseProgrammaticScrollLock, segments]
   );
 
+  const handleEditUserMessage = useCallback(
+    (id: string, txt: string, atts?: AttachmentMeta[]) => {
+      void handleRecallMessage(id, txt, atts, false);
+    },
+    [handleRecallMessage]
+  );
+
+  const handleRecallUserMessage = useCallback(
+    (id: string, restoreFiles = false) => {
+      void handleRecallMessage(id, undefined, undefined, restoreFiles);
+    },
+    [handleRecallMessage]
+  );
+
+  // Round-28 (OpenCode-inspired In-Session Find, Ctrl+F): Match segments across user/assistant/timeline
+  const findMatchingSegIds = useMemo(() => {
+    const q = findQuery.trim().toLowerCase();
+    if (!findOpen || !q) return [] as string[];
+    const hits: string[] = [];
+    for (const seg of segments) {
+      if (seg.kind === 'user' && seg.text.toLowerCase().includes(q)) {
+        hits.push(seg.id);
+      } else if (seg.kind === 'assistant_text' && seg.text.toLowerCase().includes(q)) {
+        hits.push(seg.id);
+      } else if (
+        seg.kind === 'changed_files' &&
+        seg.files.some((f) => f.path.toLowerCase().includes(q) || f.fileName.toLowerCase().includes(q))
+      ) {
+        hits.push(seg.id);
+      } else if (
+        seg.kind === 'timeline' &&
+        seg.items.some((it) =>
+          it.kind === 'thinking'
+            ? it.text.toLowerCase().includes(q)
+            : it.toolName.toLowerCase().includes(q) ||
+              Boolean(it.callCard?.path && it.callCard.path.toLowerCase().includes(q))
+        )
+      ) {
+        hits.push(seg.id);
+      }
+    }
+    return hits;
+  }, [findOpen, findQuery, segments]);
+
+  const activeFindSegId =
+    findOpen && findMatchingSegIds.length > 0
+      ? findMatchingSegIds[Math.min(findActiveIdx, findMatchingSegIds.length - 1)] ?? null
+      : null;
+
+  const jumpToFindIndex = useCallback(
+    (nextIdx: number) => {
+      if (findMatchingSegIds.length === 0) return;
+      const wrapped =
+        ((nextIdx % findMatchingSegIds.length) + findMatchingSegIds.length) %
+        findMatchingSegIds.length;
+      setFindActiveIdx(wrapped);
+      const targetId = findMatchingSegIds[wrapped]!;
+      beginProgrammaticScrollLock(520, true);
+      const ok = feedRef.current?.scrollToItemId(targetId, {
+        onEnd: () => releaseProgrammaticScrollLock(false),
+      });
+      if (!ok) releaseProgrammaticScrollLock(false);
+    },
+    [beginProgrammaticScrollLock, findMatchingSegIds, releaseProgrammaticScrollLock]
+  );
+
+  const handleChangeFindQuery = useCallback((q: string) => {
+    setFindQuery(q);
+    setFindActiveIdx(0);
+  }, []);
+
+  const handleFindNext = useCallback(() => {
+    jumpToFindIndex(findActiveIdx + 1);
+  }, [findActiveIdx, jumpToFindIndex]);
+
+  const handleFindPrev = useCallback(() => {
+    jumpToFindIndex(findActiveIdx - 1);
+  }, [findActiveIdx, jumpToFindIndex]);
+
+  const handleCloseFind = useCallback(() => {
+    setFindOpen(false);
+  }, []);
+
+  const handleCopiedToast = useCallback(() => {
+    pushToast('success', t('toastCopied'));
+  }, [pushToast, t]);
+
+  const handleOpenMediaLightbox = useCallback((item: LightboxMediaItem) => {
+    setLightboxMedia(item);
+  }, []);
+
   const renderConversationSegment = useCallback(
     (seg: ConversationSegment) => {
+      const isFindHit = activeFindSegId === seg.id;
       if (seg.kind === 'user') {
         return (
           <UserMessageRow
             eventId={seg.id}
             text={seg.text}
             attachments={seg.attachments}
+            hasSnapshot={seg.hasSnapshot}
+            findHighlighted={isFindHit}
             disabled={recalling}
             freshLaunch={freshLaunchTurnId === seg.id}
-            onEdit={(id, txt, atts) => void handleRecallMessage(id, txt, atts)}
-            onRecall={(id) => void handleRecallMessage(id)}
-            onCopied={() => pushToast('success', t('toastCopied'))}
+            onEdit={handleEditUserMessage}
+            onRecall={handleRecallUserMessage}
+            onFork={handleForkSession}
+            onCopied={handleCopiedToast}
             onOpenFilePreview={handleOpenFilePreview}
-            onOpenMediaLightbox={(item) => setLightboxMedia(item)}
+            onOpenMediaLightbox={handleOpenMediaLightbox}
           />
         );
       }
       if (seg.kind === 'timeline') {
         return (
-          <div className="msg-row">
+          <div className={`msg-row ${isFindHit ? 'find-match-pulse' : ''}`}>
             <ExecutionTimeline
               items={seg.items}
               turnRunning={Boolean(seg.isActiveTurnTail)}
               freshReply={Boolean(freshLaunchTurnId && seg.turnId === freshLaunchTurnId)}
               onOpenFilePreview={handleOpenFilePreview}
               onOpenDiffDrawer={handleOpenDiffDrawer}
-              onOpenMediaLightbox={(item) => setLightboxMedia(item)}
+              onOpenMediaLightbox={handleOpenMediaLightbox}
             />
           </div>
         );
       }
       if (seg.kind === 'changed_files') {
         return (
-          <div className="msg-row">
+          <div className={`msg-row ${isFindHit ? 'find-match-pulse' : ''}`}>
             <ChangedFilesSummaryCard
               files={seg.files}
               onOpenDiffDrawer={handleOpenDiffDrawer}
@@ -1879,23 +2301,54 @@ const LiteAgentShell: React.FC<ShellProps> = ({
           </div>
         );
       }
+      if (seg.kind === 'turn_metrics') {
+        return (
+          <TurnMetricsRow
+            durationMs={seg.durationMs}
+            tokensPerSec={seg.tokensPerSec}
+          />
+        );
+      }
+      if (seg.kind === 'model_switch') {
+        return (
+          <ModelSwitchDividerRow
+            modelName={seg.modelName}
+            reasoningEffort={seg.reasoningEffort}
+            supportsReasoning={seg.supportsReasoning}
+          />
+        );
+      }
       return (
         <AssistantMessageRow
           text={seg.text}
           interrupted={seg.interrupted}
           streaming={seg.streaming}
+          errorRawDetail={seg.errorRawDetail}
+          findHighlighted={isFindHit}
           onOpenFilePreview={handleOpenFilePreview}
         />
       );
     },
-    [freshLaunchTurnId, handleOpenDiffDrawer, handleOpenFilePreview, handleRecallMessage, recalling]
+    [
+      activeFindSegId,
+      freshLaunchTurnId,
+      handleCopiedToast,
+      handleEditUserMessage,
+      handleForkSession,
+      handleOpenDiffDrawer,
+      handleOpenFilePreview,
+      handleOpenMediaLightbox,
+      handleRecallUserMessage,
+      recalling,
+    ]
   );
 
   // Round-12 Item 3: NEVER flash empty zero-state hero while switching/loading a historical session
   const isEmptyConversation =
     !loadingSessionId &&
     segments.length === 0 &&
-    !activeBuffer.running &&
+    persistedConversation.pendingTimeline.length === 0 &&
+    !sessionRunning &&
     (!activeMeta || activeMeta.blank);
   const pendingApprovals = activeBuffer.projection?.values.pendingApprovals ?? [];
   const inbox: InboxQueueState = activeBuffer.projection?.values.inbox ?? {
@@ -1904,70 +2357,149 @@ const LiteAgentShell: React.FC<ShellProps> = ({
   };
   const permView = activeBuffer.projection?.values.permissions;
 
-  const openModelSettings = () => {
+  const openModelSettings = useCallback(() => {
     setSettingsInitialSection('models');
     setSettingsOpen(true);
-  };
+  }, []);
+
+  const handleToggleCollapseSidebar = useCallback(() => setSidebarCollapsed(true), []);
+  const handleExpandSidebar = useCallback(() => setSidebarCollapsed(false), []);
+  const handleOpenGeneralSettings = useCallback(() => {
+    setSettingsInitialSection('appearance');
+    setSettingsOpen(true);
+  }, []);
+  const handleDismissGuardError = useCallback(() => setGuardError(null), []);
+  const handleConsumeDraftOverride = useCallback(() => setDraftOverride(null), []);
+  const handleSubmitPrompt = useCallback(
+    (txt: string, atts: AttachmentMeta[], mode: 'auto' | 'followup' | 'steer') => {
+      void handleSendMessage(txt, atts, mode);
+    },
+    [handleSendMessage]
+  );
+  const handleCancelActiveTurn = useCallback(() => {
+    if (activeSessionId) {
+      // Round-31 P1: Instant <16ms optimistic stop unlock while backend aborts socket
+      liveStreamStore.setStatus(activeSessionId, false);
+      void clientRef.current?.call('session.cancel', { sessionId: activeSessionId });
+    }
+  }, [activeSessionId, clientRef]);
+  const handleCancelQueuedMsg = useCallback(
+    (messageId: string) => {
+      if (activeSessionId) {
+        void clientRef.current?.call('session.cancelQueued', {
+          sessionId: activeSessionId,
+          messageId,
+        });
+      }
+    },
+    [activeSessionId, clientRef]
+  );
+  const handleSelectPermPresetCb = useCallback(
+    (preset: 'strict' | 'review' | 'full') => {
+      void handleSelectPermissionPreset(preset);
+    },
+    [handleSelectPermissionPreset]
+  );
+  // Round-34 P1 (On-Send Trigger): Changing model/effort in composer ONLY updates pending state;
+  // NEVER inserts a model/switch divider immediately before sending a message!
+  const handleSelectModelCb = useCallback(
+    (providerId: ProviderId, modelId: string, nextEffort: ReasoningEffort) => {
+      setGuardError(null);
+      onPatchSettings({
+        model: {
+          ...settings.model,
+          activeProviderId: providerId,
+          activeModelId: modelId,
+          reasoningEffort: nextEffort,
+        },
+      });
+    },
+    [onPatchSettings, settings.model]
+  );
+  const handleSelectEffortCb = useCallback(
+    (effort: ReasoningEffort) => {
+      onPatchSettings({
+        model: { ...settings.model, reasoningEffort: effort },
+      });
+    },
+    [onPatchSettings, settings.model]
+  );
+  const handleScanProviderCb = useCallback(
+    async (providerId: ProviderId) => {
+      if (!clientRef.current) return;
+      await clientRef.current.call('providers.scan', { providerId });
+      const fresh = await clientRef.current.call('providers.list');
+      onRefreshProviders(fresh);
+    },
+    [clientRef, onRefreshProviders]
+  );
+  const handleSearchSessionsCb = useCallback(
+    async (query: string): Promise<SearchHit[]> => {
+      if (!clientRef.current) return [];
+      return clientRef.current.call('session.search', {
+        query,
+        activeSessionId: activeSessionId ?? undefined,
+      });
+    },
+    [activeSessionId, clientRef]
+  );
+  const handleNewTaskCb = useCallback(
+    (wsPath?: string | null) => {
+      void handleNewTask(wsPath);
+    },
+    [handleNewTask]
+  );
+  const handleSelectSessionCb = useCallback(
+    (id: string) => {
+      void onLoadSession(id);
+    },
+    [onLoadSession]
+  );
+  const handleRenameSessionCb = useCallback(
+    (id: string, title: string) => {
+      void handleRenameSession(id, title);
+    },
+    [handleRenameSession]
+  );
+  const handleRequestDeleteCb = useCallback(
+    (id: string) => {
+      void handleRequestDeleteSession(id);
+    },
+    [handleRequestDeleteSession]
+  );
 
   // Round-17 Item 4: Always keep Composer docked at bottom (centered={false}) so zero-state & chat match pixel-for-pixel!
   const composerElement = (
     <PromptComposer
       centered={false}
-      running={activeBuffer.running}
+      running={sessionRunning}
       permissionPreset={permView?.preset ?? settings.permissions.defaultPreset}
       permissionNotice={permissionNotice}
       tokenMeter={activeBuffer.projection?.values.tokenMeter ?? null}
       todos={activeBuffer.projection?.values.todos ?? []}
       draftOverride={draftOverride}
-      onConsumeDraftOverride={() => setDraftOverride(null)}
+      onConsumeDraftOverride={handleConsumeDraftOverride}
       providers={providers}
       activeProviderId={settings.model.activeProviderId}
       activeModelId={settings.model.activeModelId}
       reasoningEffort={settings.model.reasoningEffort}
       inbox={inbox}
+      reviewComments={reviewComments}
+      onRemoveReviewComment={handleRemoveReviewComment}
+      onClearReviewComments={handleClearReviewComments}
       guardError={guardError}
-      onDismissGuardError={() => setGuardError(null)}
-      onSubmit={(txt, atts, mode) => void handleSendMessage(txt, atts, mode)}
-      onCancel={() => {
-        if (activeSessionId) {
-          void clientRef.current?.call('session.cancel', { sessionId: activeSessionId });
-        }
-      }}
-      onCancelQueued={(messageId) => {
-        if (activeSessionId) {
-          void clientRef.current?.call('session.cancelQueued', {
-            sessionId: activeSessionId,
-            messageId,
-          });
-        }
-      }}
+      onDismissGuardError={handleDismissGuardError}
+      onSubmit={handleSubmitPrompt}
+      onCancel={handleCancelActiveTurn}
+      onCancelQueued={handleCancelQueuedMsg}
       onImportLocalFiles={handleImportLocalFiles}
       onUploadAttachment={handleUploadAttachment}
-      onDropError={(msg) => setGuardError(msg)}
-      onOpenMediaLightbox={(item) => setLightboxMedia(item)}
-      onSelectPermissionPreset={(preset) => void handleSelectPermissionPreset(preset)}
-      onSelectModel={(providerId: ProviderId, modelId: string, nextEffort: ReasoningEffort) => {
-        setGuardError(null);
-        onPatchSettings({
-          model: {
-            ...settings.model,
-            activeProviderId: providerId,
-            activeModelId: modelId,
-            reasoningEffort: nextEffort,
-          },
-        });
-      }}
-      onSelectEffort={(effort: ReasoningEffort) =>
-        onPatchSettings({
-          model: { ...settings.model, reasoningEffort: effort },
-        })
-      }
-      onScanProvider={async (providerId) => {
-        if (!clientRef.current) return;
-        await clientRef.current.call('providers.scan', { providerId });
-        const fresh = await clientRef.current.call('providers.list');
-        onRefreshProviders(fresh);
-      }}
+      onDropError={setGuardError}
+      onOpenMediaLightbox={handleOpenMediaLightbox}
+      onSelectPermissionPreset={handleSelectPermPresetCb}
+      onSelectModel={handleSelectModelCb}
+      onSelectEffort={handleSelectEffortCb}
+      onScanProvider={handleScanProviderCb}
       onOpenModelSettings={openModelSettings}
     />
   );
@@ -1976,30 +2508,21 @@ const LiteAgentShell: React.FC<ShellProps> = ({
     <div className="app-shell">
       <Sidebar
         collapsed={sidebarCollapsed}
-        onToggleCollapse={() => setSidebarCollapsed(true)}
+        onToggleCollapse={handleToggleCollapseSidebar}
         sessionGroups={sessionGroups}
         activeSessionId={loadingSessionId ?? activeSessionId}
         exitingSessionIds={exitingSessionIds}
-        onNewTask={(wsPath) => void handleNewTask(wsPath)}
-        onSelectSession={(id) => void onLoadSession(id)}
-        onRenameSession={(id, title) => void handleRenameSession(id, title)}
-        onRequestDeleteSession={(id) => void handleRequestDeleteSession(id)}
-        onOpenSessionFolder={(wsPath) => handleRevealInExplorer(wsPath)}
+        onNewTask={handleNewTaskCb}
+        onSelectSession={handleSelectSessionCb}
+        onRenameSession={handleRenameSessionCb}
+        onRequestDeleteSession={handleRequestDeleteCb}
+        onOpenSessionFolder={handleRevealInExplorer}
         onNotify={pushToast}
         onMountWorkspace={handleMountWorkspace}
         onCreateWorkspaceFolder={handleCreateWorkspaceFolder}
         onUnmountWorkspace={handleUnmountWorkspace}
-        onSearchSessions={async (query): Promise<SearchHit[]> => {
-          if (!clientRef.current) return [];
-          return clientRef.current.call('session.search', {
-            query,
-            activeSessionId: activeSessionId ?? undefined,
-          });
-        }}
-        onOpenSettings={() => {
-          setSettingsInitialSection('appearance');
-          setSettingsOpen(true);
-        }}
+        onSearchSessions={handleSearchSessionsCb}
+        onOpenSettings={handleOpenGeneralSettings}
         updateState={updateState}
         onDownloadUpdate={onDownloadUpdate}
         onInstallUpdate={onInstallUpdate}
@@ -2007,9 +2530,15 @@ const LiteAgentShell: React.FC<ShellProps> = ({
 
       <main className="main-column">
         <TitleBar
-          title={activeMeta && !activeMeta.blank ? activeMeta.title : t('newTask')}
+          title={
+            activeMeta && !activeMeta.blank
+              ? activeMeta.title
+              : draftWorkspacePath
+                ? `${t('newTask')} · ${draftWorkspacePath.split(/[\\/]/).filter(Boolean).pop() ?? draftWorkspacePath}`
+                : t('newTask')
+          }
           sidebarCollapsed={sidebarCollapsed}
-          onExpandSidebar={() => setSidebarCollapsed(false)}
+          onExpandSidebar={handleExpandSidebar}
         />
 
         <div className="workspace-body">
@@ -2030,6 +2559,16 @@ const LiteAgentShell: React.FC<ShellProps> = ({
               </div>
             ) : (
               <>
+                <SessionFindBar
+                  open={findOpen}
+                  query={findQuery}
+                  matchCount={findMatchingSegIds.length}
+                  activeMatchIndex={Math.min(findActiveIdx, Math.max(0, findMatchingSegIds.length - 1))}
+                  onChangeQuery={handleChangeFindQuery}
+                  onNext={handleFindNext}
+                  onPrev={handleFindPrev}
+                  onClose={handleCloseFind}
+                />
                 <div
                   ref={scrollContainerRef}
                   className="conversation-scroll"
@@ -2060,6 +2599,20 @@ const LiteAgentShell: React.FC<ShellProps> = ({
                       />
                     </ErrorBoundary>
 
+                    {/* Round-26 P0: Leaf-isolated live streaming tail — updates at 36ms with ZERO parent re-renders */}
+                    <ErrorBoundary compact>
+                      <LiveTurnTail
+                        sessionId={activeSessionId}
+                        persisted={persistedConversation}
+                        showThinking={settings.appearance.showThinkingProcess}
+                        freshLaunchTurnId={freshLaunchTurnId}
+                        onOpenFilePreview={handleOpenFilePreview}
+                        onOpenDiffDrawer={handleOpenDiffDrawer}
+                        onOpenMediaLightbox={handleOpenMediaLightbox}
+                        onContentGrow={scheduleScrollToBottom}
+                      />
+                    </ErrorBoundary>
+
                     {pendingApprovals.map((apr) => (
                       <ApprovalCard
                         key={apr.requestId}
@@ -2068,12 +2621,13 @@ const LiteAgentShell: React.FC<ShellProps> = ({
                       />
                     ))}
 
-                    {/* Bug #3 & Round-9 Item 6: Borderless Timer + Real-Time Throughput (token/s) */}
+                    {/* Round-26 P0 + Round-34 P1: Leaf-isolated live timer (completed turns render inline via TurnMetricsRow above any model_switch divider) */}
                     <PinnedExecutionTimer
-                      running={activeBuffer.running}
-                      startedAt={activeBuffer.startedAt}
-                      lastDurationMs={activeBuffer.lastDurationMs}
-                      tokensPerSec={activeBuffer.tokensPerSec}
+                      sessionId={activeSessionId}
+                      hasPersistedTailMetrics={
+                        segments.length > 0 &&
+                        segments[segments.length - 1]?.kind === 'turn_metrics'
+                      }
                     />
                   </div>
                 </div>
@@ -2104,53 +2658,85 @@ const LiteAgentShell: React.FC<ShellProps> = ({
             )}
           </section>
 
-          {/* Round-5 Items 1 & 4: Persistent sidebar removed; on-demand Slide-out Diff Drawer or File Preview */}
-          <DiffInspectorDrawer
-            target={diffTarget}
-            onClose={() => setDiffTarget(null)}
-            onRevealInExplorer={handleRevealInExplorer}
-          />
+          {/* Round-26 P0: Lazy-mounted drawers/modals keep initial cold-start JS lean */}
+          {diffTarget && (
+            <Suspense fallback={null}>
+              <LazyDiffInspectorDrawer
+                target={diffTarget}
+                onClose={() => setDiffTarget(null)}
+                onRevealInExplorer={handleRevealInExplorer}
+                onAddLineComment={handleAddReviewComment}
+              />
+            </Suspense>
+          )}
 
-          <InspectorPane
-            previewFile={previewFile}
-            previewLoading={previewLoading}
-            onClosePreview={() => setPreviewFile(null)}
-            onOpenFilePreview={(p) => void handleOpenFilePreview(p)}
-            onRevealInExplorer={handleRevealInExplorer}
-          />
+          {(previewFile || previewLoading) && (
+            <Suspense fallback={null}>
+              <LazyInspectorPane
+                previewFile={previewFile}
+                previewLoading={previewLoading}
+                onClosePreview={() => setPreviewFile(null)}
+                onOpenFilePreview={(p) => void handleOpenFilePreview(p)}
+                onRevealInExplorer={handleRevealInExplorer}
+              />
+            </Suspense>
+          )}
         </div>
       </main>
 
-      <SettingsModal
-        open={settingsOpen}
-        initialSection={settingsInitialSection}
-        onClose={() => setSettingsOpen(false)}
-        settings={settings}
-        providers={providers}
-        providerTemplates={providerTemplates}
-        availableTerminals={availableTerminals}
-        credentialsStatus={credentialsStatus}
-        onPatchSettings={onPatchSettings}
-        onAddProvider={async (params) => {
-          const res = await clientRef.current!.call('providers.add', params);
-          onSyncProviders(res);
-          setGuardError(null);
-        }}
-        onUpdateProvider={async (params) => {
-          const res = await clientRef.current!.call('providers.update', params);
-          onSyncProviders(res);
-        }}
-        onRemoveProvider={async (providerId) => {
-          const res = await clientRef.current!.call('providers.remove', { providerId });
-          onSyncProviders(res);
-        }}
-        onProbeEndpoint={async (params) => {
-          return clientRef.current!.call('providers.probe', params);
-        }}
-        onFetchUsageAnalytics={async (): Promise<UsageAnalyticsSummary> => {
-          return clientRef.current!.call('analytics.getSummary');
-        }}
-      />
+      {settingsOpen && (
+        <Suspense fallback={null}>
+          <LazySettingsModal
+            open={settingsOpen}
+            initialSection={settingsInitialSection}
+            onClose={() => setSettingsOpen(false)}
+            settings={settings}
+            providers={providers}
+            providerTemplates={providerTemplates}
+            availableTerminals={availableTerminals}
+            credentialsStatus={credentialsStatus}
+            onPatchSettings={onPatchSettings}
+            onAddProvider={async (params) => {
+              const res = await clientRef.current!.call('providers.add', params);
+              onSyncProviders(res);
+              setGuardError(null);
+            }}
+            onUpdateProvider={async (params) => {
+              const res = await clientRef.current!.call('providers.update', params);
+              onSyncProviders(res);
+            }}
+            onRemoveProvider={async (providerId) => {
+              const res = await clientRef.current!.call('providers.remove', { providerId });
+              onSyncProviders(res);
+            }}
+            onProbeEndpoint={async (params) => {
+              return clientRef.current!.call('providers.probe', params);
+            }}
+            onFetchUsageAnalytics={async (): Promise<UsageAnalyticsSummary> => {
+              return clientRef.current!.call('analytics.getSummary');
+            }}
+            browserBridgeStatus={browserBridgeStatus}
+            onToggleBrowserControl={async (enabled: boolean) => {
+              const res = await clientRef.current!.call('browser.setEnabled', { enabled });
+              if (res?.status) onSyncBrowserBridgeStatus(res.status);
+            }}
+            onOpenBrowserExtension={async () => {
+              const res = await clientRef.current!.call('browser.prepareExtension');
+              if (res?.status) onSyncBrowserBridgeStatus(res.status);
+              const dir = String(res?.extensionDir ?? '');
+              if (!dir) return;
+              const opened = await window.liteAgentElectron?.openPath?.(dir);
+              if (opened) {
+                pushToast('info', t('browserPluginDirOpenedToast'));
+              } else {
+                void navigator.clipboard?.writeText(dir);
+                pushToast('info', t('browserPluginDirCopiedToast').replace('{dir}', dir));
+              }
+            }}
+            onNotify={pushToast}
+          />
+        </Suspense>
+      )}
 
       <DeleteSessionDialog
         impact={deleteImpact}
@@ -2161,7 +2747,11 @@ const LiteAgentShell: React.FC<ShellProps> = ({
 
       <ToastHost toasts={toasts} />
 
-      <MediaLightbox item={lightboxMedia} onClose={() => setLightboxMedia(null)} />
+      {lightboxMedia && (
+        <Suspense fallback={null}>
+          <LazyMediaLightbox item={lightboxMedia} onClose={() => setLightboxMedia(null)} />
+        </Suspense>
+      )}
     </div>
   );
 };
@@ -2178,12 +2768,14 @@ export const App: React.FC = () => {
   const [providers, setProviders] = useState<ProviderRouteConfig[]>([]);
   const [providerTemplates, setProviderTemplates] = useState<ProviderRouteConfig[]>([]);
   const [availableTerminals, setAvailableTerminals] = useState<DetectedTerminal[]>([]);
+  const [browserBridgeStatus, setBrowserBridgeStatus] = useState<BrowserBridgeStatus | null>(null);
   const [sessionGroups, setSessionGroups] = useState<WorkspaceSessionGroup[]>([]);
 
   // Round-13 Item 2(2): Bounded 12-Session In-Memory Projection Cache + Tail Pagination
   const MAX_CACHED_SESSIONS = 12;
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [loadingSessionId, setLoadingSessionId] = useState<string | null>(null);
+  const [draftWorkspacePath, setDraftWorkspacePath] = useState<string | null>(null);
   const [loadingOlderHistory, setLoadingOlderHistory] = useState(false);
   const loadingOlderRef = useRef(false);
   const [updateState, setUpdateState] = useState<AppUpdateState | null>(null);
@@ -2214,133 +2806,7 @@ export const App: React.FC = () => {
   const metaCacheRef = useRef<Map<string, SessionMetadata>>(new Map());
   const loadSeqRef = useRef(0);
   const wsNeedsResyncRef = useRef(false);
-
-  // Round-9 Item 3: 60fps rAF Token Smoother + background-safe drain so streaming is silky smooth and OOM-safe
-  const pendingDeltasRef = useRef<Map<string, { thinking: string; text: string }>>(new Map());
-  const rafIdRef = useRef<number | null>(null);
-  const bgDrainTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastVisibilitySyncRef = useRef<number>(0);
-
-  const stopSmoothSchedulers = useCallback(() => {
-    if (rafIdRef.current !== null) {
-      cancelAnimationFrame(rafIdRef.current);
-      rafIdRef.current = null;
-    }
-    if (bgDrainTimerRef.current !== null) {
-      clearTimeout(bgDrainTimerRef.current);
-      bgDrainTimerRef.current = null;
-    }
-  }, []);
-
-  const flushPendingDeltas = useCallback(
-    (onlySessionId?: string) => {
-      if (!onlySessionId) {
-        stopSmoothSchedulers();
-      }
-      if (pendingDeltasRef.current.size === 0) return;
-
-      const batch: Array<[string, { thinking: string; text: string }]> = [];
-      if (onlySessionId) {
-        const slot = pendingDeltasRef.current.get(onlySessionId);
-        if (slot) {
-          batch.push([onlySessionId, slot]);
-          pendingDeltasRef.current.delete(onlySessionId);
-        }
-      } else {
-        for (const entry of pendingDeltasRef.current.entries()) {
-          batch.push(entry);
-        }
-        pendingDeltasRef.current.clear();
-      }
-      if (batch.length === 0) return;
-
-      setBuffersBySession((prev) => {
-        let changed = false;
-        const next = { ...prev };
-        for (const [sid, delta] of batch) {
-          if (!delta.thinking && !delta.text) continue;
-          const cur = next[sid] ?? EMPTY_BUFFER;
-          next[sid] = {
-            ...cur,
-            running: true,
-            thinking: delta.thinking ? cur.thinking + delta.thinking : cur.thinking,
-            text: delta.text ? cur.text + delta.text : cur.text,
-          };
-          changed = true;
-        }
-        return changed ? next : prev;
-      });
-    },
-    [stopSmoothSchedulers]
-  );
-
-  const scheduleSmoothDrain = useCallback(() => {
-    if (pendingDeltasRef.current.size === 0) return;
-
-    // Background tab/minimized window: rAF pauses, so flush in bulk every 120ms to avoid backlog buildup
-    if (document.visibilityState === 'hidden') {
-      if (bgDrainTimerRef.current === null) {
-        bgDrainTimerRef.current = setTimeout(() => {
-          bgDrainTimerRef.current = null;
-          flushPendingDeltas();
-        }, 120);
-      }
-      return;
-    }
-
-    if (rafIdRef.current !== null) return;
-
-    const stepFrame = () => {
-      rafIdRef.current = null;
-      if (pendingDeltasRef.current.size === 0) return;
-
-      const frameCommits: Array<[string, string, string]> = [];
-      for (const [sid, slot] of Array.from(pendingDeltasRef.current.entries())) {
-        let tChunk = '';
-        let xChunk = '';
-        if (slot.thinking.length > 0) {
-          const res = takeAdaptiveSmoothChunk(slot.thinking);
-          tChunk = res.chunk;
-          slot.thinking = res.rest;
-        }
-        if (slot.text.length > 0) {
-          const res = takeAdaptiveSmoothChunk(slot.text);
-          xChunk = res.chunk;
-          slot.text = res.rest;
-        }
-        if (tChunk || xChunk) {
-          frameCommits.push([sid, tChunk, xChunk]);
-        }
-        if (!slot.thinking && !slot.text) {
-          pendingDeltasRef.current.delete(sid);
-        }
-      }
-
-      if (frameCommits.length > 0) {
-        setBuffersBySession((prev) => {
-          let changed = false;
-          const next = { ...prev };
-          for (const [sid, tChunk, xChunk] of frameCommits) {
-            const cur = next[sid] ?? EMPTY_BUFFER;
-            next[sid] = {
-              ...cur,
-              running: true,
-              thinking: tChunk ? cur.thinking + tChunk : cur.thinking,
-              text: xChunk ? cur.text + xChunk : cur.text,
-            };
-            changed = true;
-          }
-          return changed ? next : prev;
-        });
-      }
-
-      if (pendingDeltasRef.current.size > 0) {
-        rafIdRef.current = requestAnimationFrame(stepFrame);
-      }
-    };
-
-    rafIdRef.current = requestAnimationFrame(stepFrame);
-  }, [flushPendingDeltas]);
 
   useEffect(() => {
     const resolvedTheme =
@@ -2386,6 +2852,20 @@ export const App: React.FC = () => {
       ].slice(0, MAX_CACHED_SESSIONS);
       const keepSet = new Set(sessionLruRef.current);
 
+      const lastTurnEnd = [...evs].reverse().find((e) => e.type === 'turn/end');
+      const persistedDuration =
+        typeof lastTurnEnd?.payload?.durationMs === 'number'
+          ? lastTurnEnd.payload.durationMs
+          : null;
+      const persistedTps =
+        typeof live?.tokensPerSec === 'number' && live.tokensPerSec > 0
+          ? live.tokensPerSec
+          : typeof lastTurnEnd?.payload?.tokensPerSec === 'number' &&
+              lastTurnEnd.payload.tokensPerSec > 0
+            ? lastTurnEnd.payload.tokensPerSec
+            : null;
+      liveStreamStore.hydrate(sessionId, live, isRunning, persistedDuration, persistedTps);
+
       setBuffersBySession((prev) => {
         const existing = prev[sessionId];
         const existingLastId = existing?.events[existing.events.length - 1]?.id;
@@ -2393,7 +2873,7 @@ export const App: React.FC = () => {
         if (
           existing &&
           !isRunning &&
-          !existing.running &&
+          !liveStreamStore.isRunning(sessionId) &&
           existing.events.length >= evs.length &&
           existingLastId === incomingLastId &&
           (existing.projection?.asOfSeq ?? -1) === (proj?.asOfSeq ?? -1) &&
@@ -2406,33 +2886,10 @@ export const App: React.FC = () => {
 
         const pruned: Record<string, SessionClientBuffer> = {};
         for (const [sid, buf] of Object.entries(prev)) {
-          if (sid === sessionId || buf.running || keepSet.has(sid)) {
+          if (sid === sessionId || liveStreamStore.isRunning(sid) || keepSet.has(sid)) {
             pruned[sid] = buf;
           }
         }
-        const mergedThinking =
-          live?.thinking && live.thinking.length >= (existing?.thinking.length ?? 0)
-            ? live.thinking
-            : isRunning
-              ? (existing?.thinking ?? live?.thinking ?? '')
-              : '';
-        const mergedText =
-          live?.text && live.text.length >= (existing?.text.length ?? 0)
-            ? live.text
-            : isRunning
-              ? (existing?.text ?? live?.text ?? '')
-              : '';
-        const lastTurnEnd = [...evs].reverse().find((e) => e.type === 'turn/end');
-        const persistedDuration =
-          typeof lastTurnEnd?.payload?.durationMs === 'number'
-            ? lastTurnEnd.payload.durationMs
-            : null;
-        const persistedTps =
-          typeof live?.tokensPerSec === 'number' && live.tokensPerSec > 0
-            ? live.tokensPerSec
-            : typeof lastTurnEnd?.payload?.tokensPerSec === 'number' && lastTurnEnd.payload.tokensPerSec > 0
-              ? lastTurnEnd.payload.tokensPerSec
-              : (existing?.tokensPerSec ?? null);
         const resolvedOutline =
           Array.isArray(tailMeta?.turnOutline) && tailMeta.turnOutline.length > 0
             ? tailMeta.turnOutline
@@ -2449,15 +2906,6 @@ export const App: React.FC = () => {
             turnOutlineComplete:
               tailMeta?.turnOutlineComplete ?? existing?.turnOutlineComplete ?? !tailMeta?.hasMoreBefore,
             projection: proj,
-            running: isRunning,
-            startedAt: isRunning ? (live?.startedAt ?? existing?.startedAt ?? Date.now()) : null,
-            lastDurationMs: persistedDuration,
-            tokensPerSec: persistedTps,
-            thinking: mergedThinking,
-            text: mergedText,
-            streamingEdits: isRunning
-              ? (live?.streamingEdits ?? existing?.streamingEdits)
-              : undefined,
           },
         };
       });
@@ -2574,6 +3022,7 @@ export const App: React.FC = () => {
           ...sessionLruRef.current.filter((id) => id !== sessionId),
         ].slice(0, MAX_CACHED_SESSIONS);
         setLoadingSessionId(null);
+        setDraftWorkspacePath(null);
         startTransition(() => {
           setActiveMeta(cachedMeta);
           setActiveSessionId(sessionId);
@@ -2631,6 +3080,7 @@ export const App: React.FC = () => {
           );
           setActiveMeta(detail.metadata);
           setActiveSessionId(sessionId);
+          setDraftWorkspacePath(null);
           setLoadingSessionId(null);
         });
         fetchFullTurnOutlineIfNeeded(sessionId, detail);
@@ -2651,6 +3101,9 @@ export const App: React.FC = () => {
     setProviders(boot.providers ?? []);
     setProviderTemplates(boot.providerTemplates ?? []);
     setAvailableTerminals(boot.availableTerminals ?? []);
+    if (boot.browserBridgeStatus) {
+      setBrowserBridgeStatus(boot.browserBridgeStatus);
+    }
     setSessionGroups(boot.sessionGroups);
   }, []);
 
@@ -2671,7 +3124,9 @@ export const App: React.FC = () => {
     const unsubPush = client.onPush((msg: any) => {
       if (!msg || typeof msg !== 'object') return;
       if (msg.type === 'sessions/changed' && Array.isArray(msg.groups)) {
-        setSessionGroups(msg.groups);
+        startTransition(() => {
+          setSessionGroups(msg.groups);
+        });
       } else if (msg.type === 'session/metadata' && msg.metadata?.id) {
         metaCacheRef.current.set(msg.metadata.id, msg.metadata);
         if (activeSessionIdRef.current === msg.metadata.id) {
@@ -2682,35 +3137,29 @@ export const App: React.FC = () => {
         setSettingsRevision(msg.revision);
         if (Array.isArray(msg.providers)) setProviders(msg.providers);
         if (msg.credentialsStatus) setCredentialsStatus(msg.credentialsStatus);
+      } else if (msg.type === 'browser/status' && msg.status) {
+        setBrowserBridgeStatus(msg.status);
+      } else if (msg.type === 'session/event-updated' && msg.sessionId && msg.event?.id) {
+        const sid = String(msg.sessionId);
+        setBuffersBySession((prev) => {
+          const cur = prev[sid];
+          if (!cur) return prev;
+          const idx = cur.events.findIndex((e) => e.id === msg.event.id);
+          if (idx === -1) {
+            return { ...prev, [sid]: { ...cur, events: [...cur.events, msg.event] } };
+          }
+          const nextEvents = cur.events.slice();
+          nextEvents[idx] = msg.event;
+          return { ...prev, [sid]: { ...cur, events: nextEvents } };
+        });
       } else if (msg.type === 'session/event' && msg.sessionId && msg.event?.id) {
         const sid = String(msg.sessionId);
-        const clearStepStream = msg.event.type === 'assistant/message';
-        if (clearStepStream) {
-          // Drop queued live deltas for this step before committing the authoritative assistant/message
-          pendingDeltasRef.current.delete(sid);
-        } else if (pendingDeltasRef.current.has(sid)) {
-          flushPendingDeltas(sid);
-        }
+        liveStreamStore.onSessionEvent(sid, msg.event.type, msg.event.payload);
         setBuffersBySession((prev) => {
           const cur = prev[sid] ?? EMPTY_BUFFER;
           const dup = cur.events.some((e) => e.id === msg.event.id);
           const nextEvents = dup ? cur.events : [...cur.events, msg.event];
           const isTurnStart = msg.event.type === 'turn/start';
-          const isTurnEnd = msg.event.type === 'turn/end';
-          const durationFromEnd =
-            isTurnEnd && typeof msg.event.payload?.durationMs === 'number'
-              ? msg.event.payload.durationMs
-              : cur.lastDurationMs;
-          const tpsFromEvent =
-            isTurnStart
-              ? null
-              : isTurnEnd && typeof msg.event.payload?.tokensPerSec === 'number' && msg.event.payload.tokensPerSec > 0
-                ? msg.event.payload.tokensPerSec
-                : cur.tokensPerSec;
-          const startedFromStart =
-            isTurnStart && typeof msg.event.payload?.startedAt === 'number'
-              ? msg.event.payload.startedAt
-              : cur.startedAt;
 
           // Round-8 Item 4 + Round-16 Item 2: Strict Turn-Scoped Todo Reset & Instant Mirror
           let nextProjection = cur.projection;
@@ -2810,20 +3259,6 @@ export const App: React.FC = () => {
             }
           }
 
-          let nextStreamingEdits = cur.streamingEdits;
-          if (isTurnEnd) {
-            nextStreamingEdits = undefined;
-          } else if (
-            msg.event.type === 'tool/result' &&
-            typeof msg.event.payload?.toolCallId === 'string' &&
-            cur.streamingEdits &&
-            msg.event.payload.toolCallId in cur.streamingEdits
-          ) {
-            const copy = { ...cur.streamingEdits };
-            delete copy[msg.event.payload.toolCallId];
-            nextStreamingEdits = Object.keys(copy).length > 0 ? copy : undefined;
-          }
-
           return {
             ...prev,
             [sid]: {
@@ -2831,97 +3266,52 @@ export const App: React.FC = () => {
               events: nextEvents,
               turnOutline: nextOutline,
               projection: nextProjection,
-              startedAt: isTurnEnd ? null : startedFromStart,
-              lastDurationMs: durationFromEnd,
-              tokensPerSec: tpsFromEvent,
-              thinking: clearStepStream || isTurnEnd ? '' : cur.thinking,
-              text: clearStepStream || isTurnEnd ? '' : cur.text,
-              streamingEdits: nextStreamingEdits,
             },
           };
         });
       } else if (msg.type === 'session/stream' && msg.sessionId && msg.event) {
+        // Round-26 P0: High-frequency streaming updates go strictly to isolated liveStreamStore (ZERO App re-renders!)
         const sid = String(msg.sessionId);
         const ev = msg.event;
-        if (ev.type === 'thinking_delta' && typeof ev.text === 'string' && ev.text.length > 0) {
-          const slot = pendingDeltasRef.current.get(sid) ?? { thinking: '', text: '' };
-          slot.thinking += ev.text;
-          pendingDeltasRef.current.set(sid, slot);
-          scheduleSmoothDrain();
+        if (ev.type === 'latency_probe') {
+          requestAnimationFrame(() => {
+            const t4 = Date.now();
+            const renderMs = Math.max(0, t4 - Number(ev.t3FirstTokenAtMs ?? t4));
+            const totalMs = Math.max(0, t4 - Number(ev.t0SentAtMs ?? t4));
+            console.info(
+              `[LiteCode][Latency] T0→T1=${ev.localAssembleMs}ms (local) | T1→T2=${ev.networkConnectMs}ms (connect) | T2→T3=${ev.ttftMs}ms (TTFT) | T3→T4=${renderMs}ms (render) | total=${totalMs}ms`
+            );
+          });
+        } else if (ev.type === 'thinking_delta' && typeof ev.text === 'string' && ev.text.length > 0) {
+          liveStreamStore.enqueueDelta(sid, 'thinking', ev.text);
         } else if (ev.type === 'text_delta' && typeof ev.text === 'string' && ev.text.length > 0) {
-          const slot = pendingDeltasRef.current.get(sid) ?? { thinking: '', text: '' };
-          slot.text += ev.text;
-          pendingDeltasRef.current.set(sid, slot);
-          scheduleSmoothDrain();
+          liveStreamStore.enqueueDelta(sid, 'text', ev.text);
         } else if (ev.type === 'tool_call_progress' && ev.toolCallId) {
-          setBuffersBySession((prev) => {
-            const cur = prev[sid] ?? EMPTY_BUFFER;
-            return {
-              ...prev,
-              [sid]: {
-                ...cur,
-                running: true,
-                streamingEdits: {
-                  ...(cur.streamingEdits ?? {}),
-                  [ev.toolCallId]: {
-                    toolCallId: ev.toolCallId,
-                    toolName: ev.toolName,
-                    path: ev.path,
-                    created: ev.created,
-                    bytesWritten: Number(ev.bytesWritten ?? 0),
-                    addedLines: Number(ev.addedLines ?? 0),
-                    removedLines: Number(ev.removedLines ?? 0),
-                    updatedAt: Date.now(),
-                  },
-                },
-              },
-            };
+          liveStreamStore.setStreamingEdit(sid, {
+            toolCallId: ev.toolCallId,
+            toolName: ev.toolName,
+            path: ev.path,
+            created: ev.created,
+            bytesWritten: Number(ev.bytesWritten ?? 0),
+            addedLines: Number(ev.addedLines ?? 0),
+            removedLines: Number(ev.removedLines ?? 0),
+            updatedAt: Date.now(),
           });
         } else if (ev.type === 'throughput' && typeof ev.tokensPerSec === 'number') {
-          setBuffersBySession((prev) => {
-            const cur = prev[sid] ?? EMPTY_BUFFER;
-            return { ...prev, [sid]: { ...cur, tokensPerSec: ev.tokensPerSec } };
-          });
+          liveStreamStore.setThroughput(sid, ev.tokensPerSec);
         } else if (ev.type === 'step_start') {
-          pendingDeltasRef.current.delete(sid);
-          setBuffersBySession((prev) => {
-            const cur = prev[sid] ?? EMPTY_BUFFER;
-            return {
-              ...prev,
-              [sid]: { ...cur, running: true, thinking: '', text: '', streamingEdits: undefined },
-            };
-          });
+          liveStreamStore.onStepStart(sid);
         }
       } else if (msg.type === 'session/status' && msg.sessionId) {
         const sid = String(msg.sessionId);
         const isRunning = Boolean(msg.running);
         if (!isRunning) {
-          pendingDeltasRef.current.delete(sid);
-          if (pendingDeltasRef.current.size === 0) {
-            stopSmoothSchedulers();
-          }
+          startTransition(() => {
+            liveStreamStore.setStatus(sid, false);
+          });
         } else {
-          flushPendingDeltas();
+          liveStreamStore.setStatus(sid, true);
         }
-        setBuffersBySession((prev) => {
-          const cur = prev[sid] ?? EMPTY_BUFFER;
-          const computedDuration =
-            !isRunning && cur.startedAt
-              ? Math.max(0, Date.now() - cur.startedAt)
-              : cur.lastDurationMs;
-          return {
-            ...prev,
-            [sid]: {
-              ...cur,
-              running: isRunning,
-              startedAt: isRunning ? (cur.startedAt ?? Date.now()) : null,
-              lastDurationMs: computedDuration,
-              thinking: isRunning ? cur.thinking : '',
-              text: isRunning ? cur.text : '',
-              streamingEdits: isRunning ? cur.streamingEdits : undefined,
-            },
-          };
-        });
       } else if (msg.type === 'projection/snapshot' && msg.snapshot?.sessionId) {
         const sid = String(msg.snapshot.sessionId);
         setBuffersBySession((prev) => {
@@ -2935,14 +3325,13 @@ export const App: React.FC = () => {
     // when the active session is actively running OR the socket reconnected while hidden.
     // Idle connected windows require ZERO RPC and ZERO full-tree React re-render on restore!
     const syncActiveOnResume = () => {
-      if (pendingDeltasRef.current.size > 0) {
-        flushPendingDeltas();
+      if (liveStreamStore.hasPendingDeltas()) {
+        liveStreamStore.flushPendingDeltas();
       }
       if (document.visibilityState === 'hidden') return;
       const sid = activeSessionIdRef.current;
       if (!sid) return;
-      const buf = buffersBySessionRef.current[sid];
-      const shouldSync = Boolean(buf?.running) || wsNeedsResyncRef.current;
+      const shouldSync = liveStreamStore.isRunning(sid) || wsNeedsResyncRef.current;
       if (!shouldSync) return;
 
       const now = Date.now();
@@ -3000,13 +3389,12 @@ export const App: React.FC = () => {
       document.removeEventListener('visibilitychange', syncVisibilityAttr);
       document.removeEventListener('visibilitychange', syncActiveOnResume);
       window.removeEventListener('focus', syncActiveOnResume);
-      stopSmoothSchedulers();
-      pendingDeltasRef.current.clear();
+      liveStreamStore.clearAllPending();
       unsubStatus();
       unsubPush();
       client.close();
     };
-  }, [bootstrap, fetchFullTurnOutlineIfNeeded, flushPendingDeltas, hydrateSessionBuffer, scheduleSmoothDrain, stopSmoothSchedulers]);
+  }, [bootstrap, fetchFullTurnOutlineIfNeeded, hydrateSessionBuffer]);
 
   const handlePatchSettings = useCallback(
     (patch: Partial<LiteAgentSettings>) => {
@@ -3045,6 +3433,39 @@ export const App: React.FC = () => {
       });
   }, [connected]);
 
+  // Round-25 P0 (Long Task Profiler): Surface any >50ms renderer main-thread block in dev/diagnostics
+  useEffect(() => {
+    const isDev = Boolean((import.meta as unknown as { env?: { DEV?: boolean } }).env?.DEV);
+    const enableProfiler = isDev || settings.developer.showRawEvents;
+    if (!enableProfiler || typeof PerformanceObserver === 'undefined') return;
+    let observer: PerformanceObserver | null = null;
+    try {
+      observer = new PerformanceObserver((list) => {
+        for (const entry of list.getEntries()) {
+          if (entry.duration > 50) {
+            console.warn(
+              `[LiteCode][LongTask] main-thread blocked for ${Math.round(entry.duration)}ms (name=${entry.name}, start=${Math.round(entry.startTime)}ms)`
+            );
+          }
+        }
+      });
+      observer.observe({ entryTypes: ['longtask'] });
+    } catch {
+      // Browser/Electron runtime without longtask entry support
+    }
+    return () => {
+      try {
+        observer?.disconnect();
+      } catch {
+        // ignore
+      }
+    };
+  }, [settings.developer.showRawEvents]);
+
+  const handleMarkOptimisticRunning = useCallback((sessionId: string, startedAt: number) => {
+    liveStreamStore.markOptimisticRunning(sessionId, startedAt);
+  }, []);
+
   const activeBuffer = activeSessionId
     ? (buffersBySession[activeSessionId] ?? EMPTY_BUFFER)
     : EMPTY_BUFFER;
@@ -3052,12 +3473,15 @@ export const App: React.FC = () => {
   return (
     <ErrorBoundary>
       <I18nProvider locale={settings.account.language}>
-        <LiteAgentShell
+        <ActivePopoverProvider>
+          <LiteAgentShell
         settings={settings}
         credentialsStatus={credentialsStatus}
         providers={providers}
         providerTemplates={providerTemplates}
         availableTerminals={availableTerminals}
+        browserBridgeStatus={browserBridgeStatus}
+        onSyncBrowserBridgeStatus={setBrowserBridgeStatus}
         sessionGroups={sessionGroups}
         clientRef={clientRef}
         onPatchSettings={handlePatchSettings}
@@ -3071,6 +3495,7 @@ export const App: React.FC = () => {
         onRefreshTerminals={refreshTerminals}
         activeSessionId={activeSessionId}
         loadingSessionId={loadingSessionId}
+        draftWorkspacePath={draftWorkspacePath}
         activeMeta={activeMeta}
         activeBuffer={activeBuffer}
         loadingOlderHistory={loadingOlderHistory}
@@ -3083,11 +3508,21 @@ export const App: React.FC = () => {
         }}
         onLoadOlderHistory={loadOlderHistory}
         onLoadSession={loadSession}
-        onResetSessionState={() => {
+        onEnterDraft={(wsPath) => {
+          loadSeqRef.current += 1;
           setLoadingSessionId(null);
           setActiveSessionId(null);
           setActiveMeta(null);
+          setDraftWorkspacePath(wsPath ?? null);
         }}
+        onResetSessionState={() => {
+          loadSeqRef.current += 1;
+          setLoadingSessionId(null);
+          setActiveSessionId(null);
+          setActiveMeta(null);
+          setDraftWorkspacePath(null);
+        }}
+        onMarkOptimisticRunning={handleMarkOptimisticRunning}
         onUpdateActiveMeta={(meta) => {
           metaCacheRef.current.set(meta.id, meta);
           setActiveMeta(meta);
@@ -3095,11 +3530,13 @@ export const App: React.FC = () => {
         onSetSessionDirect={(meta, evs, proj, live, isRunning, tailMeta) => {
           metaCacheRef.current.set(meta.id, meta);
           setLoadingSessionId(null);
+          setDraftWorkspacePath(null);
           setActiveSessionId(meta.id);
           setActiveMeta(meta);
           hydrateSessionBuffer(meta.id, evs, proj, live, isRunning, tailMeta);
         }}
       />
+        </ActivePopoverProvider>
       </I18nProvider>
     </ErrorBoundary>
   );

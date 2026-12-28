@@ -298,6 +298,11 @@ export interface LiteAgentSettings {
   };
   tools?: {
     defaultTerminal: string;
+    browserControl?: {
+      enabled: boolean;
+      port: number;
+      authToken: string;
+    };
   };
   compaction: {
     pruneThreshold: number;
@@ -396,6 +401,22 @@ export interface UsageAnalyticsSummary {
   }>;
 }
 
+export interface BrowserBridgeStatus {
+  enabled: boolean;
+  listening: boolean;
+  connected: boolean;
+  paused: boolean;
+  port: number;
+  wsUrl: string;
+  authToken: string;
+  extensionVersion?: string;
+  browserName?: string;
+  activeTab: { tabId: number; url: string; title: string } | null;
+  lastHeartbeatAt?: number;
+  extensionDir: string;
+  error?: string;
+}
+
 export interface BootstrapPayload {
   appName: string;
   version: string;
@@ -417,6 +438,7 @@ export interface BootstrapPayload {
   memories: MemoryRecord[];
   skills: SkillDefinition[];
   mcpConnected: Array<{ id: string; name: string; transport: string; toolCount: number }>;
+  browserBridgeStatus?: BrowserBridgeStatus;
   ftsEngine: string;
 }
 
@@ -457,6 +479,7 @@ declare global {
         defaultName: string;
       }) => Promise<{ saved: boolean; path?: string }>;
       showItemInFolder: (filePath: string) => Promise<boolean>;
+      openPath?: (targetPath: string) => Promise<boolean>;
       getUpdateState?: () => Promise<AppUpdateState>;
       checkForUpdates?: () => Promise<AppUpdateState>;
       downloadUpdate?: () => Promise<AppUpdateState>;
