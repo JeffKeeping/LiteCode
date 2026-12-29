@@ -8,10 +8,11 @@ import {
   type InlineToken,
 } from './markdownParser';
 import type { FileContextTarget } from './FileContextMenu';
+import { parseFilePathLineRange, type PreviewLineRange } from '../utils/syntaxHighlight';
 
 interface MarkdownRendererProps {
   text: string;
-  onOpenFilePreview?: (filePath: string) => void;
+  onOpenFilePreview?: (filePath: string, lineRange?: PreviewLineRange) => void;
   onFileContextMenu?: (e: React.MouseEvent, target: FileContextTarget) => void;
 }
 
@@ -95,7 +96,7 @@ const CodeBlock: React.FC<{ lang: string; code: string }> = ({ lang, code }) => 
 function renderInlineTokens(
   tokens: readonly InlineToken[],
   keyPrefix: string,
-  onOpenFilePreview?: (filePath: string) => void,
+  onOpenFilePreview?: (filePath: string, lineRange?: PreviewLineRange) => void,
   onFileContextMenu?: (e: React.MouseEvent, target: FileContextTarget) => void
 ): React.ReactNode[] {
   const handleCtx = (e: React.MouseEvent, filePath: string, displayName: string) => {
@@ -160,13 +161,14 @@ function renderInlineTokens(
     if (tok.type === 'link') {
       const localPath = resolveLocalMarkdownLinkPath(tok.href);
       if (localPath) {
+        const parsedRange = parseFilePathLineRange(tok.href).lineRange;
         const displayName = extractBasename(tok.label || localPath);
         return (
           <button
             key={key}
             type="button"
             className="inline-file-link"
-            onClick={() => onOpenFilePreview?.(localPath)}
+            onClick={() => onOpenFilePreview?.(localPath, parsedRange)}
             onContextMenu={(e) => handleCtx(e, localPath, displayName)}
           >
             <FileText size={12} strokeWidth={1.7} />

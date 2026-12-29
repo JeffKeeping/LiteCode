@@ -119,21 +119,20 @@ test('Ephemeral draft sessions, WorkspaceSnapshotStore restore/undo & non-destru
   }
 });
 
-test('Smart AI session titles (natural boundaries + async LLM + userRenamed) & on-send model/switch divider', async () => {
+test('Local zero-LLM session titles (first-sentence split + userRenamed) & on-send model/switch divider', async () => {
+  // Strips newlines, whitespace, file reference markers, and caps cleanly at <=18 CJK / word-bounded English
   assert.equal(
-    summarizeSessionTitleHeuristic('用单个 HTML 文件做一个「小清新 3D 卡通孤岛小屋」场景，需要有水面波光与昼夜切换'),
-    '小清新 3D 卡通孤岛小屋'
+    summarizeSessionTitleHeuristic('  参考 [design-spec.md](design-spec.md)\n优化水面焦散与高光参数。详细要求如下  '),
+    '参考 design-spec.md'
   );
-  const atoll = summarizeSessionTitleHeuristic('构建“Atoll Jelly”——单个自包含 HTML 文件，使用原生 WebGPU + WGSL');
-  assert.equal(atoll, 'Atoll Jelly');
-  assert.equal(atoll.includes('“'), false);
-  assert.equal(
-    summarizeSessionTitleHeuristic('构建“Atoll Jelly 单个自包含 HTML 文件').includes('“'),
-    false
-  );
+  const cjk = summarizeSessionTitleHeuristic('优化刷题队列排序规则，让选择题与判断题排在最前面显示');
+  assert.ok(cjk.length >= 10 && cjk.length <= 18, `Expected concise CJK title, got "${cjk}"`);
+  assert.equal(summarizeSessionTitleHeuristic('构建“Atoll Jelly 单个自包含 HTML 文件').includes('“'), false);
+  const eng = summarizeSessionTitleHeuristic('Refactor WebGPU caustics renderer pipeline with bloom pass');
+  assert.ok(eng.length <= 32 && !eng.endsWith('with'), `Expected natural word boundary English title, got "${eng}"`);
 
   const home = makeTmpDir('sess-title-sw');
-  const titleReqs = [];
+  let backgroundShortReqCount = 0;
   let mockSrv = null;
   let rt = null;
   try {
@@ -143,13 +142,9 @@ test('Smart AI session titles (natural boundaries + async LLM + userRenamed) & o
       req.on('end', () => {
         const parsed = JSON.parse(body || '{}');
         if (parsed.stream === false) {
-          titleReqs.push({ maxTokens: parsed.max_tokens, temperature: parsed.temperature });
+          backgroundShortReqCount += 1;
           res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(
-            JSON.stringify({
-              choices: [{ message: { content: '<think>thinking</think>标题：“Atoll Jelly 泻湖场景”。' } }],
-            })
-          );
+          res.end(JSON.stringify({ choices: [{ message: { content: 'UNEXPECTED_LLM_TITLE' } }] }));
           return;
         }
         res.writeHead(200, { 'Content-Type': 'text/event-stream' });
@@ -188,23 +183,20 @@ test('Smart AI session titles (natural boundaries + async LLM + userRenamed) & o
       }
     };
 
-    // Turn 1: blank first message -> no model/switch divider + async LLM title refines cleanly
-    await sendWait('构建“Atoll Jelly”——单个自包含 HTML 文件', 'model-a');
-    for (let i = 0; i < 50; i++) {
-      if (rt.store.getMetadata(sess.id)?.title === 'Atoll Jelly 泻湖场景') break;
-      await new Promise((r) => setTimeout(r, 20));
-    }
-    assert.equal(titleReqs[0]?.maxTokens, 30);
-    assert.equal(titleReqs[0]?.temperature, 0.2);
-    assert.equal(rt.store.getMetadata(sess.id)?.title, 'Atoll Jelly 泻湖场景');
+    // Turn 1: blank first message -> immediate local title with ZERO background LLM title calls
+    await sendWait('优化 index.html 的水面焦散参数。再检查样式', 'model-a');
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(backgroundShortReqCount, 0, 'Must NEVER fire background LLM title summary request');
+    assert.equal(rt.store.getMetadata(sess.id)?.title, '优化 index.html 的水面焦散参数'.slice(0, 18));
     assert.equal(rt.store.getEvents(sess.id).filter((e) => e.type === 'model/switch').length, 0);
 
-    // Manual rename sets userRenamed=true
+    // Manual rename sets userRenamed=true and stays protected
     const renamed = rt.renameSession(sess.id, '自定义名称');
     assert.equal(renamed.userRenamed, true);
 
     // Turn 2 same model -> still 0 dividers; Turn 3 switched model -> exactly 1 divider strictly before user/message
     await sendWait('continue', 'model-a');
+    assert.equal(rt.store.getMetadata(sess.id)?.title, '自定义名称');
     assert.equal(rt.store.getEvents(sess.id).filter((e) => e.type === 'model/switch').length, 0);
     await sendWait('switch now', 'deepseek-v4');
 

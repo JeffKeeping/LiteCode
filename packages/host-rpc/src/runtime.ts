@@ -360,66 +360,41 @@ function truncateAtNaturalBoundary(text: string, maxChars: number): string {
 }
 
 /**
- * Deterministic fast heuristic extractor that distills a long user prompt into a crisp,
- * complete, natural-boundary title (never chops mid-English-word or leaves unbalanced quotes).
+ * Pure local, zero-LLM session title extractor:
+ * Strips newlines, redundant whitespace, code fences and file reference markers,
+ * then splits cleanly at a natural boundary (~18 chars for CJK / word-bounded <=32 chars for English).
  */
 export function summarizeSessionTitleHeuristic(rawPrompt: string): string {
   const flat = String(rawPrompt ?? '')
     .replace(/```[\s\S]*?```/g, ' ')
-    .replace(/https?:\/\/\S+/g, ' ')
+    .replace(/@\[[^\]]+\]/g, ' ')
+    .replace(/\[\[file:[^\]]+\]\]/gi, ' ')
+    .replace(/\[([^\]]{1,60})\]\((?:file:\/\/\/[^)]+|[^)\s]+\.[a-zA-Z0-9]{1,10}(?:#L\d+(?:-\d+)?)?)\)/g, ' $1 ')
+    .replace(/file:\/\/\/\S+/gi, ' ')
+    .replace(/https?:\/\/\S+/gi, ' ')
+    .replace(/[\r\n\t]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
   if (!flat) return '新任务';
 
-  // Prefer explicit quoted subject (supports 「...」, 『...』, 《...》, “...”, and "...")
-  const quotedPatterns = [
-    /[「『《]([^」』》]{2,22})[」』》]/,
-    /“([^”]{2,24})”/,
-    /"([^"]{2,24})"/,
-  ];
-  for (const re of quotedPatterns) {
-    const match = flat.match(re);
-    if (match && match[1]) {
-      const core = stripUnbalancedQuotes(match[1].replace(/\s+/g, ' ').trim());
-      if (core.length >= 2 && core.length <= 22) {
-        return core;
-      }
-    }
-  }
-
-  let cleaned = flat
-    .replace(
-      /^(?:请|麻烦|帮忙|能否|可以)?(?:帮我|给我|替我|请你)?(?:用(?:单个|一个|纯)?\s*(?:HTML|CSS|JS|TypeScript|Python|React|SVG|Three\.?js)\s*(?:文件|页面|脚本|代码)?\s*)?(?:做一个|写一个|创建一个|生成一个|实现一个|开发一个|构建一个|设计一个|编写一个|做个|写个|画一个|画个|制作一个|修复一下|排查一下|帮我看一下|分析一下|总结一下|构建|开发|实现|创建|生成|编写|设计|制作|修复|排查|优化|重构|分析|总结)\s*/i,
-      ''
-    )
-    .replace(
-      /^(?:please\s+)?(?:help\s+me\s+)?(?:create|build|make|write|implement|generate|design|fix|debug|analyze)\s+(?:a|an|the)?\s*(?:single[\s-]file\s+)?/i,
-      ''
-    )
-    .replace(/^[「『《“"'\s]+/, '')
-    .trim();
-
-  // Split on em-dash / sentence punctuation before extracting core clause
-  const firstClause = cleaned.split(/——|—|[。！？!?\n；;，,：:（(]/)[0]?.trim() || cleaned;
-  cleaned = stripUnbalancedQuotes(
-    firstClause.replace(/[」』》”"'`]+$/g, '').replace(/\s+/g, ' ').trim()
+  const firstSentence = flat.split(/[。！？!?；;]/)[0]?.trim() || flat;
+  const cleaned = stripUnbalancedQuotes(
+    firstSentence
+      .replace(/^[「『《“"'`#*\-\s]+/, '')
+      .replace(/[」』》”"'`。！？!?；;:：\s]+$/, '')
+      .replace(/\s+/g, ' ')
+      .trim()
   );
+  const candidate = cleaned || flat;
 
-  if (!cleaned) {
-    return truncateAtNaturalBoundary(flat, 14) || '新任务';
-  }
-
-  const hasCjk = /[\u4e00-\u9fff]/.test(cleaned);
+  const hasCjk = /[\u4e00-\u9fff]/.test(candidate);
   if (hasCjk) {
-    const hasLatinWords = /[A-Za-z0-9]{2,}/.test(cleaned);
-    // Keep English words spaced cleanly while honoring compact <= 12 CJK budget
-    const maxLen = hasLatinWords && /^[A-Za-z0-9]/.test(cleaned) ? 18 : 12;
-    const out = truncateAtNaturalBoundary(cleaned, maxLen);
-    return out || truncateAtNaturalBoundary(flat, 12) || '新任务';
+    const out = truncateAtNaturalBoundary(candidate, 18);
+    return out || truncateAtNaturalBoundary(flat, 18) || '新任务';
   }
 
-  const out = truncateAtNaturalBoundary(cleaned, 28);
-  return out || truncateAtNaturalBoundary(flat, 28) || 'New Task';
+  const out = truncateAtNaturalBoundary(candidate, 32);
+  return out || truncateAtNaturalBoundary(flat, 32) || 'New Task';
 }
 
 export interface StreamingEditState {
@@ -539,9 +514,11 @@ export class LiteAgentRuntime {
       store: this.store,
       spillDir: path.join(this.homeDir, 'spills'),
       config: {
-        pruneThreshold: snap.value.compaction.pruneThreshold,
-        precomputeThreshold: snap.value.compaction.precomputeThreshold,
-        autoCompactThreshold: snap.value.compaction.autoCompactThreshold,
+        // Bind L1/L2 thresholds to calibrated dynamic window-aware ratios
+        // (immune to stale legacy 0.72/0.88 values persisted in older settings.yaml)
+        pruneThreshold: 0.50,
+        precomputeThreshold: 0.72,
+        autoCompactThreshold: 0.80,
       },
     });
 
@@ -922,7 +899,7 @@ export class LiteAgentRuntime {
     const availableTerminals = this.getFastBootstrapTerminals();
     return {
       appName: 'Lite Code',
-      version: '0.5.1',
+      version: '0.5.3',
       homeDir: this.homeDir,
       sandbox: probeSandboxCapabilities(),
       availableTerminals,
@@ -1274,58 +1251,6 @@ export class LiteAgentRuntime {
     this.broadcast({ type: 'sessions/changed', groups: this.getGroupedSessions() });
     this.broadcast({ type: 'session/metadata', metadata: meta });
     return meta;
-  }
-
-  private async refineSessionTitleAsync(
-    sessionId: string,
-    userPrompt: string,
-    providerId: ProviderId,
-    modelId: string
-  ): Promise<void> {
-    try {
-      const currentMeta = this.store.getMetadata(sessionId);
-      if (!currentMeta || currentMeta.userRenamed) return;
-
-      const isCjk = /[\u4e00-\u9fff]/.test(userPrompt);
-      const llmTitle = await this.llm.completeShortText({
-        sessionId,
-        providerId,
-        modelId,
-        maxTokens: 30,
-        temperature: 0.2,
-        timeoutMs: 10_000,
-        systemPrompt: isCjk
-          ? '你是一个标题提炼助手。请根据用户首条消息的核心意图，生成一个简短、完整、无标点截断的会话标题（中文 4 到 12 字，可保留关键英文专有名词，如“Atoll Jelly 泻湖场景”）。仅输出标题本身，不要引号、书名号、句号或任何前缀解释。'
-          : 'Generate a crisp, complete 3-5 word session title summarizing the core intent of the user prompt. Output ONLY the title with no quotes, markdown, or trailing punctuation.',
-        userPrompt: userPrompt.slice(0, 600),
-      });
-
-      if (!llmTitle) return;
-      const latestMeta = this.store.getMetadata(sessionId);
-      if (!latestMeta || latestMeta.userRenamed) return;
-
-      const stripped = llmTitle
-        .replace(/<think>[\s\S]*?<\/think>/gi, ' ')
-        .replace(/^\s*(?:标题|会话标题|title)\s*[:：]\s*/i, '')
-        .split(/\r?\n/)
-        .map((line) => line.trim())
-        .find((line) => line.length > 0) ?? '';
-
-      const rawClean = stripUnbalancedQuotes(
-        stripped
-          .replace(/^[「『《“"'`#*\-\s]+|[」』》”"'`。！？!?.:：\s]+$/g, '')
-          .replace(/\s+/g, ' ')
-          .trim()
-      );
-      const cleaned = truncateAtNaturalBoundary(rawClean, 28);
-      if (cleaned.length < 2) return;
-
-      const updated = this.store.updateMetadata(sessionId, { title: cleaned });
-      this.broadcast({ type: 'sessions/changed', groups: this.getGroupedSessions() });
-      this.broadcast({ type: 'session/metadata', metadata: updated });
-    } catch {
-      // keep transitional natural-boundary heuristic title cleanly
-    }
   }
 
   setPermissionPreset(sessionId: string, preset: Exclude<PermissionPreset, 'custom'>) {
@@ -3169,10 +3094,9 @@ export class LiteAgentRuntime {
         const titleSeed =
           currentText.trim() ||
           (currentAttachments?.[0]?.name ? `分析 ${currentAttachments[0].name}` : '新任务');
-        const heuristicTitle = summarizeSessionTitleHeuristic(titleSeed);
-        const updatedMeta = this.store.updateMetadata(sessionId, { title: heuristicTitle });
+        const localTitle = summarizeSessionTitleHeuristic(titleSeed);
+        const updatedMeta = this.store.updateMetadata(sessionId, { title: localTitle });
         this.broadcast({ type: 'session/metadata', metadata: updatedMeta });
-        void this.refineSessionTitleAsync(sessionId, titleSeed, providerId, modelId);
       }
       // Defer sidebar session-list regrouping off the critical LLM dispatch path
       setImmediate(() => {

@@ -789,7 +789,7 @@ export class JsonlSessionStore {
     }
     if (event.type === 'user/message' && event.source !== 'plugin') {
       const text = String(event.payload.text ?? event.payload.content ?? '').trim();
-      if (handle.meta.blank && text) {
+      if (handle.meta.blank && text && !handle.meta.userRenamed) {
         handle.meta.title = text.replace(/\s+/g, ' ').slice(0, 42);
       }
       handle.meta.blank = false;

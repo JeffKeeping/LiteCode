@@ -1,6 +1,6 @@
 {
   "name": "@lite-agent/desktop",
-  "version": "0.5.1",
+  "version": "0.5.3",
   "private": true,
   "description": "Lite Code - Minimalist Microkernel Multi-Model AI Desktop Coding Agent",
   "author": "Lite Code",

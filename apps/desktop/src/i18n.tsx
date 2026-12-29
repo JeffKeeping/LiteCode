@@ -299,7 +299,7 @@ const zhCN = {
 
   // Delete Session Destructive Dialog
   deleteDialogTitle: '删除会话？',
-  deleteDialogWarning: '这个会话将被永久删除。此操作无法撤消。',
+  deleteDialogWarning: '这个会话及其关联的日志与附件文件将被永久删除，此操作无法撤销。',
   deleteDialogFilesTitle: '将同步删除以下关联文件：',
   deleteDialogNoFiles: '无额外关联文件。',
   fileKindSessionLog: '会话日志',
@@ -684,7 +684,7 @@ const enUS: Record<I18nKey, string> = {
   noOutput: 'No output',
 
   deleteDialogTitle: 'Delete session?',
-  deleteDialogWarning: 'This session will be permanently deleted. This action cannot be undone.',
+  deleteDialogWarning: 'This session and its associated logs and attachment files will be permanently deleted. This action cannot be undone.',
   deleteDialogFilesTitle: 'Associated files to be deleted:',
   deleteDialogNoFiles: 'No additional associated files.',
   fileKindSessionLog: 'Session log',

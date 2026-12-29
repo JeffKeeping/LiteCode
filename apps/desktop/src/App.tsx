@@ -16,7 +16,6 @@ import type {
   ProviderRouteConfig,
   ReasoningEffort,
   SearchHit,
-  SessionDeleteImpact,
   SessionEvent,
   SessionMetadata,
   TurnOutlineItem,
@@ -66,6 +65,7 @@ import { FloatingTurnMinimap } from './components/FloatingTurnMinimap';
 import { MarkdownRenderer } from './components/MarkdownRenderer';
 import { SessionFindBar } from './components/SessionFindBar';
 import type { DiffDrawerTarget, DiffLineComment } from './components/DiffInspectorDrawer';
+import { parseFilePathLineRange, type PreviewLineRange } from './utils/syntaxHighlight';
 import {
   PINNED_STATE,
   canAutoPinScroll,
@@ -129,9 +129,9 @@ const DEFAULT_SETTINGS: LiteAgentSettings = {
     defaultTerminal: 'auto',
   },
   compaction: {
-    pruneThreshold: 0.72,
-    precomputeThreshold: 0.8,
-    autoCompactThreshold: 0.88,
+    pruneThreshold: 0.5,
+    precomputeThreshold: 0.72,
+    autoCompactThreshold: 0.8,
     maxParallelToolCalls: 12,
   },
   memory: {
@@ -332,29 +332,18 @@ const TurnMetricsRow: React.FC<{
 });
 
 const DeleteSessionDialog: React.FC<{
-  impact: SessionDeleteImpact | null;
+  sessionId: string | null;
   deleting: boolean;
   onCancel: () => void;
   onConfirm: (sessionId: string) => void;
-}> = ({ impact, deleting, onCancel, onConfirm }) => {
+}> = ({ sessionId, deleting, onCancel, onConfirm }) => {
   const { t } = useI18n();
-  const lastImpactRef = useRef<SessionDeleteImpact | null>(impact);
-  if (impact) lastImpactRef.current = impact;
-  const presence = usePresence(Boolean(impact), 150);
-  const shown = impact ?? lastImpactRef.current;
+  const lastIdRef = useRef<string | null>(sessionId);
+  if (sessionId) lastIdRef.current = sessionId;
+  const presence = usePresence(Boolean(sessionId), 150);
+  const shownId = sessionId ?? lastIdRef.current;
 
-  if (!presence.present || !shown) return null;
-
-  const formatKind = (kind: SessionDeleteImpact['files'][number]['kind']) => {
-    if (kind === 'session_log') return t('fileKindSessionLog');
-    if (kind === 'spill') return t('fileKindSpill');
-    return t('fileKindAttachment');
-  };
-
-  const formatSize = (bytes: number) => {
-    if (bytes < 1024) return `${bytes} B`;
-    return `${Math.max(1, Math.round(bytes / 1024))} KB`;
-  };
+  if (!presence.present || !shownId) return null;
 
   return (
     <div
@@ -374,27 +363,6 @@ const DeleteSessionDialog: React.FC<{
         </h3>
         <p className="alert-dialog-desc">{t('deleteDialogWarning')}</p>
 
-        <div className="muted-note" style={{ fontWeight: 500 }}>
-          {t('deleteDialogFilesTitle')}
-        </div>
-        <div className="affected-files-box">
-          {shown.files.length === 0 ? (
-            <div className="muted-note">{t('deleteDialogNoFiles')}</div>
-          ) : (
-            shown.files.map((f) => (
-              <div className="affected-file-row" key={f.path}>
-                <span className="tonal-meta-chip">{formatKind(f.kind)}</span>
-                <span className="affected-file-path" title={f.path}>
-                  {f.path.split(/[\\/]/).slice(-2).join('/')}
-                </span>
-                <span className="muted-note" style={{ flexShrink: 0 }}>
-                  {formatSize(f.sizeBytes)}
-                </span>
-              </div>
-            ))
-          )}
-        </div>
-
         <div className="alert-dialog-footer">
           <button
             type="button"
@@ -408,7 +376,7 @@ const DeleteSessionDialog: React.FC<{
             type="button"
             className={`btn-destructive ${deleting ? 'loading' : ''}`}
             disabled={deleting}
-            onClick={() => onConfirm(shown.sessionId)}
+            onClick={() => onConfirm(shownId)}
           >
             {deleting && <Loader2 size={13.5} strokeWidth={2.2} className="btn-spin" />}
             <span>{deleting ? t('deletingLabel') : t('confirm')}</span>
@@ -443,7 +411,7 @@ const UserMessageRow: React.FC<{
   onRecall: (eventId: string, restoreFiles?: boolean) => void;
   onFork: (eventId: string) => void;
   onCopied?: () => void;
-  onOpenFilePreview: (filePath: string) => void;
+  onOpenFilePreview: (filePath: string, lineRange?: PreviewLineRange) => void;
   onOpenMediaLightbox: (item: LightboxMediaItem) => void;
   onFileContextMenu?: (e: React.MouseEvent, target: FileContextTarget) => void;
 }> = React.memo(({ eventId, text, attachments, hasSnapshot, findHighlighted, disabled, freshLaunch, onEdit, onRecall, onFork, onCopied, onOpenFilePreview, onOpenMediaLightbox, onFileContextMenu }) => {
@@ -666,7 +634,7 @@ const AssistantMessageRow: React.FC<{
   streaming?: boolean;
   errorRawDetail?: string;
   findHighlighted?: boolean;
-  onOpenFilePreview: (filePath: string) => void;
+  onOpenFilePreview: (filePath: string, lineRange?: PreviewLineRange) => void;
   onFileContextMenu?: (e: React.MouseEvent, target: FileContextTarget) => void;
 }> = React.memo(({ text, interrupted, streaming, errorRawDetail, findHighlighted, onOpenFilePreview, onFileContextMenu }) => {
   const { t } = useI18n();
@@ -991,7 +959,7 @@ const LiveTurnTail: React.FC<{
   persisted: PersistedConversationState;
   showThinking: boolean;
   freshLaunchTurnId: string | null;
-  onOpenFilePreview: (filePath: string) => void;
+  onOpenFilePreview: (filePath: string, lineRange?: PreviewLineRange) => void;
   onOpenImagePreview: (target: ImagePreviewTarget) => void;
   onOpenDiffDrawer: (target: DiffDrawerTarget) => void;
   onOpenMediaLightbox: (item: LightboxMediaItem) => void;
@@ -1321,7 +1289,7 @@ const LiteAgentShell: React.FC<ShellProps> = ({
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsInitialSection, setSettingsInitialSection] =
     useState<SettingsSectionId>('appearance');
-  const [deleteImpact, setDeleteImpact] = useState<SessionDeleteImpact | null>(null);
+  const [deleteConfirmSessionId, setDeleteConfirmSessionId] = useState<string | null>(null);
   const [deletingSession, setDeletingSession] = useState(false);
   const [exitingSessionIds, setExitingSessionIds] = useState<Record<string, boolean>>({});
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -1338,6 +1306,7 @@ const LiteAgentShell: React.FC<ShellProps> = ({
     }, 2200);
   }, []);
   const [previewFile, setPreviewFile] = useState<FilePreviewData | null>(null);
+  const [previewLineRange, setPreviewLineRange] = useState<PreviewLineRange | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [diffTarget, setDiffTarget] = useState<DiffDrawerTarget | null>(null);
   const [lightboxMedia, setLightboxMedia] = useState<LightboxMediaItem | null>(null);
@@ -1583,6 +1552,7 @@ const LiteAgentShell: React.FC<ShellProps> = ({
     diffRequestSeqRef.current += 1;
     previewRequestSeqRef.current += 1;
     setDiffTarget(null);
+    setPreviewLineRange(null);
     setPreviewLoading(false);
     setPreviewFile({
       exists: true,
@@ -1598,12 +1568,16 @@ const LiteAgentShell: React.FC<ShellProps> = ({
   }, []);
 
   const handleOpenFilePreview = useCallback(
-    async (filePath: string) => {
+    async (rawFilePath: string, explicitRange?: PreviewLineRange) => {
       const client = clientRef.current;
       if (!client) return;
+      const parsed = parseFilePathLineRange(rawFilePath);
+      const filePath = parsed.filePath;
+      const nextRange = explicitRange ?? parsed.lineRange ?? null;
       const reqId = ++previewRequestSeqRef.current;
       diffRequestSeqRef.current += 1;
       setDiffTarget(null);
+      setPreviewLineRange(nextRange);
       setPreviewLoading(true);
       try {
         const res = (await client.call('file.preview', {
@@ -2310,17 +2284,9 @@ const LiteAgentShell: React.FC<ShellProps> = ({
     [clientRef, onSelectWorkspace, selectedWorkspacePath]
   );
 
-  const handleRequestDeleteSession = useCallback(
-    async (sessionId: string) => {
-      const client = clientRef.current;
-      if (!client) return;
-      const impact = (await client.call('session.deleteImpact', {
-        sessionId,
-      })) as SessionDeleteImpact;
-      setDeleteImpact(impact);
-    },
-    [clientRef]
-  );
+  const handleRequestDeleteSession = useCallback((sessionId: string) => {
+    setDeleteConfirmSessionId(sessionId);
+  }, []);
 
   const handleConfirmDeleteSession = useCallback(
     async (sessionId: string) => {
@@ -2329,7 +2295,7 @@ const LiteAgentShell: React.FC<ShellProps> = ({
       try {
         // Round-23 Item 10: Inline loading -> simultaneous modal close + top pill toast + 180ms row collapse
         await new Promise((r) => setTimeout(r, 180));
-        setDeleteImpact(null);
+        setDeleteConfirmSessionId(null);
         setExitingSessionIds((prev) => ({ ...prev, [sessionId]: true }));
         pushToast('success', t('toastSessionDeleted'));
         await new Promise((r) => setTimeout(r, 185));
@@ -3147,8 +3113,12 @@ const LiteAgentShell: React.FC<ShellProps> = ({
               <LazyInspectorPane
                 previewFile={previewFile}
                 previewLoading={previewLoading}
-                onClosePreview={() => setPreviewFile(null)}
-                onOpenFilePreview={(p) => void handleOpenFilePreview(p)}
+                highlightRange={previewLineRange}
+                onClosePreview={() => {
+                  setPreviewFile(null);
+                  setPreviewLineRange(null);
+                }}
+                onOpenFilePreview={(p, r) => void handleOpenFilePreview(p, r)}
                 onRevealInExplorer={handleRevealInExplorer}
               />
             </Suspense>
@@ -3233,9 +3203,9 @@ const LiteAgentShell: React.FC<ShellProps> = ({
       )}
 
       <DeleteSessionDialog
-        impact={deleteImpact}
+        sessionId={deleteConfirmSessionId}
         deleting={deletingSession}
-        onCancel={() => setDeleteImpact(null)}
+        onCancel={() => setDeleteConfirmSessionId(null)}
         onConfirm={(id) => void handleConfirmDeleteSession(id)}
       />
 

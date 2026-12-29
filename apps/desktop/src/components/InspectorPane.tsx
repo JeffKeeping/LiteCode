@@ -1,10 +1,12 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ExternalLink, FileWarning, Minus, Plus, RotateCcw, X } from 'lucide-react';
 import { useI18n } from '../i18n';
 import type { FilePreviewData } from '../types';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { BrandFolderIcon } from './BrandIcons';
 import { ErrorBoundary } from './ErrorBoundary';
+import { splitNormalizedLines } from '../utils/unifiedDiff';
+import { tokenizeCodeLine, type PreviewLineRange } from '../utils/syntaxHighlight';
 import {
   clampImageScale,
   computePointerCenteredZoom,
@@ -17,29 +19,46 @@ import {
 interface InspectorPaneProps {
   previewFile: FilePreviewData | null;
   previewLoading?: boolean;
+  highlightRange?: PreviewLineRange | null;
   onClosePreview: () => void;
-  onOpenFilePreview: (filePath: string) => void;
+  onOpenFilePreview: (filePath: string, lineRange?: PreviewLineRange) => void;
   onRevealInExplorer: (filePath: string) => void;
 }
 
 const DEFAULT_TRANSFORM: ImageTransformState = { scale: 1, tx: 0, ty: 0 };
 
+function renderCodeTokens(line: string, filePath?: string): React.ReactNode {
+  const tokens = tokenizeCodeLine(line, filePath);
+  if (tokens.length === 1 && tokens[0]!.kind === 'plain') {
+    return tokens[0]!.text;
+  }
+  return tokens.map((tok, i) =>
+    tok.kind === 'plain' ? (
+      tok.text
+    ) : (
+      <span key={i} className={`syn-${tok.kind}`}>
+        {tok.text}
+      </span>
+    )
+  );
+}
+
 /**
- * Round-5 Item 1 + Round-36 Item 1 + Round-38 Item 2: On-demand Right Preview Drawer.
- * Unified side preview for code, markdown, HTML, and high-res images with:
- * - Native non-passive pointer-centered mouse-wheel zoom (25%–500%, ~12% step)
- * - Left-drag pan when zoomed (grab/grabbing cursor)
- * - Double-click toggle & minimalist top-bar `-  100%  +` + reset controls
- * - Lightweight skeleton loading state (never flashes pure white)
+ * Round-5 / Round-36 / Round-38 / Round-43: On-demand Right Preview Drawer.
+ * Unified side preview for code (single-column line numbers + shared syntax highlighting +
+ * #L line-range auto-scroll & subtle focus tint), markdown, HTML (render/source toggle),
+ * and high-res images with pointer-centered wheel zoom (25%–500%) & drag-pan.
  */
 export const InspectorPane: React.FC<InspectorPaneProps> = React.memo(({
   previewFile,
   previewLoading,
+  highlightRange,
   onClosePreview,
   onOpenFilePreview,
   onRevealInExplorer,
 }) => {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
+  const isEn = locale === 'en-US';
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
@@ -47,15 +66,38 @@ export const InspectorPane: React.FC<InspectorPaneProps> = React.memo(({
   const [dragging, setDragging] = useState(false);
   const dragOriginRef = useRef<{ x: number; y: number; tx: number; ty: number } | null>(null);
   const [naturalDim, setNaturalDim] = useState<{ width: number; height: number } | null>(null);
+  const [htmlViewMode, setHtmlViewMode] = useState<'render' | 'source'>(() =>
+    highlightRange ? 'source' : 'render'
+  );
 
   const previewKey = previewFile ? `${previewFile.path}::${previewFile.kind}::${previewFile.sizeBytes}` : '';
+  const isHtmlFile = Boolean(!previewLoading && previewFile?.kind === 'html');
+  const showSourceView = Boolean(
+    !previewLoading &&
+      previewFile &&
+      previewFile.exists &&
+      (previewFile.kind === 'code' || (previewFile.kind === 'html' && htmlViewMode === 'source'))
+  );
+
+  const codeLines = useMemo(() => {
+    if (!showSourceView || typeof previewFile?.content !== 'string') return [];
+    return splitNormalizedLines(previewFile.content);
+  }, [showSourceView, previewFile?.content]);
+
+  // Switch HTML view mode automatically to source when navigating to a specific line range (#L18-34)
+  useEffect(() => {
+    if (previewFile?.kind === 'html') {
+      setHtmlViewMode(highlightRange ? 'source' : 'render');
+    }
+  }, [previewFile?.path, previewFile?.kind, highlightRange?.startLine, highlightRange?.endLine]);
 
   useEffect(() => {
     setTransform(DEFAULT_TRANSFORM);
     setDragging(false);
     dragOriginRef.current = null;
-    if (bodyRef.current) {
+    if (bodyRef.current && !highlightRange) {
       bodyRef.current.scrollTop = 0;
+      bodyRef.current.scrollLeft = 0;
     }
     if (
       typeof previewFile?.width === 'number' &&
@@ -67,7 +109,20 @@ export const InspectorPane: React.FC<InspectorPaneProps> = React.memo(({
     } else {
       setNaturalDim(null);
     }
-  }, [previewFile?.path, previewFile?.dataUrl, previewFile?.width, previewFile?.height]);
+  }, [previewFile?.path, previewFile?.dataUrl, previewFile?.width, previewFile?.height, highlightRange]);
+
+  // Smoothly scroll highlighted starting line into view when opening e.g. `app.js #L18-34`
+  useEffect(() => {
+    if (!showSourceView || !highlightRange?.startLine || !bodyRef.current) return;
+    const targetLine = highlightRange.startLine;
+    const raf = requestAnimationFrame(() => {
+      const el = bodyRef.current?.querySelector<HTMLElement>(`[data-line="${targetLine}"]`);
+      if (el) {
+        el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      }
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [showSourceView, previewKey, highlightRange?.startLine, highlightRange?.endLine]);
 
   // Round-11 Item 4: Synchronously tear down sandboxed HTML/WebGL/Canvas iframe on close or switch
   useEffect(() => {
@@ -82,7 +137,7 @@ export const InspectorPane: React.FC<InspectorPaneProps> = React.memo(({
         }
       }
     };
-  }, [previewFile?.path, previewFile?.kind]);
+  }, [previewFile?.path, previewFile?.kind, htmlViewMode]);
 
   useEffect(() => {
     if (!previewFile && !previewLoading) return;
@@ -166,14 +221,23 @@ export const InspectorPane: React.FC<InspectorPaneProps> = React.memo(({
   );
   const canPan = transform.scale > 1.01;
   const zoomPct = Math.round(transform.scale * 100);
+  const rangeLabel =
+    showSourceView && highlightRange
+      ? highlightRange.endLine && highlightRange.endLine > highlightRange.startLine
+        ? `L${highlightRange.startLine}–L${highlightRange.endLine}`
+        : `L${highlightRange.startLine}`
+      : null;
 
   return (
     <aside className="inspector-pane preview-mode" aria-label={t('filePreviewTitle')}>
       <div className="preview-header">
         <div className="preview-title-wrap">
-          <span className="preview-filename" title={previewFile?.path}>
+          <span className="preview-filename">
             {previewLoading ? t('previewLoading') : previewFile?.name}
           </span>
+          {rangeLabel && (
+            <span className="preview-range-badge">{rangeLabel}</span>
+          )}
           {isImagePreview && naturalDim && (
             <span className="preview-resolution-badge">
               {naturalDim.width}×{naturalDim.height}
@@ -181,6 +245,28 @@ export const InspectorPane: React.FC<InspectorPaneProps> = React.memo(({
           )}
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+          {isHtmlFile && (
+            <div className="preview-mode-switch" role="tablist">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={htmlViewMode === 'source'}
+                className={`preview-mode-btn ${htmlViewMode === 'source' ? 'active' : ''}`}
+                onClick={() => setHtmlViewMode('source')}
+              >
+                {isEn ? 'Source' : '源码'}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={htmlViewMode === 'render'}
+                className={`preview-mode-btn ${htmlViewMode === 'render' ? 'active' : ''}`}
+                onClick={() => setHtmlViewMode('render')}
+              >
+                {isEn ? 'Preview' : '预览'}
+              </button>
+            </div>
+          )}
           {isImagePreview && (
             <div className="preview-zoom-controls">
               <button
@@ -225,7 +311,6 @@ export const InspectorPane: React.FC<InspectorPaneProps> = React.memo(({
             <button
               type="button"
               className="icon-btn"
-              title={t('openInFileExplorer')}
               aria-label={t('openInFileExplorer')}
               onClick={() => onRevealInExplorer(previewFile.path)}
             >
@@ -235,7 +320,6 @@ export const InspectorPane: React.FC<InspectorPaneProps> = React.memo(({
           <button
             type="button"
             className="icon-btn"
-            title={t('close')}
             aria-label={t('close')}
             onClick={onClosePreview}
           >
@@ -281,7 +365,7 @@ export const InspectorPane: React.FC<InspectorPaneProps> = React.memo(({
                 </button>
               )}
             </div>
-          ) : previewFile.kind === 'html' ? (
+          ) : previewFile.kind === 'html' && htmlViewMode === 'render' ? (
             <iframe
               ref={iframeRef}
               key={previewKey}
@@ -337,9 +421,36 @@ export const InspectorPane: React.FC<InspectorPaneProps> = React.memo(({
               />
             </div>
           ) : (
-            <pre key={previewKey} className="preview-code-wrap">
-              <code>{previewFile.content ?? ''}</code>
-            </pre>
+            <div
+              key={previewKey}
+              className="unified-diff-table preview-code-table"
+              role="table"
+              aria-label={previewFile.name}
+            >
+              {codeLines.map((lineText, idx) => {
+                const lineNo = idx + 1;
+                const isFocused = Boolean(
+                  highlightRange &&
+                    lineNo >= highlightRange.startLine &&
+                    lineNo <= (highlightRange.endLine ?? highlightRange.startLine)
+                );
+                return (
+                  <div
+                    key={lineNo}
+                    data-line={lineNo}
+                    className={`diff-row ctx preview-code-row ${isFocused ? 'line-range-focus' : ''}`}
+                    role="row"
+                  >
+                    <span className="diff-ln single" role="cell">
+                      {lineNo}
+                    </span>
+                    <span className="diff-code preview-code-cell" role="cell">
+                      {renderCodeTokens(lineText, previewFile.path || previewFile.name)}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
           )}
         </ErrorBoundary>
       </div>

@@ -5,6 +5,7 @@ import { useI18n } from '../i18n';
 import type { FilePreviewData } from '../types';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { ErrorBoundary } from './ErrorBoundary';
+import { tokenizeCodeLine } from '../utils/syntaxHighlight';
 
 interface FilePreviewModalProps {
   file: FilePreviewData | null;
@@ -145,16 +146,29 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
               </div>
             ) : (
               <div className="modal-code-table" role="table" aria-label={file.name}>
-                {sourceLines.map((line, i) => (
-                  <div key={i} className="modal-code-row" role="row">
-                    <span className="modal-code-ln" role="cell">
-                      {i + 1}
-                    </span>
-                    <span className="modal-code-text" role="cell">
-                      {line || '\u00A0'}
-                    </span>
-                  </div>
-                ))}
+                {sourceLines.map((line, i) => {
+                  const tokens = tokenizeCodeLine(line, file.path || file.name);
+                  return (
+                    <div key={i} className="modal-code-row" role="row">
+                      <span className="modal-code-ln" role="cell">
+                        {i + 1}
+                      </span>
+                      <span className="modal-code-text" role="cell">
+                        {tokens.length === 1 && tokens[0]!.kind === 'plain'
+                          ? tokens[0]!.text
+                          : tokens.map((tok, idx) =>
+                              tok.kind === 'plain' ? (
+                                tok.text
+                              ) : (
+                                <span key={idx} className={`syn-${tok.kind}`}>
+                                  {tok.text}
+                                </span>
+                              )
+                            )}
+                      </span>
+                    </div>
+                  );
+                })}
               </div>
             )}
           </ErrorBoundary>

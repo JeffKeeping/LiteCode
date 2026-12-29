@@ -312,7 +312,9 @@ export function registerDefaultProjections(registry: ProjectionRegistry): void {
           breakdown,
         };
       }
-      if (ev.type === 'compaction/summary' || ev.type === 'compaction/prune') {
+      // Only real L2 (AutoCompact / Hot-Swap) & L3 (Emergency Compaction) summary events count as compactions.
+      // L1 zero-model-cost microcompact (`compaction/prune`) is an internal memory optimization and must NOT increment compactionCount.
+      if (ev.type === 'compaction/summary') {
         const nextTokens =
           typeof ev.payload.estimatedTokensAfter === 'number'
             ? ev.payload.estimatedTokensAfter

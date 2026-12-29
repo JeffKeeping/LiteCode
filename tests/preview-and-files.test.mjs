@@ -257,4 +257,47 @@ test('UI contracts: single-column Diff gutter, relative Markdown file capsules, 
   assert.equal(/\btitle=/.test(timelineSrc), false);
   assert.equal(/\btitle=/.test(markdownSrc), false);
   assert.equal(/\btitle=/.test(changedSrc), false);
+
+  // Round-43 contracts: simplified delete confirmation modal (no internal file list),
+  // pure code preview single-column line numbers + shared syntax highlighting + #L range parsing
+  assert.equal(/affected-files-box/.test(appSrc), false, 'Delete confirmation modal must not expose internal file list');
+  assert.equal(/session\.deleteImpact/.test(appSrc), false, 'Delete dialog must open cleanly without file impact list');
+
+  const inspectorSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'apps/desktop/src/components/InspectorPane.tsx'),
+    'utf8'
+  );
+  assert.match(inspectorSrc, /tokenizeCodeLine/);
+  assert.match(inspectorSrc, /className="diff-ln single"/);
+  assert.match(inspectorSrc, /line-range-focus/);
+
+  const { tokenizeCodeLine, parseFilePathLineRange, detectCodeLanguage } = await loadTsModule(
+    'apps/desktop/src/utils/syntaxHighlight.ts'
+  );
+  assert.equal(detectCodeLanguage('app.mjs'), 'js');
+  assert.equal(detectCodeLanguage('styles.css'), 'css');
+  assert.equal(detectCodeLanguage('index.html'), 'html');
+  assert.equal(detectCodeLanguage('package.json'), 'json');
+  assert.equal(detectCodeLanguage('main.py'), 'python');
+
+  const jsTokens = tokenizeCodeLine('const count = 42; // total', 'app.js');
+  assert.equal(jsTokens.some((t) => t.kind === 'kw' && t.text === 'const'), true);
+  assert.equal(jsTokens.some((t) => t.kind === 'num' && t.text === '42'), true);
+  assert.equal(jsTokens.some((t) => t.kind === 'comment'), true);
+
+  const jsonTokens = tokenizeCodeLine('  "version": "0.5.3",', 'package.json');
+  assert.equal(jsonTokens.some((t) => t.kind === 'prop' && t.text === '"version"'), true);
+  assert.equal(jsonTokens.some((t) => t.kind === 'str' && t.text === '"0.5.3"'), true);
+
+  assert.deepEqual(parseFilePathLineRange('src/app.js#L18-34'), {
+    filePath: 'src/app.js',
+    lineRange: { startLine: 18, endLine: 34 },
+  });
+  assert.deepEqual(parseFilePathLineRange('C:\\proj\\index.html#L10-L22'), {
+    filePath: 'C:\\proj\\index.html',
+    lineRange: { startLine: 10, endLine: 22 },
+  });
+  assert.deepEqual(parseFilePathLineRange('C:\\proj\\index.html'), {
+    filePath: 'C:\\proj\\index.html',
+  });
 });

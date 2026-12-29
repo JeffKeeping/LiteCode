@@ -9,6 +9,7 @@ import {
   countUnifiedDiffLines,
   splitNormalizedLines,
 } from '../utils/unifiedDiff';
+import { tokenizeCodeLine } from '../utils/syntaxHighlight';
 
 export { countUnifiedDiffLines };
 
@@ -38,52 +39,20 @@ export interface DiffDrawerTarget {
   error?: string;
 }
 
-const TOKEN_RE =
-  /(\/\/.*$|\/\*[\s\S]*?\*\/|<!--[\s\S]*?-->|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|<\/?[A-Za-z][A-Za-z0-9-]*\b|\b(?:import|export|from|default|const|let|var|function|return|async|await|if|else|for|while|switch|case|break|continue|try|catch|finally|throw|new|class|extends|implements|interface|type|enum|public|private|protected|readonly|static|true|false|null|undefined|void|typeof|instanceof|def|elif|pass|yield|lambda|with|as|in|not|and|or|struct|fn|pub|mut|match|impl|use|mod)\b|\b\d+(?:\.\d+)?\b)/gm;
-
-function renderHighlightedCode(line: string): React.ReactNode {
-  if (!line) return '\u00A0';
-  if (line.length > 900) return line;
-
-  const trimmed = line.trimStart();
-  if (trimmed.startsWith('#') && !trimmed.startsWith('#include') && !trimmed.startsWith('#!')) {
-    // Python/YAML/Shell comment heuristic
-    return <span className="syn-comment">{line}</span>;
+function renderHighlightedCode(line: string, filePath?: string): React.ReactNode {
+  const tokens = tokenizeCodeLine(line, filePath);
+  if (tokens.length === 1 && tokens[0]!.kind === 'plain') {
+    return tokens[0]!.text;
   }
-
-  const nodes: React.ReactNode[] = [];
-  let lastIndex = 0;
-  let match: RegExpExecArray | null;
-  let key = 0;
-  TOKEN_RE.lastIndex = 0;
-
-  while ((match = TOKEN_RE.exec(line)) !== null) {
-    if (match.index > lastIndex) {
-      nodes.push(line.slice(lastIndex, match.index));
-    }
-    const tok = match[0];
-    let cls = 'syn-kw';
-    if (tok.startsWith('//') || tok.startsWith('/*') || tok.startsWith('<!--')) {
-      cls = 'syn-comment';
-    } else if (tok.startsWith('"') || tok.startsWith("'") || tok.startsWith('`')) {
-      cls = 'syn-str';
-    } else if (tok.startsWith('<')) {
-      cls = 'syn-tag';
-    } else if (/^\d/.test(tok)) {
-      cls = 'syn-num';
-    }
-    nodes.push(
-      <span key={key++} className={cls}>
-        {tok}
+  return tokens.map((tok, i) =>
+    tok.kind === 'plain' ? (
+      tok.text
+    ) : (
+      <span key={i} className={`syn-${tok.kind}`}>
+        {tok.text}
       </span>
-    );
-    lastIndex = TOKEN_RE.lastIndex;
-  }
-
-  if (lastIndex < line.length) {
-    nodes.push(line.slice(lastIndex));
-  }
-  return nodes.length > 0 ? nodes : line;
+    )
+  );
 }
 
 export const DiffInspectorDrawer: React.FC<{
@@ -300,7 +269,7 @@ export const DiffInspectorDrawer: React.FC<{
                               </span>
                             </span>
                             <span className="diff-code" role="cell">
-                              {renderHighlightedCode(ln.text)}
+                              {renderHighlightedCode(ln.text, target.filePath || target.displayName)}
                             </span>
                           </div>
                           {isCommenting && (
@@ -355,7 +324,7 @@ export const DiffInspectorDrawer: React.FC<{
                     <span className="diff-sign-char">{' '}</span>
                   </span>
                   <span className="diff-code" role="cell">
-                    {renderHighlightedCode(lineText)}
+                    {renderHighlightedCode(lineText, target.filePath || target.displayName)}
                   </span>
                 </div>
               ))}

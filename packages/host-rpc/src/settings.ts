@@ -115,9 +115,9 @@ export function createDefaultSettings(): LiteAgentSettings {
       defaultTerminal: 'auto',
     },
     compaction: {
-      pruneThreshold: 0.72,
-      precomputeThreshold: 0.8,
-      autoCompactThreshold: 0.88,
+      pruneThreshold: 0.5,
+      precomputeThreshold: 0.72,
+      autoCompactThreshold: 0.8,
       maxParallelToolCalls: 12,
     },
     memory: {

@@ -15,14 +15,16 @@ export interface CompactionConfig {
   spillDir: string;
   singleToolSpillBytes: number;    // Default 50 KB
   singleMessageSpillBytes: number; // Default 200 KB
-  pruneThreshold: number;          // Default 0.72 (72%)
+  pruneThreshold: number;          // Default 0.50 (50% of active contextWindow, with >=120K floor)
+  microCompactMinTokens: number;   // Default 120_000 (minimum absolute tokens before L1 microcompact engages)
   pruneMaxCodePoints: number;      // Default 8192
   pruneHeadCodePoints: number;     // Default 4096
   pruneTailCodePoints: number;     // Default 1024
   keepRecentToolResults: number;   // Default 5 (L1 Keep-Recent Microcompact)
   rehydrateMaxFiles: number;       // Default 5 (Post-compaction disk fact re-hydration)
-  precomputeThreshold: number;     // Default 0.80 (80%)
-  autoCompactThreshold: number;    // Default 0.88 (88%)
+  precomputeThreshold: number;     // Default 0.72 (background precompute warm-up ratio)
+  autoCompactThreshold: number;    // Default 0.80 (80% of active contextWindow)
+  autoCompactReserveTokens: number;// Default 32_000 (headroom reserve: min(cw * 0.80, cw - 32_000))
   tailRetainRatio: number;         // Default 0.16 (16%)
   maxFailures: number;             // Default 3
   rapidRefillWindowTurns: number;  // Default 3
@@ -32,19 +34,63 @@ export interface CompactionConfig {
 export const DEFAULT_COMPACTION_CONFIG: Omit<CompactionConfig, 'spillDir'> = {
   singleToolSpillBytes: 50 * 1024,
   singleMessageSpillBytes: 200 * 1024,
-  pruneThreshold: 0.72,
+  pruneThreshold: 0.50,
+  microCompactMinTokens: 120_000,
   pruneMaxCodePoints: 8192,
   pruneHeadCodePoints: 4096,
   pruneTailCodePoints: 1024,
   keepRecentToolResults: 5,
   rehydrateMaxFiles: 5,
-  precomputeThreshold: 0.80,
-  autoCompactThreshold: 0.88,
+  precomputeThreshold: 0.72,
+  autoCompactThreshold: 0.80,
+  autoCompactReserveTokens: 32_000,
   tailRetainRatio: 0.16,
   maxFailures: 3,
   rapidRefillWindowTurns: 3,
   rapidRefillMaxStreak: 3,
 };
+
+/**
+ * Dynamic L2 AutoCompact trigger threshold bound to active model's effective contextWindow:
+ *   min(contextWindow * 0.80, contextWindow - 32_000)
+ * Examples: 1M -> 800K, 600K -> 480K, 300K -> 240K, 200K -> 160K, 128K -> 96K.
+ */
+export function computeAutoCompactTokenThreshold(
+  contextWindow: number,
+  ratio = DEFAULT_COMPACTION_CONFIG.autoCompactThreshold,
+  reserveTokens = DEFAULT_COMPACTION_CONFIG.autoCompactReserveTokens
+): number {
+  const cw = Math.max(8_192, Math.floor(contextWindow));
+  const byRatio = Math.floor(cw * ratio);
+  const byReserve = Math.max(Math.floor(cw * 0.50), cw - reserveTokens);
+  return Math.min(byRatio, byReserve);
+}
+
+/**
+ * Dynamic L1 Keep-Recent Microcompact trigger threshold:
+ * Only engages when active context exceeds BOTH 50% of active contextWindow AND 120K tokens,
+ * maximizing Prompt Cache stability on ordinary tasks.
+ */
+export function computeMicroCompactTokenThreshold(
+  contextWindow: number,
+  ratio = DEFAULT_COMPACTION_CONFIG.pruneThreshold,
+  minTokens = DEFAULT_COMPACTION_CONFIG.microCompactMinTokens
+): number {
+  const cw = Math.max(8_192, Math.floor(contextWindow));
+  return Math.max(Math.floor(cw * ratio), minTokens);
+}
+
+/**
+ * Dynamic background precompute warm-up threshold (~90% of L2 trigger line).
+ */
+export function computePrecomputeTokenThreshold(
+  contextWindow: number,
+  autoRatio = DEFAULT_COMPACTION_CONFIG.autoCompactThreshold,
+  reserveTokens = DEFAULT_COMPACTION_CONFIG.autoCompactReserveTokens
+): number {
+  const autoTokens = computeAutoCompactTokenThreshold(contextWindow, autoRatio, reserveTokens);
+  return Math.floor(autoTokens * 0.90);
+}
 
 export interface FrozenSpillEntry {
   toolCallId: string;
@@ -214,7 +260,8 @@ export class CompactionPipeline {
   }
 
   /**
-   * Evaluates L2 -> L3 -> L4 before each LLM step.
+   * Evaluates dynamic L1 Keep-Recent Microcompact -> L2 Background Precompute / AutoCompact before each LLM step.
+   * All trigger lines scale dynamically with the active model's effective `contextWindow`.
    */
   async prepareStepContext(params: {
     sessionId: string;
@@ -226,7 +273,7 @@ export class CompactionPipeline {
     workspacePath?: string;
     projectRules?: string;
   }): Promise<{
-    layerTriggered: 'none' | 'L2-prune' | 'L3-hotswap' | 'L4-autocompact';
+    layerTriggered: 'none' | 'L1-microcompact' | 'L2-prune' | 'L3-hotswap' | 'L4-autocompact';
     report: TokenMeterReport;
   }> {
     this.verifyStaticPrefix(params.sessionId, params.systemPrompt, params.tools);
@@ -237,37 +284,67 @@ export class CompactionPipeline {
       contextWindow: params.contextWindow,
     });
 
-    if (report.utilization < this.cfg.pruneThreshold) {
-      return { layerTriggered: 'none', report };
-    }
-
-    // L1: Keep-Recent Microcompact (zero model cost — preserves most recent 5 tool results verbatim)
-    const prunedCount = this.runL2MiddlePrune(params.sessionId, false);
-    if (prunedCount > 0) {
-      const updated = this.store.getSurface(params.sessionId).deriveMessages();
-      report = this.meter.measure({
-        systemPrompt: params.systemPrompt,
-        tools: params.tools,
-        messages: updated.map(derivedToLlmMessage),
-        contextWindow: params.contextWindow,
-      });
-      if (report.utilization < this.cfg.precomputeThreshold) {
-        return { layerTriggered: 'L2-prune', report };
-      }
-    }
+    const autoCompactTokens = computeAutoCompactTokenThreshold(
+      params.contextWindow,
+      this.cfg.autoCompactThreshold,
+      this.cfg.autoCompactReserveTokens
+    );
+    const precomputeTokens = computePrecomputeTokenThreshold(
+      params.contextWindow,
+      this.cfg.autoCompactThreshold,
+      this.cfg.autoCompactReserveTokens
+    );
+    const microCompactTokens = computeMicroCompactTokenThreshold(
+      params.contextWindow,
+      this.cfg.pruneThreshold,
+      this.cfg.microCompactMinTokens
+    );
 
     const st = this.getState(params.sessionId);
 
-    // Background precompute at >= 80%
-    if (report.utilization >= this.cfg.precomputeThreshold && report.utilization < this.cfg.autoCompactThreshold) {
+    // Clear stale precomputed summary if user switched to a larger context window well below warm-up line
+    if (report.totalTokens < precomputeTokens && st.precomputed) {
+      st.precomputed = null;
+    }
+
+    // Fast path: well below L1 microcompact, precompute, and L2 AutoCompact thresholds
+    if (
+      report.totalTokens < microCompactTokens &&
+      report.totalTokens < precomputeTokens &&
+      report.totalTokens < autoCompactTokens
+    ) {
+      return { layerTriggered: 'none', report };
+    }
+
+    // L1: Keep-Recent Microcompact (zero model cost, preserves 5 most recent tool results verbatim)
+    // Only triggers when active tokens >= max(contextWindow * 0.50, 120_000).
+    let prunedCount = 0;
+    if (report.totalTokens >= microCompactTokens) {
+      prunedCount = this.runL2MiddlePrune(params.sessionId, false);
+      if (prunedCount > 0) {
+        const updated = this.store.getSurface(params.sessionId).deriveMessages();
+        report = this.meter.measure({
+          systemPrompt: params.systemPrompt,
+          tools: params.tools,
+          messages: updated.map(derivedToLlmMessage),
+          contextWindow: params.contextWindow,
+        });
+        if (report.totalTokens < precomputeTokens && report.totalTokens < autoCompactTokens) {
+          return { layerTriggered: 'L1-microcompact', report };
+        }
+      }
+    }
+
+    // Background precompute warm-up between precomputeTokens and autoCompactTokens
+    if (report.totalTokens >= precomputeTokens && report.totalTokens < autoCompactTokens) {
       if (!st.precomputed) {
         void this.precomputeBackgroundSummary(params.sessionId);
       }
-      return { layerTriggered: prunedCount > 0 ? 'L2-prune' : 'none', report };
+      return { layerTriggered: prunedCount > 0 ? 'L1-microcompact' : 'none', report };
     }
 
-    // L2 Hot-Swap if precomputed summary is ready + Disk Fact Re-Hydration
-    if (st.precomputed) {
+    // L2 Hot-Swap if precomputed summary is ready AND active tokens reached autoCompactTokens
+    if (report.totalTokens >= autoCompactTokens && st.precomputed) {
       const pre = st.precomputed;
       st.precomputed = null;
       this.applySummaryToSurface(params.sessionId, pre.summaryText, pre.sourceEventSeqs, params.turnCount);
@@ -287,7 +364,7 @@ export class CompactionPipeline {
     }
 
     // L2 Synchronous AutoCompact + Post-Compaction Disk Fact Re-Hydration
-    if (report.utilization >= this.cfg.autoCompactThreshold) {
+    if (report.totalTokens >= autoCompactTokens) {
       const ok = await this.runL4SyncAutoCompact(params.sessionId, params.turnCount, false);
       if (ok) {
         this.rehydratePostCompactionFacts({
@@ -306,7 +383,7 @@ export class CompactionPipeline {
       }
     }
 
-    return { layerTriggered: prunedCount > 0 ? 'L2-prune' : 'none', report };
+    return { layerTriggered: prunedCount > 0 ? 'L1-microcompact' : 'none', report };
   }
 
   /**

@@ -13,6 +13,25 @@
 
 ---
 
+## v0.5.3（已发布 Release）
+
+- 已发布至 GitHub Release：https://github.com/JeffKeeping/LiteCode/releases/tag/v0.5.3
+
+### 交互精简、压缩阈值调优与纯代码预览高亮
+- **P1 移除后台 AI 会话标题摘要请求**：彻底删除首轮发送后后台调用大模型生成标题的异步请求（零额外 Token 消耗并彻底消除低并发渠道下与主对话撞车触发 429 的风险），改为纯本地首句自动切分（剔除换行、多余空格与文件引用标记，中文约 14–18 字 / 英文自然词边界，完整保护 `userRenamed` 手动重命名）。
+- **P2 精简「删除会话」确认弹窗**：移除弹窗内冗长的内部哈希日志与附件文件滚动列表，仅保留简洁明确的标题与删除提示文案，后台完整清理 `.jsonl` 日志与关联附件逻辑不变。
+- **P1 上下文压缩引擎阈值与计数口径调优**：L2 自动压缩阈值动态绑定至 `min(contextWindow * 0.80, contextWindow - 32000)`（如 `1M -> 800K`、`300K -> 240K`、`128K -> 96K`），L1 轻量工具输出微压缩门槛提升至 `max(contextWindow * 0.50, 120000)`；上下文浮层 `压缩次数` 仅统计真实 L2/L3 摘要压缩（不再将 L1 `compaction/prune` 混计入压缩次数）。
+- **P1 右侧纯代码预览与浮窗预览统一单列行号与语法高亮**：抽离共享多语言语法高亮分词器（支持 JS/TS/HTML/CSS/JSON/Python/Shell/Markdown 等浅/暗双主题配色），右侧未修改源码预览统一复用单列 `tabular-nums` 行号槽与横向滚动布局，并支持点击 `#L18-34` 链接自动滚动至目标行并柔和背景高亮（HTML 文件支持源码/预览一键切换）。
+
+---
+
+## v0.5.2（本地构建，未推送 GitHub）
+
+### 界面字体升级
+- **全局 UI 字体切换为离线内置 Inter（v3.19 可变字体）**：从 `ohsevin/inter` 离线集成 `Inter-roman.var.woff2` 与 `Inter-italic.var.woff2`（覆盖 `100–900` 全字重与斜体，含 SIL OFL 许可证），将全局界面字体栈首选项切换为 `"Inter"` 并平滑回退系统中文无衬线字体；同步补齐 `--font-sans` 变量定义以统一批注框与会话内检索栏字体。
+
+---
+
 ## v0.5.1（已发布 Release）
 
 - 已发布至 GitHub Release：https://github.com/JeffKeeping/lite-agent/releases/tag/v0.5.1

@@ -4,7 +4,7 @@
 
 无论是写代码、改项目、查报错、审查改动，还是直接丢给它图片、视频与办公文档，你只需要说出想要的结果，Lite Code 就能在你的电脑上一步步读项目、动手改、自己检查并交付结果。
 
-> **立即下载（Windows x64 安装包 / 便携版）**：前往 [GitHub Releases — v0.5.1](https://github.com/JeffKeeping/lite-agent/releases/tag/v0.5.1) 获取最新版本（支持应用内检测与一键更新）。
+> **立即下载（Windows x64 安装包 / 便携版）**：前往 [GitHub Releases — v0.5.3](https://github.com/JeffKeeping/LiteCode/releases/tag/v0.5.3) 获取最新版本（支持应用内检测与一键更新）。
 
 ## 为什么选择 Lite Code？
 
@@ -66,7 +66,7 @@
 
 ## 30 秒快速上手
 
-1. **下载运行**：在 [Releases 页面](https://github.com/JeffKeeping/lite-agent/releases/tag/v0.5.1) 下载最新安装包（`Lite-Code-Setup-0.5.1.exe`）或便携版（`Lite-Code-Portable-0.5.1.exe`），双击即可使用。
+1. **下载运行**：在 [Releases 页面](https://github.com/JeffKeeping/LiteCode/releases/tag/v0.5.3) 下载最新安装包（`Lite-Code-Setup-0.5.3.exe`）或便携版（`Lite-Code-Portable-0.5.3.exe`），双击即可使用。
 2. **配置模型与密钥**：点击左下角 **「设置 → 模型」**，添加常用的模型平台或兼容网关，点击 **「拉取模型」** 勾选所需模型并保存；悬停模型可按需调节思考深度与上下文窗口大小。
 3. **开始任务**：在侧边栏挂载并选中你的项目文件夹，点击 **「+ 新建任务」**，输入目标或直接拖入代码、文档、图片与视频即可开始。
 

@@ -17,6 +17,7 @@ import { useI18n, type Locale } from '../i18n';
 import type { ToolCallCardView, ToolResultCardView } from '../types';
 import type { DiffDrawerTarget } from './DiffInspectorDrawer';
 import type { FileContextTarget } from './FileContextMenu';
+import type { PreviewLineRange } from '../utils/syntaxHighlight';
 import type { LightboxMediaItem } from './MediaLightbox';
 import { ErrorBoundary } from './ErrorBoundary';
 
@@ -101,6 +102,31 @@ function isCreatedFileStep(step: Extract<TimelineStepItem, { kind: 'tool' }>): b
   }
   const before = safeText(step.resultCard?.before);
   return !before;
+}
+
+function extractLineRange(step: Extract<TimelineStepItem, { kind: 'tool' }>): PreviewLineRange | undefined {
+  if (step.toolName !== 'read_file' || isImageReadStep(step)) return undefined;
+  const metaStart = step.resultCard?.meta?.startLine ?? step.callCard?.meta?.startLine;
+  const metaEnd = step.resultCard?.meta?.endLine ?? step.callCard?.meta?.endLine;
+  if (typeof metaStart === 'number' && metaStart > 0) {
+    const end = typeof metaEnd === 'number' && metaEnd >= metaStart ? metaEnd : undefined;
+    return { startLine: metaStart, endLine: end };
+  }
+  const argStart = typeof step.args?.startLine === 'number' ? step.args.startLine : undefined;
+  const argEnd = typeof step.args?.endLine === 'number' ? step.args.endLine : undefined;
+  if (argStart !== undefined || argEnd !== undefined) {
+    const start = Math.max(1, argStart ?? 1);
+    const end = argEnd !== undefined && argEnd >= start ? argEnd : undefined;
+    return { startLine: start, endLine: end };
+  }
+  const argOffset = typeof step.args?.offset === 'number' ? step.args.offset : undefined;
+  const argLimit = typeof step.args?.limit === 'number' ? step.args.limit : undefined;
+  if (argOffset !== undefined || argLimit !== undefined) {
+    const start = Math.max(1, argOffset ?? 1);
+    const end = argLimit ? start + Math.max(1, argLimit) - 1 : undefined;
+    return { startLine: start, endLine: end };
+  }
+  return undefined;
 }
 
 function extractLineRangeBadge(step: Extract<TimelineStepItem, { kind: 'tool' }>): string | null {
@@ -391,7 +417,7 @@ export interface ImagePreviewTarget {
 
 const TimelineRowInner: React.FC<{
   item: TimelineStepItem;
-  onOpenFilePreview?: (filePath: string) => void;
+  onOpenFilePreview?: (filePath: string, lineRange?: PreviewLineRange) => void;
   onOpenImagePreview?: (target: ImagePreviewTarget) => void;
   onOpenDiffDrawer?: (target: DiffDrawerTarget) => void;
   onOpenMediaLightbox?: (item: LightboxMediaItem) => void;
@@ -805,7 +831,7 @@ const TimelineRowInner: React.FC<{
             onContextMenu={handleRowContextMenu}
             onClick={(e) => {
               e.stopPropagation();
-              onOpenFilePreview?.(rawFilePath!);
+              onOpenFilePreview?.(rawFilePath!, extractLineRange(item));
             }}
           >
             {targetText}
@@ -905,7 +931,7 @@ export const ExecutionTimeline: React.FC<{
   waitingFirstToken?: boolean;
   retryNotice?: string | null;
   freshReply?: boolean;
-  onOpenFilePreview?: (filePath: string) => void;
+  onOpenFilePreview?: (filePath: string, lineRange?: PreviewLineRange) => void;
   onOpenImagePreview?: (target: ImagePreviewTarget) => void;
   onOpenDiffDrawer?: (target: DiffDrawerTarget) => void;
   onOpenMediaLightbox?: (item: LightboxMediaItem) => void;

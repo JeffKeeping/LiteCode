@@ -13,6 +13,8 @@ import {
 } from '../packages/permissions/dist/index.js';
 import {
   CompactionPipeline,
+  computeAutoCompactTokenThreshold,
+  computeMicroCompactTokenThreshold,
   findBalancedCompactionSplit,
   truncateCodePoints,
 } from '../packages/compaction/dist/index.js';
@@ -254,7 +256,14 @@ test('End-to-end architecture: pure dual-stage prompt, StreamingToolExecutor bar
     cleanupTmpDir(execWs);
   }
 
-  // 5) 3-tier Compaction: L1 keep-recent 5 tool results + post-compaction disk fact re-hydration
+  // 5) 3-tier Compaction: dynamic thresholds (1M/300K/128K), L1 keep-recent 5 + zero compactionCount inflation + disk re-hydration
+  assert.equal(computeAutoCompactTokenThreshold(1_000_000), 800_000);
+  assert.equal(computeAutoCompactTokenThreshold(300_000), 240_000);
+  assert.equal(computeAutoCompactTokenThreshold(128_000), 96_000);
+  assert.equal(computeMicroCompactTokenThreshold(1_000_000), 500_000);
+  assert.equal(computeMicroCompactTokenThreshold(300_000), 150_000);
+  assert.equal(computeMicroCompactTokenThreshold(200_000), 120_000);
+
   const compHome = makeTmpDir('comp-home');
   const compWs = makeTmpDir('comp-ws');
   try {
@@ -269,7 +278,19 @@ test('End-to-end architecture: pure dual-stage prompt, StreamingToolExecutor bar
       config: { pruneMaxCodePoints: 100, pruneHeadCodePoints: 40, pruneTailCodePoints: 20, keepRecentToolResults: 5 },
     });
 
-    // Record 7 bulky tool results: oldest 2 must be microcompacted to disk pointer, latest 5 preserved verbatim
+    // At ~120K tokens on a 1M window (12%), prepareStepContext must NOT trigger L1 or L2
+    const prep1M = await comp.prepareStepContext({
+      sessionId: meta.id,
+      turnCount: 1,
+      systemPrompt: 'sys',
+      tools: [],
+      messages: [{ role: 'user', content: 'A'.repeat(450_000) }],
+      contextWindow: 1_000_000,
+    });
+    assert.equal(prep1M.layerTriggered, 'none', '1M window at ~120K tokens must never trigger compaction');
+
+    // Record 7 bulky tool results: oldest 2 microcompacted to disk pointer, latest 5 preserved verbatim,
+    // AND L1 compaction/prune must NOT increment tokenMeter.compactionCount
     for (let i = 1; i <= 7; i++) {
       store.append(meta.id, {
         type: 'tool/call',
@@ -284,6 +305,19 @@ test('End-to-end architecture: pure dual-stage prompt, StreamingToolExecutor bar
     }
     const prunedCount = comp.runL2MiddlePrune(meta.id, false);
     assert.equal(prunedCount, 2, 'L1 microcompact must preserve the 5 most recent tool results verbatim');
+    assert.equal(
+      projections.getSnapshot(meta.id).values.tokenMeter.compactionCount,
+      0,
+      'L1 compaction/prune must NOT inflate tokenMeter.compactionCount'
+    );
+
+    // Real L2 compaction/summary DOES increment compactionCount by 1
+    store.append(meta.id, {
+      type: 'compaction/summary',
+      source: 'system',
+      payload: { summaryText: '<summary>ok</summary>', estimatedTokensAfter: 500 },
+    });
+    assert.equal(projections.getSnapshot(meta.id).values.tokenMeter.compactionCount, 1);
 
     // Disk fact re-hydration re-reads recent workspace files directly from disk & remounts project rules
     const rehyd = comp.rehydratePostCompactionFacts({

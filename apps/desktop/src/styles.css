@@ -1,6 +1,26 @@
+/* Inter variable typeface bundled offline from https://github.com/ohsevin/inter (v3.19, SIL OFL 1.1) */
+@font-face {
+  font-family: "Inter";
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("./assets/fonts/Inter-roman.var.woff2") format("woff2");
+  font-named-instance: "Regular";
+}
+
+@font-face {
+  font-family: "Inter";
+  font-style: italic;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("./assets/fonts/Inter-italic.var.woff2") format("woff2");
+  font-named-instance: "Italic";
+}
+
 :root,
 [data-theme="light"] {
-  --font-ui: "Segoe UI Variable Text", "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+  --font-ui: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+  --font-sans: var(--font-ui);
   --font-mono: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
 
   /* Density defaults (standard) — driven dynamically by data-density */
@@ -196,6 +216,7 @@ body,
   background: var(--bg-canvas);
   color: var(--text-primary);
   font-family: var(--font-ui);
+  font-feature-settings: "calt" 1;
   font-size: 13.5px;
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
@@ -2603,9 +2624,77 @@ body,
   font-family: var(--font-mono);
   font-size: 12px;
   line-height: 1.55;
-  white-space: pre-wrap;
-  word-break: break-word;
+  white-space: pre;
   color: var(--text-primary);
+}
+
+.preview-code-table {
+  padding: 6px 0 20px;
+}
+
+.preview-code-cell {
+  padding: 0 16px 0 12px;
+}
+
+.preview-code-row.line-range-focus {
+  background: rgba(37, 99, 235, 0.085);
+  box-shadow: inset 2px 0 0 #2563eb;
+}
+
+.preview-code-row.line-range-focus .diff-ln {
+  color: #2563eb;
+  font-weight: 600;
+}
+
+[data-theme="dark"] .preview-code-row.line-range-focus {
+  background: rgba(96, 165, 250, 0.14);
+  box-shadow: inset 2px 0 0 #60a5fa;
+}
+
+[data-theme="dark"] .preview-code-row.line-range-focus .diff-ln {
+  color: #60a5fa;
+}
+
+.preview-range-badge {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  border-radius: 5px;
+  padding: 1px 6px;
+  flex-shrink: 0;
+}
+
+.preview-mode-switch {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 7px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  margin-right: 2px;
+}
+
+.preview-mode-btn {
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 5px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.preview-mode-btn:hover {
+  color: var(--text-primary);
+}
+
+.preview-mode-btn.active {
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
 }
 
 .preview-fallback {
@@ -3651,12 +3740,14 @@ body,
 .syn-num { color: #c2410c; }
 .syn-comment { color: #64748b; font-style: italic; }
 .syn-tag { color: #be185d; }
+.syn-prop { color: #0369a1; }
 
 [data-theme="dark"] .syn-kw { color: #c4b5fd; }
 [data-theme="dark"] .syn-str { color: #6ee7b7; }
 [data-theme="dark"] .syn-num { color: #fdba74; }
 [data-theme="dark"] .syn-comment { color: #94a3b8; }
 [data-theme="dark"] .syn-tag { color: #f9a8d4; }
+[data-theme="dark"] .syn-prop { color: #7dd3fc; }
 
 
 /* ================================================================
