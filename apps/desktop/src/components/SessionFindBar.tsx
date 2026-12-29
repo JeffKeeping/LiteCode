@@ -14,7 +14,7 @@ interface SessionFindBarProps {
 }
 
 /**
- * Round-28 (OpenCode-inspired In-Session Find Bar, Ctrl+F):
+ * In-Session Find Bar (Ctrl+F):
  * Lightweight floating search bar pinned top-right of the conversation canvas.
  */
 export const SessionFindBar: React.FC<SessionFindBarProps> = React.memo(

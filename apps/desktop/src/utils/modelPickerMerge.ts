@@ -14,8 +14,31 @@ export interface EditableModelRowLike {
   id: string;
   name: string;
   contextWindowInput: string;
+  isContextManuallyEdited?: boolean;
   maxOutputInput: string;
   inputModalities: InputModality[];
+}
+
+const STALE_LEGACY_CONTEXT_WINDOWS = new Set<number>([
+  128_000,
+  131_072,
+  200_000,
+  256_000,
+  262_144,
+]);
+
+function parseContextWindowInput(raw: string): number {
+  const clean = String(raw ?? '').trim().replace(/,/g, '').toUpperCase();
+  if (!clean) return 0;
+  const m = clean.match(/^(\d+(?:\.\d+)?)\s*([KM])?$/);
+  if (!m) {
+    const n = Number(clean);
+    return Number.isFinite(n) && n > 0 ? Math.round(n) : 0;
+  }
+  const num = Number(m[1]);
+  if (m[2] === 'M') return Math.round(num * 1_048_576);
+  if (m[2] === 'K') return Math.round(num * 1024);
+  return Math.round(num);
 }
 
 export interface SelectAllState {
@@ -94,9 +117,10 @@ export function toggleSelectAllVisible(
 }
 
 /**
- * Round-29 Lossless Model Merge:
- * - Preserves 100% of existing custom fields (display name, contextWindow, maxOutputTokens, modalities)
- *   for models that remain checked.
+ * Round-29 + Round-36 Lossless Model Merge:
+ * - Preserves existing custom display name, maxOutputTokens, modalities, and manually edited context windows.
+ * - Auto-refreshes contextWindow for non-manually-edited existing models (`isContextManuallyEdited !== true`)
+ *   when fresh upstream metadata or updated 1M fallback maps arrive on re-fetch.
  * - Removes existing models that appeared in the fetched list and were explicitly unchecked.
  * - Appends newly checked models with inferred default capabilities.
  * - Leaves offline/manually-added models not returned by the endpoint untouched.
@@ -106,16 +130,43 @@ export function mergePickedModelRows<T extends EditableModelRowLike>(
   fetchedModels: readonly FetchedModelCandidate[],
   selectedIds: ReadonlySet<string>
 ): EditableModelRowLike[] {
-  const fetchedIds = new Set(fetchedModels.map((m) => m.id));
+  const fetchedById = new Map<string, FetchedModelCandidate>();
+  for (const m of fetchedModels) {
+    fetchedById.set(m.id, m);
+  }
   const kept: EditableModelRowLike[] = [];
   const keptIds = new Set<string>();
 
   for (const row of existingRows) {
     const cleanId = row.id.trim();
     if (!cleanId) continue;
-    if (fetchedIds.has(cleanId) && !selectedIds.has(cleanId)) {
+    const fetched = fetchedById.get(cleanId);
+    if (fetched && !selectedIds.has(cleanId)) {
       // Explicitly unchecked inside the picker -> remove
       continue;
+    }
+    if (
+      fetched &&
+      typeof fetched.contextWindow === 'number' &&
+      Number.isFinite(fetched.contextWindow) &&
+      fetched.contextWindow > 0 &&
+      row.isContextManuallyEdited !== true
+    ) {
+      const existingVal = parseContextWindowInput(row.contextWindowInput);
+      const shouldRefresh =
+        row.isContextManuallyEdited === false ||
+        existingVal <= 0 ||
+        STALE_LEGACY_CONTEXT_WINDOWS.has(existingVal) ||
+        fetched.contextWindow > existingVal;
+      if (shouldRefresh) {
+        kept.push({
+          ...row,
+          contextWindowInput: String(Math.round(fetched.contextWindow)),
+          isContextManuallyEdited: false,
+        });
+        keptIds.add(cleanId);
+        continue;
+      }
     }
     kept.push(row);
     keptIds.add(cleanId);
@@ -134,6 +185,7 @@ export function mergePickedModelRows<T extends EditableModelRowLike>(
       id: m.id,
       name: m.name || m.id,
       contextWindowInput: String(m.contextWindow ?? 262_144),
+      isContextManuallyEdited: false,
       maxOutputInput: formatTokenCountCompact(m.maxOutputTokens ?? 65_536),
       inputModalities: modalities,
     });

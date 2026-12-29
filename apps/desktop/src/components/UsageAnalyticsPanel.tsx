@@ -15,6 +15,12 @@ function formatCompactTokens(n: number): string {
   return String(Math.round(n));
 }
 
+function formatTooltipTokenCount(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return '0';
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+  return Math.round(n).toLocaleString('en-US');
+}
+
 function formatDurationCompact(ms: number): string {
   if (!Number.isFinite(ms) || ms <= 0) return '0s';
   const sec = Math.floor(ms / 1000);
@@ -40,6 +46,7 @@ export const UsageAnalyticsPanel: React.FC<UsageAnalyticsPanelProps> = ({ data, 
   const [heatmapMode, setHeatmapMode] = useState<'daily' | 'weekly' | 'cumulative'>('daily');
   const [trendRange, setTrendRange] = useState<7 | 30>(7);
   const [hoveredTip, setHoveredTip] = useState<string>('');
+  const [hoveredBarIdx, setHoveredBarIdx] = useState<number | null>(null);
 
   const heatmapCells = useMemo(() => {
     const series = data?.dailySeries ?? [];
@@ -85,15 +92,29 @@ export const UsageAnalyticsPanel: React.FC<UsageAnalyticsPanelProps> = ({ data, 
     const series = data?.dailySeries ?? [];
     const slice = series.slice(-trendRange);
     const maxVal = Math.max(1, ...slice.map((d) => d.tokens));
-    return slice.map((d, idx) => ({
-      date: d.date,
-      shortLabel:
-        trendRange === 7 || idx % 5 === 0 || idx === slice.length - 1
-          ? d.date.slice(5)
-          : '',
-      tokens: d.tokens,
-      heightPct: d.tokens > 0 ? Math.max(6, Math.round((d.tokens / maxVal) * 100)) : 2,
-    }));
+    const totalCols = slice.length;
+    return slice.map((d, idx) => {
+      let tooltipAlign: 'left' | 'center' | 'right' = 'center';
+      if (totalCols <= 7) {
+        if (idx === 0) tooltipAlign = 'left';
+        else if (idx === totalCols - 1) tooltipAlign = 'right';
+      } else {
+        if (idx <= 3) tooltipAlign = 'left';
+        else if (idx >= totalCols - 4) tooltipAlign = 'right';
+      }
+      return {
+        date: d.date,
+        shortLabel:
+          trendRange === 7 || idx % 5 === 0 || idx === totalCols - 1
+            ? d.date.slice(5)
+            : '',
+        tokens: d.tokens,
+        inputTokens: d.inputTokens,
+        outputTokens: d.outputTokens,
+        heightPct: d.tokens > 0 ? Math.max(6, Math.round((d.tokens / maxVal) * 100)) : 2,
+        tooltipAlign,
+      };
+    });
   }, [data?.dailySeries, trendRange]);
 
   if (loading && !data) {
@@ -202,7 +223,7 @@ export const UsageAnalyticsPanel: React.FC<UsageAnalyticsPanelProps> = ({ data, 
       </div>
 
       {/* 7d / 30d Token Trend Bar Chart */}
-      <div className="analytics-card">
+      <div className="analytics-card analytics-trend-card">
         <div className="analytics-card-head">
           <span className="analytics-card-title">{t('analyticsTrendTitle')}</span>
           <div className="analytics-seg-group" role="tablist">
@@ -211,7 +232,10 @@ export const UsageAnalyticsPanel: React.FC<UsageAnalyticsPanelProps> = ({ data, 
               role="tab"
               aria-selected={trendRange === 7}
               className={`analytics-seg-btn ${trendRange === 7 ? 'active' : ''}`}
-              onClick={() => setTrendRange(7)}
+              onClick={() => {
+                setHoveredBarIdx(null);
+                setTrendRange(7);
+              }}
             >
               {t('analyticsRange7d')}
             </button>
@@ -220,30 +244,68 @@ export const UsageAnalyticsPanel: React.FC<UsageAnalyticsPanelProps> = ({ data, 
               role="tab"
               aria-selected={trendRange === 30}
               className={`analytics-seg-btn ${trendRange === 30 ? 'active' : ''}`}
-              onClick={() => setTrendRange(30)}
+              onClick={() => {
+                setHoveredBarIdx(null);
+                setTrendRange(30);
+              }}
             >
               {t('analyticsRange30d')}
             </button>
           </div>
         </div>
 
-        <div className="analytics-trend-bars">
-          {trendBars.map((bar) => (
-            <div
-              key={bar.date}
-              className="analytics-bar-col"
-              title={`${bar.date}: ${formatCompactTokens(bar.tokens)} tokens`}
-            >
+        <div
+          className="analytics-trend-bars"
+          onMouseLeave={() => setHoveredBarIdx(null)}
+        >
+          {trendBars.map((bar, idx) => {
+            const isHovered = hoveredBarIdx === idx;
+            const hasBreakdown = bar.inputTokens > 0 || bar.outputTokens > 0;
+            return (
               <div
-                className="analytics-bar-fill"
-                style={{
-                  height: `${bar.heightPct}%`,
-                  opacity: bar.tokens > 0 ? 0.88 : 0.16,
-                }}
-              />
-              <span className="analytics-bar-label">{bar.shortLabel || '\u00A0'}</span>
-            </div>
-          ))}
+                key={bar.date}
+                className={`analytics-bar-col ${isHovered ? 'hovered' : ''}`}
+                tabIndex={0}
+                role="figure"
+                aria-label={`${bar.date}: ${formatTooltipTokenCount(bar.tokens)} tokens`}
+                onMouseEnter={() => setHoveredBarIdx(idx)}
+                onFocus={() => setHoveredBarIdx(idx)}
+                onBlur={() => setHoveredBarIdx((cur) => (cur === idx ? null : cur))}
+              >
+                {isHovered && (
+                  <div
+                    className={`analytics-bar-tooltip align-${bar.tooltipAlign}`}
+                    role="tooltip"
+                  >
+                    <div className="analytics-bar-tooltip-date">{bar.date}</div>
+                    <div className="analytics-bar-tooltip-total">
+                      {formatTooltipTokenCount(bar.tokens)} tokens
+                    </div>
+                    {hasBreakdown && (
+                      <div className="analytics-bar-tooltip-sub">
+                        <span>
+                          {t('analyticsTooltipInput')} {formatTooltipTokenCount(bar.inputTokens)}
+                        </span>
+                        <span className="analytics-bar-tooltip-sep">/</span>
+                        <span>
+                          {t('analyticsTooltipOutput')} {formatTooltipTokenCount(bar.outputTokens)}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                )}
+                <div className="analytics-bar-track">
+                  <div
+                    className={`analytics-bar-fill ${bar.tokens === 0 ? 'empty' : ''}`}
+                    style={{
+                      height: `${bar.heightPct}%`,
+                    }}
+                  />
+                </div>
+                <span className="analytics-bar-label">{bar.shortLabel || '\u00A0'}</span>
+              </div>
+            );
+          })}
         </div>
       </div>
 

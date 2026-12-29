@@ -19,7 +19,8 @@ import { ProviderCatalog, resolveCompat } from './catalog.js';
 import { CredentialsVault } from './credentials.js';
 import { ImageHighWaterManager } from './image-budget.js';
 
-const PROMPT_DYNAMIC_BOUNDARY = '__LITE_AGENT_DYNAMIC_BOUNDARY__';
+const PROMPT_DYNAMIC_BOUNDARY_RE =
+  /(?:<!--\s*)?(?:__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__|__LITE_AGENT_DYNAMIC_BOUNDARY__)(?:\s*-->)?/g;
 
 /**
  * Round-25 P0: IPv4-first DNS lookup ordering to eliminate 21s-30s Windows IPv6 blackhole
@@ -88,7 +89,68 @@ export const LONG_RUN_HTTPS_AGENT = new https.Agent({
 });
 
 export const LLM_SSE_IDLE_TIMEOUT_MS = 10 * 60 * 1000; // 10 minutes initial TTFB idle ceiling (before first SSE chunk)
-export const LLM_SSE_ACTIVE_IDLE_TIMEOUT_MS = 45_000; // Round-24 P0: 45s active-stream stall watchdog after chunks begin flowing
+export const LLM_SSE_ACTIVE_IDLE_TIMEOUT_MS = 45_000; // 45s active-stream stall watchdog after chunks begin flowing
+export const RATE_LIMIT_MAX_BACKOFF_MS = 30_000;
+
+const RATE_LIMIT_PATTERN =
+  /rate_limit_exceeded|rate[-_\s]?limit|too_many_requests|too many requests|requests per min|tokens per min|throttl/i;
+
+/**
+ * Parses standard HTTP `Retry-After` header (integer/float seconds or RFC 7231 HTTP-date)
+ * into a safe millisecond delay bounded by `[0, maxMs]`.
+ */
+export function parseRetryAfterMs(
+  headerVal: string | string[] | null | undefined,
+  nowMs = Date.now(),
+  maxMs = RATE_LIMIT_MAX_BACKOFF_MS
+): number | null {
+  const raw = Array.isArray(headerVal) ? headerVal[0] : headerVal;
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const sec = Number.parseFloat(trimmed);
+    if (Number.isFinite(sec) && sec >= 0) {
+      return Math.min(maxMs, Math.round(sec * 1000));
+    }
+  }
+
+  const parsedDate = Date.parse(trimmed);
+  if (Number.isFinite(parsedDate)) {
+    return Math.min(maxMs, Math.max(0, parsedDate - nowMs));
+  }
+  return null;
+}
+
+/**
+ * Computes wait duration before retry attempt `attempt` (1-indexed):
+ * 1) Strictly honors server `Retry-After` header when provided (capped at `maxDelayMs`);
+ * 2) Otherwise uses exponential backoff (`2s -> 4s -> 8s -> 16s`) + random jitter, capped at 30s.
+ */
+export function computeRateLimitRetryDelayMs(
+  attempt: number,
+  retryAfterMs?: number | null,
+  maxDelayMs = RATE_LIMIT_MAX_BACKOFF_MS,
+  rand: () => number = Math.random
+): number {
+  if (typeof retryAfterMs === 'number' && Number.isFinite(retryAfterMs) && retryAfterMs >= 0) {
+    return Math.min(maxDelayMs, Math.max(250, Math.round(retryAfterMs)));
+  }
+  const safeAttempt = Math.max(1, Math.floor(attempt));
+  const base = Math.min(maxDelayMs, 2000 * Math.pow(2, safeAttempt - 1));
+  const jitter = Math.floor(Math.max(0, Math.min(1, rand())) * 600);
+  return Math.min(maxDelayMs, base + jitter);
+}
+
+export function isRateLimitError(status: number, bodyText: string, errorCode?: string): boolean {
+  if (status === 429) return true;
+  if (errorCode && RATE_LIMIT_PATTERN.test(errorCode)) return true;
+  if (status === 400 || status === 403 || status === 503) {
+    return RATE_LIMIT_PATTERN.test(bodyText);
+  }
+  return false;
+}
 
 function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
   if (!signal) {
@@ -314,9 +376,9 @@ async function readIncomingMessageText(res: http.IncomingMessage, maxBytes = 64_
   return Buffer.concat(chunks).toString('utf8');
 }
 
-function splitSystemPromptSegments(raw: string): string[] {
+export function splitSystemPromptSegments(raw: string): string[] {
   return raw
-    .split(PROMPT_DYNAMIC_BOUNDARY)
+    .split(PROMPT_DYNAMIC_BOUNDARY_RE)
     .map((s) => s.trim())
     .filter((s) => s.length > 0);
 }
@@ -341,12 +403,13 @@ export class LlmGateway {
   private readonly sseInitialIdleTimeoutMs: number;
   private readonly sseActiveIdleTimeoutMs: number;
   private readonly appVersion: string;
+  private readonly anthropicCacheControlUnsupported = new Set<string>();
 
   constructor(options: LlmGatewayOptions) {
     this.catalog = options.catalog;
     this.credentials = options.credentials;
     this.imageManager = options.imageManager ?? new ImageHighWaterManager();
-    this.maxRetries = options.maxRetries ?? 2;
+    this.maxRetries = options.maxRetries ?? 4;
     this.headersTimeoutMs = options.headersTimeoutMs ?? LLM_HEADERS_TIMEOUT_MS;
     this.sseInitialIdleTimeoutMs = options.sseInitialIdleTimeoutMs ?? LLM_HEADERS_TIMEOUT_MS;
     this.sseActiveIdleTimeoutMs = options.sseActiveIdleTimeoutMs ?? LLM_SSE_ACTIVE_IDLE_TIMEOUT_MS;
@@ -359,7 +422,8 @@ export class LlmGateway {
 
   /**
    * Lightweight non-streaming short completion helper used for background tasks
-   * like async 6-12 char session title summarization. Returns null when offline or on error.
+   * like async 4-12 char session title summarization. Returns null when offline or on error.
+   * Automatically injects `x-opencode-session` & custom `User-Agent` via `buildProtocolRequestHeaders`.
    */
   async completeShortText(params: {
     sessionId?: string;
@@ -368,6 +432,7 @@ export class LlmGateway {
     systemPrompt: string;
     userPrompt: string;
     maxTokens?: number;
+    temperature?: number;
     timeoutMs?: number;
   }): Promise<string | null> {
     const provider = this.catalog.getProvider(params.providerId);
@@ -377,7 +442,39 @@ export class LlmGateway {
     if (!apiKey) return null;
 
     const timeoutMs = params.timeoutMs ?? 8000;
-    const maxTokens = params.maxTokens ?? 48;
+    const maxTokens = params.maxTokens ?? 30;
+    const temperature =
+      typeof params.temperature === 'number' && Number.isFinite(params.temperature)
+        ? Math.max(0, Math.min(2, params.temperature))
+        : 0.2;
+    const supportsTemperature = !/(?:^|\/)(?:o1|o3|o4)(?:[-._]|$)/i.test(model.id);
+
+    const fetchWith429Retry = async (
+      url: string,
+      init: RequestInit,
+      maxAttempts = 3
+    ): Promise<Response | null> => {
+      const deadline = Date.now() + timeoutMs;
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 200) return null;
+        const res = await fetch(url, {
+          ...init,
+          signal: AbortSignal.timeout(remaining),
+        });
+        if (res.status !== 429 || attempt >= maxAttempts) {
+          return res;
+        }
+        const retryAfter = parseRetryAfterMs(res.headers.get('retry-after'));
+        const waitMs = Math.min(
+          Math.max(200, deadline - Date.now() - 300),
+          computeRateLimitRetryDelayMs(attempt, retryAfter, 8_000)
+        );
+        if (waitMs <= 0) return res;
+        await sleepAbortable(waitMs);
+      }
+      return null;
+    };
 
     try {
       const normalizedBase = provider.baseUrl.replace(/\/+$/, '');
@@ -396,18 +493,18 @@ export class LlmGateway {
           fallbackScope: `aux:${params.providerId}:${model.id}`,
           appVersion: this.appVersion,
         });
-        const res = await fetch(url, {
+        const res = await fetchWith429Retry(url, {
           method: 'POST',
           headers,
           body: JSON.stringify({
             model: model.id,
             max_tokens: maxTokens,
+            temperature,
             system: params.systemPrompt,
             messages: [{ role: 'user', content: params.userPrompt }],
           }),
-          signal: AbortSignal.timeout(timeoutMs),
         });
-        if (!res.ok) return null;
+        if (!res || !res.ok) return null;
         const json = (await res.json()) as { content?: Array<{ type: string; text?: string }> };
         const txt = (json.content ?? [])
           .filter((b) => b.type === 'text' && typeof b.text === 'string')
@@ -439,28 +536,37 @@ export class LlmGateway {
             instructions: params.systemPrompt,
             input: params.userPrompt,
             max_output_tokens: maxTokens,
+            ...(supportsTemperature ? { temperature } : {}),
           }
         : {
             model: model.id,
             stream: false,
             [compat.maxTokensField]: maxTokens,
+            ...(supportsTemperature ? { temperature } : {}),
             messages: [
               { role: compat.supportsDeveloperRole ? 'developer' : 'system', content: params.systemPrompt },
               { role: 'user', content: params.userPrompt },
             ],
           };
-      const res = await fetch(url, {
+      const res = await fetchWith429Retry(url, {
         method: 'POST',
         headers,
         body: JSON.stringify(body),
-        signal: AbortSignal.timeout(timeoutMs),
       });
-      if (!res.ok) return null;
+      if (!res || !res.ok) return null;
       const json = (await res.json()) as {
         output_text?: string;
+        output?: Array<{ content?: Array<{ type?: string; text?: string }> }>;
         choices?: Array<{ message?: { content?: string | null } }>;
       };
-      const txt = (json.output_text ?? json.choices?.[0]?.message?.content)?.trim();
+      const nestedOutputText = Array.isArray(json.output)
+        ? json.output
+            .flatMap((o) => (Array.isArray(o?.content) ? o.content : []))
+            .filter((c) => typeof c?.text === 'string')
+            .map((c) => c.text!)
+            .join('')
+        : '';
+      const txt = (json.output_text ?? (nestedOutputText || json.choices?.[0]?.message?.content))?.trim();
       return txt || null;
     } catch {
       return null;
@@ -494,11 +600,32 @@ export class LlmGateway {
     }
 
     if (provider.protocol === 'anthropic') {
-      const preparedBody = this.buildAnthropicBodyBuf(preparedRequest, model);
-      yield* this.streamWithRetry(
-        () => this.streamAnthropic(preparedRequest, provider, model, apiKey, preparedBody),
-        preparedRequest.signal
-      );
+      const cacheKey = `${provider.id}:${provider.baseUrl}`;
+      const allowCacheControl = !this.anthropicCacheControlUnsupported.has(cacheKey);
+      const preparedBody = this.buildAnthropicBodyBuf(preparedRequest, model, allowCacheControl);
+      try {
+        yield* this.streamWithRetry(
+          () => this.streamAnthropic(preparedRequest, provider, model, apiKey, preparedBody),
+          preparedRequest.signal
+        );
+      } catch (err) {
+        if (
+          allowCacheControl &&
+          err instanceof LlmHttpError &&
+          err.statusCode === 400 &&
+          /cache_control/i.test(`${err.message} ${err.rawDetail ?? ''}`)
+        ) {
+          // Relay endpoint does not accept cache_control fields -> strip cleanly and retry
+          this.anthropicCacheControlUnsupported.add(cacheKey);
+          const plainBody = this.buildAnthropicBodyBuf(preparedRequest, model, false);
+          yield* this.streamWithRetry(
+            () => this.streamAnthropic(preparedRequest, provider, model, apiKey, plainBody),
+            preparedRequest.signal
+          );
+          return;
+        }
+        throw err;
+      }
     } else {
       const compat = resolveCompat(model, provider);
       const wireMessages = buildOpenAICompatWireMessages(preparedRequest, {
@@ -528,10 +655,13 @@ export class LlmGateway {
   ): AsyncGenerator<LlmStreamChunk> {
     let attempt = 0;
     while (true) {
-      let yieldedAny = false;
+      let yieldedContent = false;
       try {
         for await (const chunk of factory()) {
-          yieldedAny = true;
+          // Timing telemetry precedes HTTP status inspection and must NOT block 429/5xx retries
+          if (chunk.type !== 'timing' && chunk.type !== 'retry_wait') {
+            yieldedContent = true;
+          }
           yield chunk;
         }
         return;
@@ -542,12 +672,32 @@ export class LlmGateway {
         if (signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
           throw err;
         }
+        const isRateLimited =
+          err instanceof TransientNetworkError &&
+          (err.code === 'RATE_LIMIT_429' || err.statusCode === 429);
         attempt += 1;
-        if (yieldedAny || attempt > this.maxRetries || !isTransientLlmError(err)) {
+        if (yieldedContent || attempt > this.maxRetries || !isTransientLlmError(err)) {
+          if (isRateLimited && attempt > this.maxRetries) {
+            throw new LlmHttpError(
+              `请求触发频率限制（429），已自动重试 ${this.maxRetries} 次仍受限，请稍后再试。(${err.message})`,
+              429,
+              { code: 'RATE_LIMIT_429', rawDetail: err.rawDetail }
+            );
+          }
           throw err;
         }
-        const delayMs =
-          Math.min(16_000, 1000 * Math.pow(2, attempt - 1)) + Math.floor(Math.random() * 350);
+        const retryAfterMs = err instanceof TransientNetworkError ? err.retryAfterMs : undefined;
+        const delayMs = isRateLimited
+          ? computeRateLimitRetryDelayMs(attempt, retryAfterMs)
+          : Math.min(16_000, 1000 * Math.pow(2, attempt - 1)) + Math.floor(Math.random() * 350);
+        yield {
+          type: 'retry_wait',
+          attempt,
+          maxAttempts: this.maxRetries,
+          delayMs,
+          reason: isRateLimited ? 'rate_limit' : err instanceof TransientNetworkError ? err.code : 'transient',
+          statusCode: err instanceof TransientNetworkError ? err.statusCode : undefined,
+        };
         await sleepAbortable(delayMs, signal);
       }
     }
@@ -595,9 +745,17 @@ export class LlmGateway {
         throw new ContextOverflowError(formatLlmError(status, txt).summary, status);
       }
       const formatted = formatLlmError(status, txt);
-      if (status === 408 || status === 429 || (status >= 500 && status <= 599)) {
-        const code = status === 429 ? 'RATE_LIMIT_429' : `UPSTREAM_${status}`;
-        throw new TransientNetworkError(formatted.summary, code, status, formatted.rawDetail);
+      const retryAfterMs = parseRetryAfterMs(response.headers['retry-after']);
+      const rateLimited = isRateLimitError(status, txt, formatted.errorCode);
+      if (rateLimited || status === 408 || (status >= 500 && status <= 599)) {
+        const code = rateLimited ? 'RATE_LIMIT_429' : `UPSTREAM_${status}`;
+        throw new TransientNetworkError(
+          formatted.summary,
+          code,
+          rateLimited ? 429 : status,
+          formatted.rawDetail,
+          retryAfterMs ?? undefined
+        );
       }
       throw new LlmHttpError(formatted.summary, status, {
         rawDetail: formatted.rawDetail,
@@ -712,7 +870,11 @@ export class LlmGateway {
     yield { type: 'done', stopReason, usage };
   }
 
-  private buildAnthropicBodyBuf(request: LlmRequest, model: ModelCatalogEntry): Buffer {
+  private buildAnthropicBodyBuf(
+    request: LlmRequest,
+    model: ModelCatalogEntry,
+    includeCacheControl = true
+  ): Buffer {
     const wireMessages: Array<Record<string, unknown>> = [];
     for (const msg of request.messages) {
       if (msg.role === 'tool') {
@@ -817,6 +979,7 @@ export class LlmGateway {
       : configuredMax;
 
     const systemSegments = splitSystemPromptSegments(request.systemPrompt);
+    const cacheTag = includeCacheControl ? { cache_control: { type: 'ephemeral' } } : {};
     const body: Record<string, unknown> = {
       model: model.id,
       max_tokens: effectiveMaxTokens,
@@ -826,13 +989,13 @@ export class LlmGateway {
           ? systemSegments.map((seg) => ({
               type: 'text',
               text: seg,
-              cache_control: { type: 'ephemeral' },
+              ...cacheTag,
             }))
           : [
               {
                 type: 'text',
                 text: request.systemPrompt,
-                cache_control: { type: 'ephemeral' },
+                ...cacheTag,
               },
             ],
       messages: wireMessages,
@@ -843,7 +1006,9 @@ export class LlmGateway {
         name: t.name,
         description: t.description,
         input_schema: t.inputSchema,
-        ...(idx === request.tools.length - 1 ? { cache_control: { type: 'ephemeral' } } : {}),
+        ...(includeCacheControl && idx === request.tools.length - 1
+          ? { cache_control: { type: 'ephemeral' } }
+          : {}),
       }));
     }
 
@@ -895,9 +1060,17 @@ export class LlmGateway {
         throw new ContextOverflowError(formatLlmError(status, txt).summary, status);
       }
       const formatted = formatLlmError(status, txt);
-      if (status === 408 || status === 429 || (status >= 500 && status <= 599)) {
-        const code = status === 429 ? 'RATE_LIMIT_429' : `UPSTREAM_${status}`;
-        throw new TransientNetworkError(formatted.summary, code, status, formatted.rawDetail);
+      const retryAfterMs = parseRetryAfterMs(response.headers['retry-after']);
+      const rateLimited = isRateLimitError(status, txt, formatted.errorCode);
+      if (rateLimited || status === 408 || (status >= 500 && status <= 599)) {
+        const code = rateLimited ? 'RATE_LIMIT_429' : `UPSTREAM_${status}`;
+        throw new TransientNetworkError(
+          formatted.summary,
+          code,
+          rateLimited ? 429 : status,
+          formatted.rawDetail,
+          retryAfterMs ?? undefined
+        );
       }
       throw new LlmHttpError(formatted.summary, status, {
         rawDetail: formatted.rawDetail,

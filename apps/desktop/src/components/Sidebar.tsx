@@ -38,7 +38,9 @@ interface SidebarProps {
   onToggleCollapse: () => void;
   sessionGroups: WorkspaceSessionGroup[];
   activeSessionId: string | null;
+  selectedWorkspacePath: string | null;
   exitingSessionIds?: Record<string, boolean>;
+  onSelectWorkspace: (workspacePath: string | null) => void;
   onNewTask: (workspacePath?: string | null) => void;
   onSelectSession: (id: string) => void;
   onRenameSession: (id: string, title: string) => void;
@@ -111,7 +113,9 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
   onToggleCollapse,
   sessionGroups,
   activeSessionId,
+  selectedWorkspacePath,
   exitingSessionIds,
+  onSelectWorkspace,
   onNewTask,
   onSelectSession,
   onRenameSession,
@@ -318,6 +322,17 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
     };
   }, [searchQuery, onSearchSessions]);
 
+  useEffect(() => {
+    if (!selectedWorkspacePath) return;
+    const normSel = selectedWorkspacePath.toLowerCase();
+    const match = sessionGroups.find(
+      (g) => g.workspacePath && g.workspacePath.toLowerCase() === normSel
+    );
+    if (match) {
+      setExpandedGroups((prev) => (prev[match.groupKey] === true ? prev : { ...prev, [match.groupKey]: true }));
+    }
+  }, [selectedWorkspacePath, sessionGroups]);
+
   if (collapsed) return null;
 
   const toggleGroup = (key: string) => {
@@ -402,7 +417,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
           className="new-task-btn"
           onClick={() => {
             setSearchQuery('');
-            onNewTask(null);
+            onNewTask();
           }}
         >
           <Plus size={14} strokeWidth={1.5} />
@@ -604,6 +619,13 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
             {sessionGroups.map((group) => {
               const isOpen = expandedGroups[group.groupKey] ?? true;
               const isNoFolder = group.groupKey === '__no_folder__';
+              const isSelectedFolder = isNoFolder
+                ? selectedWorkspacePath === null
+                : Boolean(
+                    selectedWorkspacePath &&
+                      group.workspacePath &&
+                      selectedWorkspacePath.toLowerCase() === group.workspacePath.toLowerCase()
+                  );
               const groupLabel = isNoFolder ? t('noFolder') : group.label;
               const visibleGroupSessions = group.sessions.filter(isVisibleSidebarSession);
               const sortedSessions = [...visibleGroupSessions].sort((a, b) => {
@@ -612,18 +634,27 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
                 if (aPin !== bPin) return bPin - aPin;
                 return b.updatedAt - a.updatedAt;
               });
+              const handleSelectOrToggleFolder = () => {
+                const nextWs = isNoFolder ? null : (group.workspacePath ?? null);
+                onSelectWorkspace(nextWs);
+                if (!isSelectedFolder) {
+                  setExpandedGroups((prev) => ({ ...prev, [group.groupKey]: true }));
+                } else {
+                  toggleGroup(group.groupKey);
+                }
+              };
               return (
                 <div className="tree-group" key={group.groupKey}>
                   <div
-                    className="tree-group-header"
+                    className={`tree-group-header ${isSelectedFolder ? 'selected' : ''}`}
                     role="button"
                     tabIndex={0}
                     title={group.workspacePath ?? groupLabel}
-                    onClick={() => toggleGroup(group.groupKey)}
+                    onClick={handleSelectOrToggleFolder}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' || e.key === ' ') {
                         e.preventDefault();
-                        toggleGroup(group.groupKey);
+                        handleSelectOrToggleFolder();
                       }
                     }}
                   >

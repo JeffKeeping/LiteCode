@@ -1,5 +1,5 @@
 /**
- * Round-28 (OpenCode-inspired Zero-Allocation Pure Scroll State Machine):
+ * Zero-Allocation Pure Scroll State Machine:
  * Replaces scattered boolean/timestamp refs with a deterministic pure `(state, event) => { state, effects }`
  * finite state machine using pre-frozen resting states so high-frequency scroll/wheel events allocate nothing.
  */

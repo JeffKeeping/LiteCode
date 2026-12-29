@@ -8,6 +8,7 @@ import {
   BrandMarkdownFileIcon,
 } from './BrandIcons';
 import type { DiffDrawerTarget } from './DiffInspectorDrawer';
+import type { FileContextTarget } from './FileContextMenu';
 
 export interface ChangedFileEntry {
   path: string;
@@ -25,6 +26,7 @@ export interface ChangedFileEntry {
 interface ChangedFilesSummaryCardProps {
   files: ChangedFileEntry[];
   onOpenDiffDrawer: (target: DiffDrawerTarget) => void;
+  onFileContextMenu?: (e: React.MouseEvent, target: FileContextTarget) => void;
 }
 
 function renderFileMicroIcon(fileName: string) {
@@ -46,7 +48,7 @@ function renderFileMicroIcon(fileName: string) {
 }
 
 export const ChangedFilesSummaryCard: React.FC<ChangedFilesSummaryCardProps> = React.memo(
-  ({ files, onOpenDiffDrawer }) => {
+  ({ files, onOpenDiffDrawer, onFileContextMenu }) => {
     const { t } = useI18n();
     const [expanded, setExpanded] = useState(false);
     const [rendered, setRendered] = useState(false);
@@ -65,18 +67,21 @@ export const ChangedFilesSummaryCard: React.FC<ChangedFilesSummaryCardProps> = R
     const totalAdded = files.reduce((acc, f) => acc + f.addedLines, 0);
     const totalRemoved = files.reduce((acc, f) => acc + f.removedLines, 0);
 
+    const buildDiff = (file: ChangedFileEntry): DiffDrawerTarget => ({
+      filePath: file.path,
+      displayName: file.fileName,
+      stepId: file.deferredDiffEventId ?? file.path,
+      before: file.before,
+      after: file.after,
+      addedLines: file.addedLines,
+      removedLines: file.removedLines,
+      deferredDiffEventId: file.deferredDiffEventId,
+      beforeDiffEventId: file.beforeDiffEventId,
+      needsHydration: file.needsHydration,
+    });
+
     const openFileDiff = (file: ChangedFileEntry) => {
-      onOpenDiffDrawer({
-        filePath: file.path,
-        displayName: file.fileName,
-        before: file.before,
-        after: file.after,
-        addedLines: file.addedLines,
-        removedLines: file.removedLines,
-        deferredDiffEventId: file.deferredDiffEventId,
-        beforeDiffEventId: file.beforeDiffEventId,
-        needsHydration: file.needsHydration,
-      });
+      onOpenDiffDrawer(buildDiff(file));
     };
 
     return (
@@ -129,9 +134,19 @@ export const ChangedFilesSummaryCard: React.FC<ChangedFilesSummaryCardProps> = R
                     key={file.path}
                     type="button"
                     className="changed-file-row"
-                    title={file.path}
                     tabIndex={expanded ? 0 : -1}
                     onClick={() => openFileDiff(file)}
+                    onContextMenu={(e) => {
+                      if (!onFileContextMenu) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      onFileContextMenu(e, {
+                        filePath: file.path,
+                        displayName: file.fileName,
+                        isImage: /\.(?:png|jpe?g|webp|gif|bmp|svg|ico)$/i.test(file.fileName),
+                        diffTarget: buildDiff(file),
+                      });
+                    }}
                   >
                     <span className="changed-file-left">
                       <span className="changed-file-icon">

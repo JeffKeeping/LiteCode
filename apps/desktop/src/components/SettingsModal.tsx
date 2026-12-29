@@ -2,8 +2,6 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BarChart3,
   ChevronDown,
-  Copy,
-  FolderOpen,
   Plus,
   RefreshCw,
   Trash2,
@@ -29,7 +27,6 @@ import {
   type FetchedModelCandidate,
 } from '../utils/modelPickerMerge';
 import type {
-  BrowserBridgeStatus,
   DetectedTerminal,
   InputModality,
   LiteAgentSettings,
@@ -65,6 +62,7 @@ interface SettingsModalProps {
       id: string;
       name?: string;
       contextWindow?: number;
+      isContextManuallyEdited?: boolean;
       maxOutputTokens?: number;
       supportsVision?: boolean;
       supportsVideo?: boolean;
@@ -81,6 +79,7 @@ interface SettingsModalProps {
       id: string;
       name?: string;
       contextWindow?: number;
+      isContextManuallyEdited?: boolean;
       maxOutputTokens?: number;
       supportsVision?: boolean;
       supportsVideo?: boolean;
@@ -105,9 +104,6 @@ interface SettingsModalProps {
     error?: string;
   }>;
   onFetchUsageAnalytics?: () => Promise<UsageAnalyticsSummary>;
-  browserBridgeStatus?: BrowserBridgeStatus | null;
-  onToggleBrowserControl?: (enabled: boolean) => Promise<void>;
-  onOpenBrowserExtension?: () => Promise<void>;
   onNotify?: (tone: 'success' | 'info' | 'error', message: string) => void;
 }
 
@@ -244,6 +240,7 @@ interface EditableModelRow {
   id: string;
   name: string;
   contextWindowInput: string;
+  isContextManuallyEdited?: boolean;
   maxOutputInput: string;
   inputModalities: InputModality[];
 }
@@ -282,6 +279,7 @@ const ProviderAccordionCard: React.FC<{
       id: m.id,
       name: m.name || m.id,
       contextWindowInput: String(m.contextWindow ?? 262_144),
+      isContextManuallyEdited: Boolean(m.isContextManuallyEdited),
       maxOutputInput: formatTokenCountCompact(m.maxOutputTokens ?? 65_536),
       inputModalities:
         m.inputModalities && m.inputModalities.length > 0
@@ -309,6 +307,7 @@ const ProviderAccordionCard: React.FC<{
           id: m.id,
           name: m.name || m.id,
           contextWindowInput: String(m.contextWindow ?? 262_144),
+          isContextManuallyEdited: Boolean(m.isContextManuallyEdited),
           maxOutputInput: formatTokenCountCompact(m.maxOutputTokens ?? 65_536),
           inputModalities:
             m.inputModalities && m.inputModalities.length > 0
@@ -350,6 +349,7 @@ const ProviderAccordionCard: React.FC<{
       id: '',
       name: '',
       contextWindowInput: '262144',
+      isContextManuallyEdited: false,
       maxOutputInput: '64K',
       inputModalities: ['text'],
     };
@@ -397,6 +397,7 @@ const ProviderAccordionCard: React.FC<{
             id: r.id.trim(),
             name: r.name.trim() || r.id.trim(),
             contextWindow: parseTokenCountInput(r.contextWindowInput, 262_144),
+            isContextManuallyEdited: Boolean(r.isContextManuallyEdited),
             maxOutputTokens: parseTokenCountInput(r.maxOutputInput, 65_536),
             supportsVision: r.inputModalities.includes('image'),
             supportsVideo: r.inputModalities.includes('video'),
@@ -426,6 +427,7 @@ const ProviderAccordionCard: React.FC<{
           id: r.id.trim(),
           name: r.name.trim() || r.id.trim(),
           contextWindow: parseTokenCountInput(r.contextWindowInput, 262_144),
+          isContextManuallyEdited: Boolean(r.isContextManuallyEdited),
           maxOutputTokens: parseTokenCountInput(r.maxOutputInput, 65_536),
           supportsVision: r.inputModalities.includes('image'),
           supportsVideo: r.inputModalities.includes('video'),
@@ -619,7 +621,10 @@ const ProviderAccordionCard: React.FC<{
                               placeholder="1048576"
                               value={row.contextWindowInput}
                               onChange={(e) =>
-                                updateRow(row.uid, { contextWindowInput: e.target.value })
+                                updateRow(row.uid, {
+                                  contextWindowInput: e.target.value,
+                                  isContextManuallyEdited: true,
+                                })
                               }
                             />
                           </div>
@@ -743,16 +748,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onRemoveProvider,
   onProbeEndpoint,
   onFetchUsageAnalytics,
-  browserBridgeStatus,
-  onToggleBrowserControl,
-  onOpenBrowserExtension,
   onNotify,
 }) => {
   const { t } = useI18n();
   const modalPresence = usePresence(open, 170);
   const [activeSection, setActiveSection] = useState<SettingsSectionId>(initialSection);
   const [filterQuery, setFilterQuery] = useState('');
-  const [browserBusy, setBrowserBusy] = useState(false);
   const [analyticsData, setAnalyticsData] = useState<UsageAnalyticsSummary | null>(null);
   const [analyticsLoading, setAnalyticsLoading] = useState(false);
 
@@ -1115,11 +1116,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   if (!modalPresence.present) return null;
 
   const trimmedQuery = filterQuery.trim().toLowerCase();
-  const browserCardKeywords =
-    `${t('browserPluginTitle')} ${t('browserPluginDesc')} browser plugin extension chrome edge 浏览器插件 扩展`.toLowerCase();
-  const showBrowserPluginCard = trimmedQuery
-    ? browserCardKeywords.includes(trimmedQuery)
-    : activeSection === 'tools';
   const visibleRows = trimmedQuery
     ? allRows.filter(
         (r) =>
@@ -1129,110 +1125,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     : activeSection === 'models' || activeSection === 'usage'
       ? []
       : allRows.filter((r) => r.section === activeSection);
-  const browserEnabled = Boolean(
-    browserBridgeStatus?.enabled ?? settings.tools?.browserControl?.enabled
-  );
-  const browserConnected = Boolean(browserBridgeStatus?.connected);
-  const browserPaused = Boolean(browserBridgeStatus?.paused);
-
-  const handleToggleBrowser = async (nextEnabled: boolean) => {
-    if (!onToggleBrowserControl || browserBusy) return;
-    setBrowserBusy(true);
-    try {
-      await onToggleBrowserControl(nextEnabled);
-    } catch (err) {
-      onNotify?.('error', err instanceof Error ? err.message : String(err));
-    } finally {
-      setBrowserBusy(false);
-    }
-  };
-
-  const handleCopyBrowserToken = () => {
-    const token = browserBridgeStatus?.authToken;
-    if (!token) return;
-    void navigator.clipboard?.writeText(token).then(() => {
-      onNotify?.('info', t('browserPluginTokenCopiedToast'));
-    });
-  };
-
-  const browserPluginCardNode = showBrowserPluginCard ? (
-    <div className="browser-plugin-card" data-enabled={browserEnabled ? 'true' : 'false'}>
-      <div className="browser-plugin-card-main">
-        <div className="browser-plugin-copy">
-          <div className="browser-plugin-title-row">
-            <span className="browser-plugin-title">{t('browserPluginTitle')}</span>
-            {browserEnabled && (
-              <span
-                className={`browser-plugin-status ${
-                  browserPaused
-                    ? 'paused'
-                    : browserConnected
-                      ? 'connected'
-                      : 'waiting'
-                }`}
-              >
-                <span className="browser-plugin-status-dot" />
-                <span>
-                  {browserPaused
-                    ? t('browserPluginPaused')
-                    : browserConnected
-                      ? t('browserPluginConnected')
-                      : t('browserPluginWaiting')}
-                </span>
-              </span>
-            )}
-          </div>
-          <p className="browser-plugin-desc">{t('browserPluginDesc')}</p>
-          {browserEnabled && browserBridgeStatus && (
-            <div className="browser-plugin-meta-row">
-              <span className="browser-plugin-meta-item">
-                {t('browserPluginPortMeta').replace('{port}', String(browserBridgeStatus.port))}
-              </span>
-              {browserBridgeStatus.authToken && (
-                <button
-                  type="button"
-                  className="browser-plugin-token-btn"
-                  onClick={handleCopyBrowserToken}
-                >
-                  <Copy size={11.5} strokeWidth={1.6} />
-                  <span>{t('browserPluginCopyToken')}</span>
-                </button>
-              )}
-            </div>
-          )}
-        </div>
-
-        <div className="browser-plugin-actions">
-          {!browserEnabled ? (
-            <button
-              type="button"
-              className="browser-plugin-primary-btn"
-              disabled={browserBusy}
-              onClick={() => void handleToggleBrowser(true)}
-            >
-              {t('browserPluginEnableBtn')}
-            </button>
-          ) : (
-            <>
-              <button
-                type="button"
-                className="browser-plugin-secondary-btn"
-                onClick={() => void onOpenBrowserExtension?.()}
-              >
-                <FolderOpen size={13} strokeWidth={1.6} />
-                <span>{t('browserPluginGetExtension')}</span>
-              </button>
-              <ToggleControl
-                checked={browserEnabled}
-                label={t('browserPluginTitle')}
-                onChange={(v) => void handleToggleBrowser(v)}
-              />
-            </>
-          )}
-        </div>
-      </div>
-    </div>
-  ) : null;
 
   const pluginSections = slotRegistry.getSlot('settings.section');
 
@@ -1311,7 +1203,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <div key={trimmedQuery ? 'search' : activeSection} className="viewport-enter">
             <h3 className="settings-section-title">
               {trimmedQuery
-                ? `${t('settingsFilterResults')} (${visibleRows.length + (showBrowserPluginCard ? 1 : 0)})`
+                ? `${t('settingsFilterResults')} (${visibleRows.length})`
                 : t(sectionTitleKey[activeSection])}
             </h3>
 
@@ -1493,25 +1385,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                 )}
               </div>
-            ) : visibleRows.length === 0 && !browserPluginCardNode ? (
+            ) : visibleRows.length === 0 ? (
               <div className="local-empty-state">{t('settingsNoMatches')}</div>
             ) : (
-              <>
-                {browserPluginCardNode}
-                {visibleRows.length > 0 && (
-                  <div className="settings-list">
-                    {visibleRows.map((row) => (
-                      <div className="settings-row" key={row.id}>
-                        <div className="settings-row-label-wrap">
-                          <span className="settings-row-label">{row.label}</span>
-                          {row.help && <HelpTrigger text={row.help} />}
-                        </div>
-                        <div>{row.control}</div>
-                      </div>
-                    ))}
+              <div className="settings-list">
+                {visibleRows.map((row) => (
+                  <div className="settings-row" key={row.id}>
+                    <div className="settings-row-label-wrap">
+                      <span className="settings-row-label">{row.label}</span>
+                      {row.help && <HelpTrigger text={row.help} />}
+                    </div>
+                    <div>{row.control}</div>
                   </div>
-                )}
-              </>
+                ))}
+              </div>
             )}
 
             {!trimmedQuery &&

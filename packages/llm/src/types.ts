@@ -26,6 +26,8 @@ export interface ModelCatalogEntry {
   providerId: ProviderId;
   badge: string;
   contextWindow: number;
+  maxContextWindow?: number;
+  isContextManuallyEdited?: boolean;
   maxOutputTokens: number;
   supportsVision: boolean;
   supportsVideo?: boolean;
@@ -112,6 +114,7 @@ export type LlmStopReason =
 
 export type LlmStreamChunk =
   | { type: 'timing'; phase: 'request_sent' | 'connected'; atMs: number }
+  | { type: 'retry_wait'; attempt: number; maxAttempts: number; delayMs: number; reason: string; statusCode?: number }
   | { type: 'thinking_delta'; text: string }
   | { type: 'text_delta'; text: string }
   | { type: 'tool_call_start'; id: string; name: string }
@@ -167,14 +170,22 @@ export class TransientNetworkError extends Error {
   readonly code: string;
   readonly statusCode?: number;
   readonly rawDetail?: string;
+  readonly retryAfterMs?: number;
   readonly retryable = true;
 
-  constructor(message: string, code = 'NETWORK_DISCONNECT', statusCode?: number, rawDetail?: string) {
+  constructor(
+    message: string,
+    code = 'NETWORK_DISCONNECT',
+    statusCode?: number,
+    rawDetail?: string,
+    retryAfterMs?: number
+  ) {
     super(message);
     this.name = 'TransientNetworkError';
     this.code = code;
     this.statusCode = statusCode;
     this.rawDetail = rawDetail;
+    this.retryAfterMs = retryAfterMs;
   }
 }
 

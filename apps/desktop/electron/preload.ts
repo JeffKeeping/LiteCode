@@ -20,6 +20,7 @@ contextBridge.exposeInMainWorld('liteAgentElectron', {
     sourcePath?: string;
     dataUrl?: string;
     mediaUrl?: string;
+    content?: string;
     defaultName: string;
   }) => ipcRenderer.invoke('shell:save-file', params),
   showItemInFolder: (filePath: string) => ipcRenderer.invoke('shell:show-in-folder', filePath),

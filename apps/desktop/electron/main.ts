@@ -559,19 +559,14 @@ async function createMainWindow(): Promise<void> {
   const port = Number(process.env.LITE_AGENT_PORT ?? 17321);
   rpcWsUrl = process.env.LITE_AGENT_RPC_URL ?? `ws://127.0.0.1:${port}`;
 
-  // Round-26 P0 (Instant Window Paint): Start local Host RPC server CONCURRENTLY with BrowserWindow
+  // Instant Window Paint: Start local Host RPC server CONCURRENTLY with BrowserWindow
   // creation & HTML load instead of blocking window paint on backend initialization!
-  const browserExtensionSourceDir = app.isPackaged
-    ? path.join(process.resourcesPath, 'browser-extension')
-    : path.resolve(app.getAppPath(), '..', '..', 'packages', 'browser-extension');
-
   if (!process.env.LITE_AGENT_EXTERNAL_HOST) {
     rpcStartPromise = (async () => {
       rpcServer = new HostRpcServer({
         port,
         pageCaptureHandler: captureHeadlessPage,
         videoDecoder: decodeVideoOffscreen,
-        browserExtensionSourceDir,
         onWakeWindow: showAndFocusMainWindow,
       });
       try {
@@ -741,14 +736,91 @@ ipcMain.handle('dialog:select-files', async () => {
   });
   return res.canceled ? [] : res.filePaths;
 });
+function detectMagicImageExt(buf: Buffer): string {
+  if (!buf || buf.length < 4) return '';
+  if (
+    buf.length >= 8 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a
+  ) {
+    return '.png';
+  }
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return '.jpg';
+  if (
+    buf.length >= 12 &&
+    buf[0] === 0x52 &&
+    buf[1] === 0x49 &&
+    buf[2] === 0x46 &&
+    buf[3] === 0x46 &&
+    buf[8] === 0x57 &&
+    buf[9] === 0x45 &&
+    buf[10] === 0x42 &&
+    buf[11] === 0x50
+  ) {
+    return '.webp';
+  }
+  if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38) return '.gif';
+  if (buf[0] === 0x42 && buf[1] === 0x4d) return '.bmp';
+  return '';
+}
+
+function ensureFileHasOsExtension(targetPath: string): string {
+  const clean = String(targetPath ?? '').trim();
+  if (!clean || !fs.existsSync(clean)) return clean;
+  try {
+    const stat = fs.statSync(clean);
+    if (!stat.isFile() || path.extname(clean)) return clean;
+    const fd = fs.openSync(clean, 'r');
+    const head = Buffer.alloc(Math.min(stat.size, 32));
+    try {
+      fs.readSync(fd, head, 0, head.length, 0);
+    } finally {
+      fs.closeSync(fd);
+    }
+    const isAttachment = /[\\/]attachments[\\/]/i.test(clean);
+    const ext = detectMagicImageExt(head) || (isAttachment ? '.png' : '');
+    if (!ext) return clean;
+    const sibling = `${clean}${ext}`;
+    if (!fs.existsSync(sibling)) {
+      fs.copyFileSync(clean, sibling);
+    }
+    return sibling;
+  } catch {
+    return clean;
+  }
+}
+
 ipcMain.handle(
   'shell:save-file',
   async (
     _ev,
-    params: { sourcePath?: string; dataUrl?: string; mediaUrl?: string; defaultName?: string }
+    params: {
+      sourcePath?: string;
+      dataUrl?: string;
+      mediaUrl?: string;
+      content?: string;
+      defaultName?: string;
+    }
   ) => {
     if (!mainWindow) return { saved: false };
-    const defaultName = path.basename(params?.defaultName || 'attachment');
+    let defaultName = path.basename(params?.defaultName || 'attachment');
+    const fixedSource = params?.sourcePath ? ensureFileHasOsExtension(params.sourcePath) : undefined;
+    if (!path.extname(defaultName)) {
+      if (fixedSource && path.extname(fixedSource)) {
+        defaultName = `${defaultName}${path.extname(fixedSource)}`;
+      } else if (params?.dataUrl?.startsWith('data:image/')) {
+        const m = params.dataUrl.match(/^data:image\/([a-z0-9+.-]+);/i);
+        const rawExt = m?.[1]?.toLowerCase() ?? 'png';
+        const ext = rawExt === 'jpeg' ? '.jpg' : rawExt.includes('svg') ? '.svg' : `.${rawExt}`;
+        defaultName = `${defaultName}${ext}`;
+      }
+    }
     const saveRes = await dialog.showSaveDialog(mainWindow, {
       title: '另存为',
       defaultPath: defaultName,
@@ -757,8 +829,8 @@ ipcMain.handle(
       return { saved: false };
     }
     try {
-      if (params?.sourcePath && fs.existsSync(params.sourcePath)) {
-        fs.copyFileSync(params.sourcePath, saveRes.filePath);
+      if (fixedSource && fs.existsSync(fixedSource)) {
+        fs.copyFileSync(fixedSource, saveRes.filePath);
         return { saved: true, path: saveRes.filePath };
       }
       if (params?.dataUrl && params.dataUrl.startsWith('data:')) {
@@ -777,6 +849,10 @@ ipcMain.handle(
           return { saved: true, path: saveRes.filePath };
         }
       }
+      if (typeof params?.content === 'string') {
+        fs.writeFileSync(saveRes.filePath, params.content, 'utf8');
+        return { saved: true, path: saveRes.filePath };
+      }
       return { saved: false };
     } catch {
       return { saved: false };
@@ -785,14 +861,16 @@ ipcMain.handle(
 );
 ipcMain.handle('shell:show-in-folder', (_ev, targetPath: string) => {
   if (typeof targetPath === 'string' && targetPath.trim()) {
-    shell.showItemInFolder(targetPath);
+    const fixed = ensureFileHasOsExtension(targetPath);
+    shell.showItemInFolder(fixed);
     return true;
   }
   return false;
 });
 ipcMain.handle('shell:open-path', async (_ev, targetPath: string) => {
   if (typeof targetPath === 'string' && targetPath.trim()) {
-    const err = await shell.openPath(targetPath);
+    const fixed = ensureFileHasOsExtension(targetPath);
+    const err = await shell.openPath(fixed);
     return !err;
   }
   return false;

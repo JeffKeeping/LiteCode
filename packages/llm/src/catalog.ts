@@ -17,47 +17,107 @@ export const DEFAULT_COMPAT: CompatMatrix = {
 
 export interface RemoteModelLimitMetadata {
   limit?: {
-    context?: number;
-    input?: number;
-    output?: number;
+    context?: number | string;
+    input?: number | string;
+    output?: number | string;
   };
-  context_window?: number;
-  context_length?: number;
-  max_context_length?: number;
-  max_model_len?: number;
-  input_token_limit?: number;
-  output_token_limit?: number;
-  max_output_tokens?: number;
-  max_completion_tokens?: number;
-  max_tokens?: number;
+  limits?: {
+    context?: number | string;
+    input?: number | string;
+    output?: number | string;
+  };
+  top_provider?: {
+    context_length?: number | string;
+    max_completion_tokens?: number | string;
+  };
+  context_window?: number | string;
+  context_length?: number | string;
+  max_context_length?: number | string;
+  max_context_tokens?: number | string;
+  max_model_len?: number | string;
+  input_token_limit?: number | string;
+  max_input_tokens?: number | string;
+  output_token_limit?: number | string;
+  max_output_tokens?: number | string;
+  max_completion_tokens?: number | string;
+  max_tokens?: number | string;
 }
 
 /**
- * Round-5 + Round-30 Auto Max Context Window Policy (3-Tier Priority):
- * 1) Explicit upstream `/v1/models` limit metadata (`limit.context`, `context_length`, `context_window`,
- *    `max_context_length`, `max_model_len`, `input_token_limit`, `limit.output`, etc.)
- * 2) Model-family true official maximum context window fallback map
- * 3) Preserves manual user overrides on subsequent syncs (enforced in merge/update layers)
+ * Legacy fallback context windows previously written to persisted settings before Round-36
+ * 1M context alignment. Used on startup to auto-refresh non-manually-edited cached models.
+ */
+export const STALE_LEGACY_CONTEXT_WINDOWS = new Set<number>([
+  128_000,
+  131_072,
+  200_000,
+  256_000,
+  262_144,
+]);
+
+export function parsePositiveTokenLimit(val: unknown): number | undefined {
+  if (typeof val === 'number') {
+    return Number.isFinite(val) && val > 0 ? Math.round(val) : undefined;
+  }
+  if (typeof val === 'string') {
+    const clean = val.trim().replace(/,/g, '').toUpperCase();
+    if (!clean) return undefined;
+    const match = clean.match(/^(\d+(?:\.\d+)?)\s*([KM])?$/);
+    if (!match) return undefined;
+    const num = Number(match[1]);
+    if (!Number.isFinite(num) || num <= 0) return undefined;
+    if (match[2] === 'M') return Math.round(num * 1_000_000);
+    if (match[2] === 'K') return Math.round(num * 1_000);
+    return Math.round(num);
+  }
+  return undefined;
+}
+
+function firstPositiveTokenLimit(candidates: readonly unknown[]): number | undefined {
+  for (const val of candidates) {
+    const parsed = parsePositiveTokenLimit(val);
+    if (parsed !== undefined) return parsed;
+  }
+  return undefined;
+}
+
+/**
+ * Round-5 + Round-30 + Round-36 Auto Max Context Window Policy (3-Tier Priority):
+ * 1) Explicit upstream `/v1/models` limit metadata (`limit.context`, `limits.context`,
+ *    `top_provider.context_length`, `context_length`, `context_window`, `max_context_length`,
+ *    `max_context_tokens`, `max_model_len`, `input_token_limit`, `max_input_tokens`, etc.)
+ * 2) Comprehensive 1M-aligned model-family true official maximum context window fallback map
+ * 3) Preserves manual user overrides (`isContextManuallyEdited: true`) while auto-refreshing
+ *    non-manually-edited stale cached models on startup & model re-fetch
  */
 export function inferMaxModelCapabilities(
   modelId: string,
   remote?: RemoteModelLimitMetadata
 ): { contextWindow: number; maxOutputTokens: number; supportsVision: boolean; supportsVideo: boolean } {
   const lower = (modelId || '').toLowerCase();
-  const remoteCtx =
-    remote?.limit?.context ??
-    remote?.context_length ??
-    remote?.context_window ??
-    remote?.max_context_length ??
-    remote?.max_model_len ??
-    remote?.input_token_limit ??
-    remote?.limit?.input;
-  const remoteOut =
-    remote?.limit?.output ??
-    remote?.max_output_tokens ??
-    remote?.max_completion_tokens ??
-    remote?.output_token_limit ??
-    remote?.max_tokens;
+  const remoteCtx = firstPositiveTokenLimit([
+    remote?.limit?.context,
+    remote?.limits?.context,
+    remote?.top_provider?.context_length,
+    remote?.context_length,
+    remote?.context_window,
+    remote?.max_context_length,
+    remote?.max_context_tokens,
+    remote?.max_model_len,
+    remote?.input_token_limit,
+    remote?.max_input_tokens,
+    remote?.limit?.input,
+    remote?.limits?.input,
+  ]);
+  const remoteOut = firstPositiveTokenLimit([
+    remote?.limit?.output,
+    remote?.limits?.output,
+    remote?.top_provider?.max_completion_tokens,
+    remote?.max_output_tokens,
+    remote?.max_completion_tokens,
+    remote?.output_token_limit,
+    remote?.max_tokens,
+  ]);
 
   let contextWindow = 262_144;
   let maxOutputTokens = 65_536;
@@ -65,10 +125,10 @@ export function inferMaxModelCapabilities(
   if (/gemini[-_\s]?1\.5[-_\s]?pro/.test(lower)) {
     contextWindow = 2_097_152;
     maxOutputTokens = 8_192;
-  } else if (/gemini[-_\s]?(2\.5|3|2\.0|1\.5)/.test(lower)) {
+  } else if (/gemini[-_\s]?(1\.5|2\.0|2\.5|3(?:\.\d+)?|flash|pro|ultra)/.test(lower)) {
     contextWindow = 1_048_576;
     maxOutputTokens = 65_536;
-  } else if (/gpt-5/.test(lower)) {
+  } else if (/gpt-5(?:\.\d+)?/.test(lower)) {
     contextWindow = 1_048_576;
     maxOutputTokens = 128_000;
   } else if (/gpt-4\.1/.test(lower)) {
@@ -81,49 +141,88 @@ export function inferMaxModelCapabilities(
     contextWindow = 200_000;
     maxOutputTokens = 100_000;
   } else if (/claude/.test(lower)) {
-    contextWindow = /\b1m\b|-1m\b/.test(lower) ? 1_000_000 : 200_000;
+    const isClaude1M =
+      /(?:^|[-_.\s/])1m(?:$|[-_.\s/])/.test(lower) ||
+      /claude[-_\s.]?(?:opus|sonnet|haiku)?[-_\s.]?4[.-]6/.test(lower) ||
+      /claude[-_\s.]?4[.-]6|claude[-_\s.]?5/.test(lower);
+    contextWindow = isClaude1M ? 1_000_000 : 200_000;
     maxOutputTokens = 64_000;
-  } else if (/qwen3[-_]?coder|qwen[-_]?coder/.test(lower)) {
+  } else if (
+    /qwen3[-_.]?coder|qwen[-_.]?coder|qwen[-_.]?long|qwen3\.5|qwen3[-_.]?next|qwen3[-_.]?max|qwen3[-_.]?plus|qwen[-_.]?turbo|qwen[-_.]?plus[-_.]?latest/.test(
+      lower
+    )
+  ) {
     contextWindow = 1_000_000;
     maxOutputTokens = 65_536;
   } else if (/qwen3|qwq|qwen-max|qwen-plus/.test(lower)) {
     contextWindow = 262_144;
     maxOutputTokens = 65_536;
+  } else if (/deepseek[-_\s.]?(v4(?:\.\d+)?|r2|pro|4(?:\.\d+)?(?:$|[-_.\s/]))|deepseek.*(?:1m|long)/.test(lower)) {
+    contextWindow = 1_000_000;
+    maxOutputTokens = 65_536;
   } else if (/deepseek/.test(lower)) {
     contextWindow = 131_072;
     maxOutputTokens = 65_536;
+  } else if (/glm[-_\s.]?(4[-_\s.]?long|5[-_\s.]?long)|glm.*(?:1m|long)/.test(lower)) {
+    contextWindow = 1_000_000;
+    maxOutputTokens = 98_304;
   } else if (/glm[-_\s]?(4\.5|4\.6|4\.7|5|z1)|glm/.test(lower)) {
     contextWindow = 200_000;
     maxOutputTokens = 98_304;
+  } else if (/kimi[-_\s.]?(k3|3(?:\.\d+)?(?:$|[-_.\s/]))|moonshot[-_\s.]?v1[-_\s.]?1m|(?:kimi|moonshot).*1m/.test(lower)) {
+    contextWindow = 1_000_000;
+    maxOutputTokens = 65_536;
   } else if (/kimi|moonshot/.test(lower)) {
     contextWindow = 262_144;
     maxOutputTokens = 65_536;
-  } else if (/minimax|m2\.5/.test(lower)) {
+  } else if (/minimax|(?:^|\/|[-_])m2\.[57]|(?:^|\/)m[34](?:[-._]|$)/.test(lower)) {
     contextWindow = 1_000_000;
     maxOutputTokens = 65_536;
-  } else if (/grok[-_\s]?(3|4)/.test(lower)) {
+  } else if (/grok[-_\s.]?4[-_\s.]?(fast|\.\d+|1|2)/.test(lower)) {
+    contextWindow = 2_000_000;
+    maxOutputTokens = 65_536;
+  } else if (/grok[-_\s.]?4/.test(lower)) {
+    contextWindow = 1_000_000;
+    maxOutputTokens = 65_536;
+  } else if (/grok[-_\s.]?3/.test(lower)) {
     contextWindow = 256_000;
+    maxOutputTokens = 65_536;
+  } else if (/mimo[-_\s.]?v2/.test(lower)) {
+    contextWindow = 1_000_000;
+    maxOutputTokens = 65_536;
+  } else if (/(?:doubao|seed).*(?:1m|long)/.test(lower)) {
+    contextWindow = 1_000_000;
     maxOutputTokens = 65_536;
   } else if (/doubao|seed/.test(lower)) {
     contextWindow = 256_000;
     maxOutputTokens = 65_536;
-  } else if (/llama[-_\s]?4/.test(lower)) {
+  } else if (/llama[-_\s.]?4/.test(lower)) {
     contextWindow = 1_000_000;
     maxOutputTokens = 65_536;
-  } else if (/llama[-_\s]?3/.test(lower)) {
+  } else if (/llama[-_\s.]?3/.test(lower)) {
     contextWindow = 131_072;
     maxOutputTokens = 32_768;
   }
 
-  // Tier 1: Explicit upstream metadata takes direct priority over fallback estimates
-  if (typeof remoteCtx === 'number' && Number.isFinite(remoteCtx) && remoteCtx > 0) {
-    contextWindow = Math.round(remoteCtx);
-  }
-  if (typeof remoteOut === 'number' && Number.isFinite(remoteOut) && remoteOut > 0) {
-    maxOutputTokens = Math.round(remoteOut);
+  // Generic explicit window token suffix (e.g. `custom-model-1m`, `foo-2m`)
+  if (contextWindow < 2_000_000 && /(?:^|[-_.\s/])(?:2m|2000k|2048k)(?:$|[-_.\s/])/.test(lower)) {
+    contextWindow = 2_097_152;
+  } else if (
+    contextWindow < 1_000_000 &&
+    /(?:^|[-_.\s/])(?:1m|1000k|1024k|1048k)(?:$|[-_.\s/])/.test(lower)
+  ) {
+    contextWindow = 1_000_000;
   }
 
-  const supportsVision = /vision|vl|4o|4\.1|4\.5|gpt-5|claude|gemini|o3|o4|glm-4\.5|glm-4\.6|glm-4\.7|glm-5|grok|kimi-k2\.5/.test(lower);
+  // Tier 1: Explicit upstream metadata ALWAYS takes direct priority over fallback estimates
+  if (remoteCtx !== undefined) {
+    contextWindow = remoteCtx;
+  }
+  if (remoteOut !== undefined) {
+    maxOutputTokens = remoteOut;
+  }
+
+  const supportsVision = /vision|vl|4o|4\.1|4\.5|gpt-5|claude|gemini|o3|o4|glm-4\.5|glm-4\.6|glm-4\.7|glm-5|grok|kimi-k2\.5|qwen3\.5/.test(lower);
   const supportsVideo = /gemini[-_\s]?(2|3|1\.5)|qwen[23]?\.?5?[-_]?vl|qwen[-_]?omni|glm[-_]?4\.?[56]?v|doubao[-_]?.*vision/.test(lower);
   return { contextWindow, maxOutputTokens, supportsVision, supportsVideo };
 }
@@ -549,7 +648,44 @@ export class ProviderCatalog {
         merged.set(existing.id, existing);
       }
       for (const item of remoteList) {
-        if (!item?.id || merged.has(item.id)) continue;
+        if (!item?.id) continue;
+        const caps = inferMaxModelCapabilities(item.id, item);
+        const existing = merged.get(item.id);
+        if (existing) {
+          const remoteCtx = firstPositiveTokenLimit([
+            item?.limit?.context,
+            item?.limits?.context,
+            item?.top_provider?.context_length,
+            item?.context_length,
+            item?.context_window,
+            item?.max_context_length,
+            item?.max_context_tokens,
+            item?.max_model_len,
+            item?.input_token_limit,
+            item?.max_input_tokens,
+            item?.limit?.input,
+            item?.limits?.input,
+          ]);
+          const nextMaxCtx =
+            remoteCtx ?? Math.max(existing.maxContextWindow ?? 0, existing.contextWindow ?? 0, caps.contextWindow);
+          // Round-36/37: Always maintain true maxContextWindow ceiling; refresh active contextWindow unless manually edited
+          if (!existing.isContextManuallyEdited) {
+            merged.set(item.id, {
+              ...existing,
+              contextWindow: caps.contextWindow,
+              maxContextWindow: nextMaxCtx,
+              maxOutputTokens: Math.max(existing.maxOutputTokens ?? 0, caps.maxOutputTokens),
+              supportsVision: existing.supportsVision || caps.supportsVision,
+              supportsVideo: existing.supportsVideo || caps.supportsVideo,
+            });
+          } else {
+            merged.set(item.id, {
+              ...existing,
+              maxContextWindow: nextMaxCtx,
+            });
+          }
+          continue;
+        }
         const lower = item.id.toLowerCase();
         const isReasoner = /r1|reasoner|o1|o3|o4|z1|qwq|thinking/.test(lower);
         const efforts: ReasoningEffort[] = Array.isArray(item.reasoning_efforts) && item.reasoning_efforts.length > 0
@@ -557,15 +693,17 @@ export class ProviderCatalog {
           : isReasoner
             ? ['low', 'medium', 'high', 'xhigh', 'max']
             : ['off', 'low', 'high', 'max'];
-        const caps = inferMaxModelCapabilities(item.id, item);
         merged.set(item.id, {
           id: item.id,
           name: item.id,
           providerId,
           badge: isReasoner ? 'R' : 'API',
           contextWindow: caps.contextWindow,
+          maxContextWindow: caps.contextWindow,
+          isContextManuallyEdited: false,
           maxOutputTokens: caps.maxOutputTokens,
           supportsVision: caps.supportsVision,
+          supportsVideo: caps.supportsVideo,
           supportsTools: true,
           reasoningEfforts: efforts,
           defaultEffort: efforts.includes('high') ? 'high' : efforts[0] ?? 'low',
@@ -686,6 +824,7 @@ export class ProviderCatalog {
           providerId: pid,
           badge: '',
           contextWindow: caps.contextWindow,
+          maxContextWindow: caps.contextWindow,
           maxOutputTokens: caps.maxOutputTokens,
           supportsVision: caps.supportsVision,
           supportsTools: true,

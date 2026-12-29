@@ -7,11 +7,15 @@ import {
   tokenizeInlineMarkdown,
   type InlineToken,
 } from './markdownParser';
+import type { FileContextTarget } from './FileContextMenu';
 
 interface MarkdownRendererProps {
   text: string;
   onOpenFilePreview?: (filePath: string) => void;
+  onFileContextMenu?: (e: React.MouseEvent, target: FileContextTarget) => void;
 }
+
+const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|bmp|svg|ico)$/i;
 
 const FILE_EXT_RE =
   /\.(html?|md|markdown|tsx?|jsx?|mjs|cjs|json|css|scss|py|rs|go|java|c|cpp|h|hpp|cs|sh|ps1|yaml|yml|toml|sql|xml|csv|txt|png|jpe?g|gif|webp|svg|pdf|docx?|xlsx?|zip|exe)$/i;
@@ -31,6 +35,34 @@ function isLikelyFilePath(candidate: string): boolean {
   if (trimmed.includes('\\') && FILE_EXT_RE.test(trimmed)) return true;
   if (/^[a-zA-Z0-9._\-\u4e00-\u9fff]+$/.test(trimmed) && FILE_EXT_RE.test(trimmed)) return true;
   return false;
+}
+
+export function resolveLocalMarkdownLinkPath(href: string): string | null {
+  const trimmed = href.trim();
+  if (!trimmed) return null;
+  if (/^(?:https?:\/\/|mailto:|javascript:|data:)/i.test(trimmed) || trimmed.startsWith('#')) {
+    return null;
+  }
+  if (/^file:/i.test(trimmed)) {
+    let localPath = trimmed.replace(/^file:\/\/\//i, '').replace(/^file:\/\//i, '').replace(/#.*$/, '');
+    try {
+      localPath = decodeURIComponent(localPath);
+    } catch {
+      // keep raw path on malformed percent encoding
+    }
+    return localPath || null;
+  }
+  let clean = trimmed.replace(/#.*$/, '').replace(/\?.*$/, '');
+  try {
+    clean = decodeURIComponent(clean);
+  } catch {
+    // keep raw path
+  }
+  clean = clean.replace(/^\.\//, '');
+  if (FILE_EXT_RE.test(clean) || isLikelyFilePath(clean)) {
+    return clean;
+  }
+  return null;
 }
 
 const CodeBlock: React.FC<{ lang: string; code: string }> = ({ lang, code }) => {
@@ -63,8 +95,20 @@ const CodeBlock: React.FC<{ lang: string; code: string }> = ({ lang, code }) => 
 function renderInlineTokens(
   tokens: readonly InlineToken[],
   keyPrefix: string,
-  onOpenFilePreview?: (filePath: string) => void
+  onOpenFilePreview?: (filePath: string) => void,
+  onFileContextMenu?: (e: React.MouseEvent, target: FileContextTarget) => void
 ): React.ReactNode[] {
+  const handleCtx = (e: React.MouseEvent, filePath: string, displayName: string) => {
+    if (!onFileContextMenu) return;
+    e.preventDefault();
+    e.stopPropagation();
+    onFileContextMenu(e, {
+      filePath,
+      displayName,
+      isImage: IMAGE_EXT_RE.test(filePath) || IMAGE_EXT_RE.test(displayName),
+    });
+  };
+
   return tokens.map((tok, idx) => {
     const key = `${keyPrefix}_${idx}`;
     if (tok.type === 'text') {
@@ -79,6 +123,7 @@ function renderInlineTokens(
             type="button"
             className="inline-file-link"
             onClick={() => onOpenFilePreview(tok.text)}
+            onContextMenu={(e) => handleCtx(e, tok.text, cleanName)}
           >
             <FileText size={12} strokeWidth={1.7} />
             <span>{cleanName}</span>
@@ -94,39 +139,35 @@ function renderInlineTokens(
     if (tok.type === 'strong') {
       return (
         <strong key={key} className="md-strong">
-          {renderInlineTokens(tok.children, `${key}_b`, onOpenFilePreview)}
+          {renderInlineTokens(tok.children, `${key}_b`, onOpenFilePreview, onFileContextMenu)}
         </strong>
       );
     }
     if (tok.type === 'del') {
       return (
         <del key={key} className="md-del">
-          {renderInlineTokens(tok.children, `${key}_s`, onOpenFilePreview)}
+          {renderInlineTokens(tok.children, `${key}_s`, onOpenFilePreview, onFileContextMenu)}
         </del>
       );
     }
     if (tok.type === 'em') {
       return (
         <em key={key} className="md-em">
-          {renderInlineTokens(tok.children, `${key}_i`, onOpenFilePreview)}
+          {renderInlineTokens(tok.children, `${key}_i`, onOpenFilePreview, onFileContextMenu)}
         </em>
       );
     }
     if (tok.type === 'link') {
-      if (/^file:/i.test(tok.href) && onOpenFilePreview) {
-        let localPath = tok.href.replace(/^file:\/\/\//i, '').replace(/^file:\/\//i, '');
-        try {
-          localPath = decodeURIComponent(localPath);
-        } catch {
-          // keep raw path on malformed percent encoding
-        }
+      const localPath = resolveLocalMarkdownLinkPath(tok.href);
+      if (localPath) {
         const displayName = extractBasename(tok.label || localPath);
         return (
           <button
             key={key}
             type="button"
             className="inline-file-link"
-            onClick={() => onOpenFilePreview(localPath)}
+            onClick={() => onOpenFilePreview?.(localPath)}
+            onContextMenu={(e) => handleCtx(e, localPath, displayName)}
           >
             <FileText size={12} strokeWidth={1.7} />
             <span>{displayName}</span>
@@ -154,6 +195,7 @@ function renderInlineTokens(
             type="button"
             className="inline-file-link"
             onClick={() => onOpenFilePreview(tok.path)}
+            onContextMenu={(e) => handleCtx(e, tok.path, displayName)}
           >
             <FileText size={12} strokeWidth={1.7} />
             <span>{displayName}</span>
@@ -169,9 +211,10 @@ function renderInlineTokens(
 function renderInline(
   text: string,
   keyPrefix: string,
-  onOpenFilePreview?: (filePath: string) => void
+  onOpenFilePreview?: (filePath: string) => void,
+  onFileContextMenu?: (e: React.MouseEvent, target: FileContextTarget) => void
 ): React.ReactNode[] {
-  return renderInlineTokens(tokenizeInlineMarkdown(text), keyPrefix, onOpenFilePreview);
+  return renderInlineTokens(tokenizeInlineMarkdown(text), keyPrefix, onOpenFilePreview, onFileContextMenu);
 }
 
 /**
@@ -182,7 +225,8 @@ const MarkdownChunkView: React.FC<{
   chunk: string;
   chunkIdx: number;
   onOpenFilePreview?: (filePath: string) => void;
-}> = React.memo(({ chunk, chunkIdx, onOpenFilePreview }) => {
+  onFileContextMenu?: (e: React.MouseEvent, target: FileContextTarget) => void;
+}> = React.memo(({ chunk, chunkIdx, onOpenFilePreview, onFileContextMenu }) => {
   const parsedBlocks = useMemo(() => parseMarkdownBlocks(chunk), [chunk]);
 
   return (
@@ -199,7 +243,7 @@ const MarkdownChunkView: React.FC<{
           const Tag = `h${Math.min(4, Math.max(1, blk.level))}` as 'h1' | 'h2' | 'h3' | 'h4';
           return (
             <Tag key={keyBase} className={`md-h md-h${blk.level}`}>
-              {renderInline(blk.text, `${keyBase}_h`, onOpenFilePreview)}
+              {renderInline(blk.text, `${keyBase}_h`, onOpenFilePreview, onFileContextMenu)}
             </Tag>
           );
         }
@@ -207,7 +251,7 @@ const MarkdownChunkView: React.FC<{
           return (
             <blockquote key={keyBase} className="md-blockquote">
               {blk.lines.map((ql, qi) => (
-                <div key={qi}>{renderInline(ql, `${keyBase}_q_${qi}`, onOpenFilePreview)}</div>
+                <div key={qi}>{renderInline(ql, `${keyBase}_q_${qi}`, onOpenFilePreview, onFileContextMenu)}</div>
               ))}
             </blockquote>
           );
@@ -219,7 +263,7 @@ const MarkdownChunkView: React.FC<{
                 <thead>
                   <tr>
                     {blk.headers.map((h, hi) => (
-                      <th key={hi}>{renderInline(h, `${keyBase}_h_${hi}`, onOpenFilePreview)}</th>
+                      <th key={hi}>{renderInline(h, `${keyBase}_h_${hi}`, onOpenFilePreview, onFileContextMenu)}</th>
                     ))}
                   </tr>
                 </thead>
@@ -228,7 +272,7 @@ const MarkdownChunkView: React.FC<{
                     <tr key={ri}>
                       {r.map((cell, ci) => (
                         <td key={ci}>
-                          {renderInline(cell, `${keyBase}_r_${ri}_${ci}`, onOpenFilePreview)}
+                          {renderInline(cell, `${keyBase}_r_${ri}_${ci}`, onOpenFilePreview, onFileContextMenu)}
                         </td>
                       ))}
                     </tr>
@@ -242,7 +286,7 @@ const MarkdownChunkView: React.FC<{
           return (
             <ul key={keyBase} className="md-list">
               {blk.items.map((item, ii) => (
-                <li key={ii}>{renderInline(item, `${keyBase}_ul_${ii}`, onOpenFilePreview)}</li>
+                <li key={ii}>{renderInline(item, `${keyBase}_ul_${ii}`, onOpenFilePreview, onFileContextMenu)}</li>
               ))}
             </ul>
           );
@@ -251,7 +295,7 @@ const MarkdownChunkView: React.FC<{
           return (
             <ol key={keyBase} className="md-list ordered">
               {blk.items.map((item, ii) => (
-                <li key={ii}>{renderInline(item, `${keyBase}_ol_${ii}`, onOpenFilePreview)}</li>
+                <li key={ii}>{renderInline(item, `${keyBase}_ol_${ii}`, onOpenFilePreview, onFileContextMenu)}</li>
               ))}
             </ol>
           );
@@ -261,7 +305,7 @@ const MarkdownChunkView: React.FC<{
             {blk.lines.map((pl, pi) => (
               <React.Fragment key={pi}>
                 {pi > 0 && <br />}
-                {renderInline(pl, `${keyBase}_p_${pi}`, onOpenFilePreview)}
+                {renderInline(pl, `${keyBase}_p_${pi}`, onOpenFilePreview, onFileContextMenu)}
               </React.Fragment>
             ))}
           </p>
@@ -274,6 +318,7 @@ const MarkdownChunkView: React.FC<{
 export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(({
   text,
   onOpenFilePreview,
+  onFileContextMenu,
 }) => {
   const { completedChunks, activeTail } = useMemo(
     () => splitMarkdownStreamingChunks(text),
@@ -290,6 +335,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(({
           chunk={chunk}
           chunkIdx={idx}
           onOpenFilePreview={onOpenFilePreview}
+          onFileContextMenu={onFileContextMenu}
         />
       ))}
       {activeTail && (
@@ -298,6 +344,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(({
           chunk={activeTail}
           chunkIdx={completedChunks.length}
           onOpenFilePreview={onOpenFilePreview}
+          onFileContextMenu={onFileContextMenu}
         />
       )}
     </div>

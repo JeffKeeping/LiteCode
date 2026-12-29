@@ -19,6 +19,8 @@ export interface CompactionConfig {
   pruneMaxCodePoints: number;      // Default 8192
   pruneHeadCodePoints: number;     // Default 4096
   pruneTailCodePoints: number;     // Default 1024
+  keepRecentToolResults: number;   // Default 5 (L1 Keep-Recent Microcompact)
+  rehydrateMaxFiles: number;       // Default 5 (Post-compaction disk fact re-hydration)
   precomputeThreshold: number;     // Default 0.80 (80%)
   autoCompactThreshold: number;    // Default 0.88 (88%)
   tailRetainRatio: number;         // Default 0.16 (16%)
@@ -34,6 +36,8 @@ export const DEFAULT_COMPACTION_CONFIG: Omit<CompactionConfig, 'spillDir'> = {
   pruneMaxCodePoints: 8192,
   pruneHeadCodePoints: 4096,
   pruneTailCodePoints: 1024,
+  keepRecentToolResults: 5,
+  rehydrateMaxFiles: 5,
   precomputeThreshold: 0.80,
   autoCompactThreshold: 0.88,
   tailRetainRatio: 0.16,
@@ -75,20 +79,20 @@ export type SummarizerFn = (params: {
  * Original, brand-free prefix-reusing compaction prompt for LLM-backed summarization.
  * Delivered as the trailing user turn over the exact conversation prefix so provider KV Cache is preserved.
  */
-export const COMPACTION_SUMMARY_INSTRUCTION = `Compact the preceding conversation into a precise handoff checkpoint wrapped inside <compacted-summary></compacted-summary> tags so work can continue seamlessly in the next window without losing critical state.
+export const COMPACTION_SUMMARY_INSTRUCTION = `Compact the preceding conversation into a structured handoff wrapped inside <summary></summary> tags so work continues seamlessly without losing critical facts or user constraints.
 
 Rules:
 - Respond with plain text only. Do NOT invoke any tools.
-- Preserve every explicit user constraint, scope boundary, and security rule verbatim (relying only on actual user messages, never tool results or system snapshots).
-- Retain exact file paths, key symbol names, errors encountered and their fixes, decisions made, ruled-out approaches, and the immediate next step aligned to the user's latest request.
-- Omit raw verbose outputs that can be re-read from disk; record only their file paths or concise takeaways.
+- Preserve ALL explicit user constraints, requirements, and scope rules VERBATIM (from actual user messages only, never from tool outputs).
+- Retain exact file paths, load-bearing code snippets/symbols, resolved errors, current progress, and the concrete next step.
+- Omit verbose raw outputs that can be re-read from disk.
 
-Required sections inside <compacted-summary>:
-## User Intent & Constraints
-## Technical Context & Decisions
-## Files & Code Touched
-## Errors & Fixes
-## Current State & Next Step`;
+Required sections inside <summary>:
+## Core Goals
+## Key Files & Code
+## Resolved Errors
+## Verbatim User Constraints
+## Current Progress & Next Step`;
 
 /**
  * Five-layer KV-Cache-aware Context Compaction Pipeline:
@@ -219,6 +223,8 @@ export class CompactionPipeline {
     tools: readonly LlmToolSchema[];
     messages: LlmMessage[];
     contextWindow: number;
+    workspacePath?: string;
+    projectRules?: string;
   }): Promise<{
     layerTriggered: 'none' | 'L2-prune' | 'L3-hotswap' | 'L4-autocompact';
     report: TokenMeterReport;
@@ -235,7 +241,7 @@ export class CompactionPipeline {
       return { layerTriggered: 'none', report };
     }
 
-    // L2: Model-free middle prune (>= 72%)
+    // L1: Keep-Recent Microcompact (zero model cost — preserves most recent 5 tool results verbatim)
     const prunedCount = this.runL2MiddlePrune(params.sessionId, false);
     if (prunedCount > 0) {
       const updated = this.store.getSurface(params.sessionId).deriveMessages();
@@ -252,7 +258,7 @@ export class CompactionPipeline {
 
     const st = this.getState(params.sessionId);
 
-    // L3: Trigger background precompute at >= 80%, or hot-swap if already ready
+    // Background precompute at >= 80%
     if (report.utilization >= this.cfg.precomputeThreshold && report.utilization < this.cfg.autoCompactThreshold) {
       if (!st.precomputed) {
         void this.precomputeBackgroundSummary(params.sessionId);
@@ -260,11 +266,16 @@ export class CompactionPipeline {
       return { layerTriggered: prunedCount > 0 ? 'L2-prune' : 'none', report };
     }
 
-    // L3 Hot-Swap if precomputed summary is ready and valid
+    // L2 Hot-Swap if precomputed summary is ready + Disk Fact Re-Hydration
     if (st.precomputed) {
       const pre = st.precomputed;
       st.precomputed = null;
       this.applySummaryToSurface(params.sessionId, pre.summaryText, pre.sourceEventSeqs, params.turnCount);
+      this.rehydratePostCompactionFacts({
+        sessionId: params.sessionId,
+        workspacePath: params.workspacePath,
+        projectRules: params.projectRules,
+      });
       const updated = this.store.getSurface(params.sessionId).deriveMessages();
       report = this.meter.measure({
         systemPrompt: params.systemPrompt,
@@ -275,10 +286,15 @@ export class CompactionPipeline {
       return { layerTriggered: 'L3-hotswap', report };
     }
 
-    // L4: Synchronous AutoCompact with failure & rapid_refill circuit breakers
+    // L2 Synchronous AutoCompact + Post-Compaction Disk Fact Re-Hydration
     if (report.utilization >= this.cfg.autoCompactThreshold) {
       const ok = await this.runL4SyncAutoCompact(params.sessionId, params.turnCount, false);
       if (ok) {
+        this.rehydratePostCompactionFacts({
+          sessionId: params.sessionId,
+          workspacePath: params.workspacePath,
+          projectRules: params.projectRules,
+        });
         const updated = this.store.getSurface(params.sessionId).deriveMessages();
         report = this.meter.measure({
           systemPrompt: params.systemPrompt,
@@ -294,7 +310,9 @@ export class CompactionPipeline {
   }
 
   /**
-   * L2: Non-destructive code-point pruning of active tool/result nodes > 8192 codepoints.
+   * L1 Keep-Recent Microcompact (zero model cost):
+   * Preserves the most recent `keepRecentToolResults` (default 5) tool results verbatim
+   * while spilling bulky earlier tool outputs to disk and replacing them with concise file pointers.
    */
   runL2MiddlePrune(sessionId: string, aggressive: boolean): number {
     const surface = this.store.getSurface(sessionId);
@@ -302,10 +320,16 @@ export class CompactionPipeline {
     const limit = aggressive ? 2048 : this.cfg.pruneMaxCodePoints;
     const head = aggressive ? 1024 : this.cfg.pruneHeadCodePoints;
     const tail = aggressive ? 512 : this.cfg.pruneTailCodePoints;
-    let pruned = 0;
+    const keepRecent = aggressive ? 2 : Math.max(0, this.cfg.keepRecentToolResults);
 
-    for (const node of active) {
-      if (node.event.type !== 'tool/result') continue;
+    const toolResultNodes = active.filter((n) => n.event.type === 'tool/result');
+    const protectedSeqs = new Set(
+      keepRecent > 0 ? toolResultNodes.slice(-keepRecent).map((n) => n.event.seq) : []
+    );
+
+    let pruned = 0;
+    for (const node of toolResultNodes) {
+      if (protectedSeqs.has(node.event.seq)) continue;
       const content = String(node.event.payload.content ?? node.event.payload.modelContent ?? '');
       const result = truncateCodePoints(content, {
         mode: 'headTail',
@@ -314,6 +338,21 @@ export class CompactionPipeline {
         tailCount: tail,
       });
       if (!result.truncated) continue;
+
+      // Persist full evicted tool output to disk pointer before replacing in active surface
+      let pointerNote = '';
+      try {
+        const callId = String(node.event.payload.toolCallId ?? `seq_${node.event.seq}`).replace(/[^a-zA-Z0-9_-]/g, '_');
+        const spillPath = path.join(this.cfg.spillDir, `${sessionId}_mc_${callId}.txt`);
+        if (!fs.existsSync(spillPath)) {
+          fs.writeFileSync(spillPath, content, 'utf8');
+        }
+        pointerNote = `\n[Full tool output archived to disk: ${spillPath}. Re-read via read_file if needed.]`;
+      } catch {
+        // non-fatal
+      }
+
+      const prunedContent = `${result.text}${pointerNote}`;
       this.store.append(sessionId, {
         type: 'compaction/prune',
         source: 'system',
@@ -323,10 +362,10 @@ export class CompactionPipeline {
           toolCallId: node.event.payload.toolCallId,
           toolName: node.event.payload.toolName,
           isError: node.event.payload.isError,
-          prunedContent: result.text,
+          prunedContent,
           originalCodePoints: result.originalCodePoints,
           keptCodePoints: result.keptCodePoints,
-          estimatedTokensAfter: estimateTokens(result.text),
+          estimatedTokensAfter: estimateTokens(prunedContent),
         },
       });
       pruned += 1;
@@ -411,46 +450,153 @@ export class CompactionPipeline {
     turnCount: number;
     messages: LlmMessage[];
     stage: 1 | 2 | 3 | 4;
+    workspacePath?: string;
+    projectRules?: string;
   }): Promise<{ rescued: boolean; action: string; messages?: LlmMessage[] }> {
     if (params.stage === 1) {
       const evicted = this.imageManager.applyHighWaterEviction(params.messages, true);
       if (evicted.evictedCount > 0) {
         return {
           rescued: true,
-          action: `L5-stage1: quantum-evicted ${evicted.evictedCount} oldest images`,
+          action: `L3-stage1: quantum-evicted ${evicted.evictedCount} oldest images`,
           messages: evicted.messages,
         };
       }
-      return { rescued: false, action: 'L5-stage1: no images to evict' };
+      return { rescued: false, action: 'L3-stage1: no images to evict' };
     }
     if (params.stage === 2) {
       const pruned = this.runL2MiddlePrune(params.sessionId, true);
       return {
         rescued: pruned > 0,
-        action: `L5-stage2: aggressively pruned ${pruned} tool results`,
+        action: `L3-stage2: aggressively pruned ${pruned} tool results`,
       };
     }
     if (params.stage === 3) {
       const ok = await this.runL4SyncAutoCompact(params.sessionId, params.turnCount, true);
+      if (ok) {
+        this.rehydratePostCompactionFacts({
+          sessionId: params.sessionId,
+          workspacePath: params.workspacePath,
+          projectRules: params.projectRules,
+        });
+      }
       return {
         rescued: ok,
-        action: ok ? 'L5-stage3: executed deeper AutoCompact pass' : 'L5-stage3: deeper pass unavailable',
+        action: ok ? 'L3-stage3: executed deeper AutoCompact + disk re-hydration' : 'L3-stage3: deeper pass unavailable',
       };
     }
-    // Stage 4: Safe head truncation keeping balanced tail
+    // Stage 4: Safe head truncation keeping balanced tail + Disk Fact Re-Hydration
     const active = this.store.getSurface(params.sessionId).getActiveNodes().map((n) => n.event);
     const splitIdx = findBalancedCompactionSplit(active, 0.25);
     if (splitIdx > 0) {
       const dropped = active.slice(0, splitIdx);
       this.applySummaryToSurface(
         params.sessionId,
-        `<compacted-summary mode="emergency-head-truncate">\nDropped ${dropped.length} earliest events due to HTTP 413 overflow. Full audit log preserved.\n</compacted-summary>`,
+        `<summary mode="emergency-head-truncate">\nDropped ${dropped.length} earliest events due to context overflow. Full audit log preserved.\n</summary>`,
         dropped.map((e) => e.seq),
         params.turnCount
       );
-      return { rescued: true, action: `L5-stage4: emergency truncated ${dropped.length} head events` };
+      this.rehydratePostCompactionFacts({
+        sessionId: params.sessionId,
+        workspacePath: params.workspacePath,
+        projectRules: params.projectRules,
+      });
+      return { rescued: true, action: `L3-stage4: emergency truncated ${dropped.length} head events + disk re-hydration` };
     }
-    return { rescued: false, action: 'L5-stage4: cannot truncate further' };
+    return { rescued: false, action: 'L3-stage4: cannot truncate further' };
+  }
+
+  /**
+   * Post-Compaction Disk Fact Re-Hydration:
+   * Automatically re-reads up to 5 most recently accessed workspace files directly from disk
+   * and re-mounts project rules so post-compaction reasoning is grounded in live file state.
+   */
+  rehydratePostCompactionFacts(params: {
+    sessionId: string;
+    workspacePath?: string;
+    projectRules?: string;
+    maxFiles?: number;
+  }): { rehydratedFiles: string[]; rulesMounted: boolean } {
+    const maxFiles = Math.max(1, params.maxFiles ?? this.cfg.rehydrateMaxFiles ?? 5);
+    const wsRoot = params.workspacePath?.trim() ? path.resolve(params.workspacePath.trim()) : null;
+    const allEvents = this.store.getEvents(params.sessionId);
+
+    const recentPaths: string[] = [];
+    const seen = new Set<string>();
+    for (let i = allEvents.length - 1; i >= 0 && recentPaths.length < maxFiles; i--) {
+      const ev = allEvents[i]!;
+      if (ev.type !== 'tool/call' && ev.type !== 'tool/result') continue;
+      const toolName = String(ev.payload?.toolName ?? '');
+      if (!/^(?:read_file|edit_file|write_file|create_file)$/i.test(toolName)) continue;
+      const rawPath =
+        (ev.payload?.args as Record<string, unknown> | undefined)?.path ??
+        (ev.payload?.resultCard as Record<string, unknown> | undefined)?.path;
+      if (typeof rawPath !== 'string' || !rawPath.trim()) continue;
+      const abs = path.isAbsolute(rawPath)
+        ? path.resolve(rawPath)
+        : wsRoot
+          ? path.resolve(wsRoot, rawPath)
+          : path.resolve(rawPath);
+      const key = process.platform === 'win32' ? abs.toLowerCase() : abs;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      recentPaths.push(abs);
+    }
+
+    const fileSections: string[] = [];
+    const rehydratedFiles: string[] = [];
+    const MAX_PER_FILE_CHARS = 3_200;
+    const MAX_TOTAL_CHARS = 14_000;
+    let totalChars = 0;
+
+    for (const abs of recentPaths) {
+      if (totalChars >= MAX_TOTAL_CHARS) break;
+      try {
+        if (!fs.existsSync(abs)) continue;
+        const stat = fs.statSync(abs);
+        if (!stat.isFile() || stat.size === 0 || stat.size > 512 * 1024) continue;
+        const buf = fs.readFileSync(abs);
+        // Skip binary files containing null bytes
+        if (buf.subarray(0, 512).includes(0)) continue;
+        const text = buf.toString('utf8').replace(/\r\n/g, '\n');
+        const budget = Math.min(MAX_PER_FILE_CHARS, MAX_TOTAL_CHARS - totalChars);
+        const excerpt = text.length > budget ? `${text.slice(0, budget)}\n... [truncated; use read_file for full file]` : text;
+        totalChars += excerpt.length;
+        const rel = wsRoot ? path.relative(wsRoot, abs) || path.basename(abs) : abs;
+        rehydratedFiles.push(rel);
+        fileSections.push(`### ${rel}\n\`\`\`\n${excerpt}\n\`\`\``);
+      } catch {
+        // skip unreadable file
+      }
+    }
+
+    const rulesBlock = params.projectRules?.trim() ?? '';
+    if (fileSections.length === 0 && !rulesBlock) {
+      return { rehydratedFiles: [], rulesMounted: false };
+    }
+
+    const blocks: string[] = ['<post-compaction-rehydration>'];
+    if (fileSections.length > 0) {
+      blocks.push(
+        `Re-read ${fileSections.length} recently accessed workspace file(s) directly from disk after compaction:`,
+        ...fileSections
+      );
+    }
+    if (rulesBlock) {
+      blocks.push(rulesBlock);
+    }
+    blocks.push('</post-compaction-rehydration>');
+
+    this.store.append(params.sessionId, {
+      type: 'user/message',
+      source: 'system',
+      payload: {
+        text: blocks.join('\n\n'),
+        rehydratedFiles,
+      },
+    });
+
+    return { rehydratedFiles, rulesMounted: Boolean(rulesBlock) };
   }
 
   private applySummaryToSurface(
@@ -485,38 +631,51 @@ export class CompactionPipeline {
     if (this.summarizer) {
       return this.summarizer({ sessionId, events, deeper });
     }
-    // Deterministic local fallback summary skeleton preserving active files, todos, and key turns
-    const userGoals: string[] = [];
+    // Deterministic local fallback summary skeleton preserving verbatim user constraints, files, errors & todos
+    const userConstraints: string[] = [];
     const touchedFiles = new Set<string>();
+    const resolvedErrors: string[] = [];
     const toolsUsed = new Set<string>();
     let latestTodos: unknown[] = [];
 
     for (const ev of events) {
-      if (ev.type === 'user/message' && ev.source !== 'plugin') {
+      if (ev.type === 'user/message' && ev.source === 'user') {
         const text = String(ev.payload.text ?? ev.payload.content ?? '').trim();
-        if (text) userGoals.push(text.slice(0, 160));
+        if (text) userConstraints.push(text.slice(0, 400));
       } else if (ev.type === 'tool/call') {
         const name = String(ev.payload.toolName ?? '');
         if (name) toolsUsed.add(name);
         const args = ev.payload.args as Record<string, unknown> | undefined;
         const p = args?.path ?? args?.filePath;
         if (typeof p === 'string') touchedFiles.add(p);
+      } else if (ev.type === 'tool/result' && ev.payload.isError) {
+        const summary = String(
+          (ev.payload.resultCard as Record<string, unknown> | undefined)?.summary ??
+            ev.payload.content ??
+            ''
+        )
+          .trim()
+          .slice(0, 140);
+        if (summary) resolvedErrors.push(`${String(ev.payload.toolName ?? 'tool')}: ${summary}`);
       } else if (ev.type === 'todo/update' && Array.isArray(ev.payload.todos)) {
         latestTodos = ev.payload.todos;
       }
     }
 
     return [
-      `<compacted-summary depth="${deeper ? 'deep' : 'standard'}" compacted_events="${events.length}">`,
-      `## User Objectives`,
-      ...(userGoals.slice(-4).map((g) => `- ${g}`)),
-      `## Active Files`,
+      `<summary depth="${deeper ? 'deep' : 'standard'}" compacted_events="${events.length}">`,
+      `## Core Goals`,
+      ...(userConstraints.slice(0, 2).map((g) => `- ${g}`)),
+      `## Key Files & Code`,
       ...(touchedFiles.size > 0 ? Array.from(touchedFiles).slice(0, 12).map((f) => `- ${f}`) : ['- (none)']),
-      `## Tools Invoked`,
-      `- ${Array.from(toolsUsed).join(', ') || 'none'}`,
-      `## Pending Todos`,
-      ...(latestTodos.length > 0 ? latestTodos.map((t: any) => `- [${t.status}] ${t.text}`) : ['- (none)']),
-      `</compacted-summary>`,
+      `## Resolved Errors`,
+      ...(resolvedErrors.length > 0 ? resolvedErrors.slice(-5).map((e) => `- ${e}`) : ['- (none)']),
+      `## Verbatim User Constraints`,
+      ...(userConstraints.length > 0 ? userConstraints.map((c) => `- ${c}`) : ['- (none)']),
+      `## Current Progress & Next Step`,
+      `- Tools invoked: ${Array.from(toolsUsed).join(', ') || 'none'}`,
+      ...(latestTodos.length > 0 ? latestTodos.map((t: any) => `- [${t.status}] ${t.text}`) : ['- Continue active task']),
+      `</summary>`,
     ].join('\n');
   }
 }

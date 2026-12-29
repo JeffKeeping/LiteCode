@@ -8,6 +8,7 @@ import { createKernel, type LiteContext } from '@lite-agent/kernel';
 import {
   checkpointPolicyPlugin,
   ContentAddressedAttachmentStore,
+  ensureFileWithExtension,
   extractTurnOutlineFromEvents,
   isBlobRef,
   JsonlSessionStore,
@@ -27,6 +28,7 @@ import {
   inferMaxModelCapabilities,
   LlmGateway,
   ProviderCatalog,
+  STALE_LEGACY_CONTEXT_WINDOWS,
   type ContentBlock,
   type InputModality,
   type ModelCatalogEntry,
@@ -43,7 +45,6 @@ import {
   type LoopStreamEvent,
 } from '@lite-agent/loop';
 import {
-  BROWSER_TOOL_NAMES,
   classifyFileExtension,
   createBuiltinTools,
   FsObservationGuard,
@@ -52,7 +53,6 @@ import {
   parseAnyDocumentOrMedia,
   ToolPipeline,
   ToolRegistry,
-  type BrowserScreenshotResult,
   type OffscreenVideoDecoder,
   type PageCaptureRequest,
   type PageCaptureResult,
@@ -95,11 +95,6 @@ import { HookEngine, McpClientBridge, type DeclarativeHookRule, type McpServerCo
 import { SettingsScope, type ConfiguredProviderEntry, type LiteAgentSettings } from './settings.js';
 import { buildLiteAgentSystemPrompt } from './system-prompt.js';
 import { discoverWorkspaceInstructions } from './instructions.js';
-import {
-  BrowserBridgeServer,
-  DEFAULT_BROWSER_BRIDGE_PORT,
-  type BrowserBridgeStatus,
-} from './browser-bridge.js';
 
 export type HostPushMessage =
   | { type: 'session/event'; sessionId: string; event: SessionEvent }
@@ -110,8 +105,7 @@ export type HostPushMessage =
   | { type: 'projection/snapshot'; snapshot: ProjectionSnapshot; changedKeys: string[] }
   | { type: 'settings/updated'; revision: number; settings: LiteAgentSettings; providers: ProviderRouteConfig[]; credentialsStatus: Record<string, { configured: boolean; preview: string }> }
   | { type: 'approval/request'; request: ApprovalRequestPayload }
-  | { type: 'sessions/changed'; groups: WorkspaceSessionGroup[] }
-  | { type: 'browser/status'; status: BrowserBridgeStatus };
+  | { type: 'sessions/changed'; groups: WorkspaceSessionGroup[] };
 
 export const STREAM_DELTA_BATCH_MS = 36;
 const CLIENT_DIFF_INLINE_MAX_BYTES = 1024;
@@ -120,7 +114,6 @@ export interface LiteAgentRuntimeOptions {
   homeDir?: string;
   pageCaptureHandler?: (req: PageCaptureRequest) => Promise<PageCaptureResult>;
   videoDecoder?: OffscreenVideoDecoder;
-  browserExtensionSourceDir?: string;
 }
 
 /**
@@ -302,9 +295,73 @@ export function sanitizeEventForClient(event: SessionEvent): SessionEvent {
   return changed ? { ...event, payload: nextPayload } : event;
 }
 
+function stripUnbalancedQuotes(input: string): string {
+  let out = input.trim();
+  const pairs: Array<[string, string]> = [
+    ['“', '”'],
+    ['‘', '’'],
+    ['「', '」'],
+    ['『', '』'],
+    ['《', '》'],
+  ];
+  for (const [open, close] of pairs) {
+    let opens = 0;
+    let closes = 0;
+    for (const ch of out) {
+      if (ch === open) opens += 1;
+      else if (ch === close) closes += 1;
+    }
+    if (opens !== closes) {
+      out = out.split(open).join('').split(close).join('');
+    }
+  }
+  for (const quote of ['"', "'", '`']) {
+    let count = 0;
+    for (const ch of out) {
+      if (ch === quote) count += 1;
+    }
+    if (count % 2 !== 0) {
+      out = out.split(quote).join('');
+    }
+  }
+  return out.replace(/\s+/g, ' ').trim();
+}
+
+function truncateAtNaturalBoundary(text: string, maxChars: number): string {
+  const normalized = text.replace(/\s+/g, ' ').trim();
+  if (!normalized) return '';
+  if (normalized.length <= maxChars) return stripUnbalancedQuotes(normalized);
+
+  // Tokenize into indivisible ASCII/Latin words, whitespace runs, or single CJK/other glyphs
+  const tokens = normalized.match(/[A-Za-z0-9]+(?:[._+-][A-Za-z0-9]+)*|\s+|./gu) ?? [];
+  let acc = '';
+  for (const tok of tokens) {
+    const isSpace = /^\s+$/.test(tok);
+    if (isSpace && !acc) continue;
+    const next = acc + (isSpace ? ' ' : tok);
+    if (next.length > maxChars) {
+      if (!acc) {
+        // First single token itself exceeds maxChars (e.g. long identifier) -> keep intact up to 24 chars
+        acc = tok.length <= 24 ? tok : tok.slice(0, maxChars);
+      }
+      break;
+    }
+    acc = next;
+  }
+
+  let result = acc
+    .replace(/[\s\-–—·,，。；;：:、！？!?（(\[{「『《“"']+$/g, '')
+    .trim();
+  // Trim dangling English stop-word at tail when truncated
+  if (!/[\u4e00-\u9fff]/.test(result)) {
+    result = result.replace(/\s+(?:for|of|with|to|in|on|at|by|from|and|or|a|an|the)$/i, '').trim();
+  }
+  return stripUnbalancedQuotes(result);
+}
+
 /**
- * Deterministic fast heuristic extractor that distills a long user prompt into a crisp
- * 6-12 character title (used instantaneously before/when async LLM title refinement completes).
+ * Deterministic fast heuristic extractor that distills a long user prompt into a crisp,
+ * complete, natural-boundary title (never chops mid-English-word or leaves unbalanced quotes).
  */
 export function summarizeSessionTitleHeuristic(rawPrompt: string): string {
   const flat = String(rawPrompt ?? '')
@@ -314,39 +371,55 @@ export function summarizeSessionTitleHeuristic(rawPrompt: string): string {
     .trim();
   if (!flat) return '新任务';
 
-  // If user quoted a concrete subject in 「...」 or 《...》, prefer it immediately
-  const quoted = flat.match(/[「『《]([^」』》]{2,18})[」』》]/);
-  if (quoted && quoted[1]) {
-    const core = quoted[1].trim();
-    if (core.length >= 4 && core.length <= 14) return core;
+  // Prefer explicit quoted subject (supports 「...」, 『...』, 《...》, “...”, and "...")
+  const quotedPatterns = [
+    /[「『《]([^」』》]{2,22})[」』》]/,
+    /“([^”]{2,24})”/,
+    /"([^"]{2,24})"/,
+  ];
+  for (const re of quotedPatterns) {
+    const match = flat.match(re);
+    if (match && match[1]) {
+      const core = stripUnbalancedQuotes(match[1].replace(/\s+/g, ' ').trim());
+      if (core.length >= 2 && core.length <= 22) {
+        return core;
+      }
+    }
   }
 
   let cleaned = flat
     .replace(
-      /^(?:请|麻烦|帮忙|能否|可以)?(?:帮我|给我|替我|请你)?(?:用(?:单个|一个|纯)?\s*(?:HTML|CSS|JS|TypeScript|Python|React|SVG|Three\.?js)\s*(?:文件|页面|脚本|代码)?\s*)?(?:做一个|写一个|创建一个|生成一个|实现一个|开发一个|构建一个|设计一个|编写一个|做个|写个|画一个|画个|制作一个|修复一下|排查一下|帮我看一下|分析一下|总结一下)\s*/i,
+      /^(?:请|麻烦|帮忙|能否|可以)?(?:帮我|给我|替我|请你)?(?:用(?:单个|一个|纯)?\s*(?:HTML|CSS|JS|TypeScript|Python|React|SVG|Three\.?js)\s*(?:文件|页面|脚本|代码)?\s*)?(?:做一个|写一个|创建一个|生成一个|实现一个|开发一个|构建一个|设计一个|编写一个|做个|写个|画一个|画个|制作一个|修复一下|排查一下|帮我看一下|分析一下|总结一下|构建|开发|实现|创建|生成|编写|设计|制作|修复|排查|优化|重构|分析|总结)\s*/i,
       ''
     )
     .replace(
       /^(?:please\s+)?(?:help\s+me\s+)?(?:create|build|make|write|implement|generate|design|fix|debug|analyze)\s+(?:a|an|the)?\s*(?:single[\s-]file\s+)?/i,
       ''
     )
-    .replace(/^[「『"'\s]+/, '')
+    .replace(/^[「『《“"'\s]+/, '')
     .trim();
 
-  // Take first clause before sentence punctuation or requirement lists
-  const firstClause = cleaned.split(/[。！？!?\n；;，,：:（(]/)[0]?.trim() || cleaned;
-  cleaned = firstClause.replace(/[」』"'`]+$/g, '').trim();
+  // Split on em-dash / sentence punctuation before extracting core clause
+  const firstClause = cleaned.split(/——|—|[。！？!?\n；;，,：:（(]/)[0]?.trim() || cleaned;
+  cleaned = stripUnbalancedQuotes(
+    firstClause.replace(/[」』》”"'`]+$/g, '').replace(/\s+/g, ' ').trim()
+  );
+
+  if (!cleaned) {
+    return truncateAtNaturalBoundary(flat, 14) || '新任务';
+  }
 
   const hasCjk = /[\u4e00-\u9fff]/.test(cleaned);
   if (hasCjk) {
-    const compact = cleaned.replace(/\s+/g, '');
-    if (compact.length <= 12) return compact || flat.slice(0, 12);
-    return compact.slice(0, 12);
+    const hasLatinWords = /[A-Za-z0-9]{2,}/.test(cleaned);
+    // Keep English words spaced cleanly while honoring compact <= 12 CJK budget
+    const maxLen = hasLatinWords && /^[A-Za-z0-9]/.test(cleaned) ? 18 : 12;
+    const out = truncateAtNaturalBoundary(cleaned, maxLen);
+    return out || truncateAtNaturalBoundary(flat, 12) || '新任务';
   }
 
-  const words = cleaned.split(/\s+/).filter(Boolean);
-  const shortEn = words.slice(0, 5).join(' ');
-  return shortEn.length <= 28 ? shortEn : shortEn.slice(0, 28).trim();
+  const out = truncateAtNaturalBoundary(cleaned, 28);
+  return out || truncateAtNaturalBoundary(flat, 28) || 'New Task';
 }
 
 export interface StreamingEditState {
@@ -396,7 +469,6 @@ export class LiteAgentRuntime {
   readonly subagents: SubagentManager;
   readonly goals: GoalOrchestrator;
   readonly runtimeContext: RuntimeContextProjection;
-  readonly browserBridge: BrowserBridgeServer;
 
   private readonly pushListeners = new Set<(msg: HostPushMessage) => void>();
   private readonly sessionInboxes = new Map<string, DualQueueInbox>();
@@ -435,6 +507,7 @@ export class LiteAgentRuntime {
     this.credentials = new CredentialsVault(this.homeDir);
     this.catalog = new ProviderCatalog([]);
     this.syncConfiguredProvidersFromSettings(snap.value);
+    this.refreshStaleModelContextWindowsOnStartup();
 
     this.llm = new LlmGateway({
       catalog: this.catalog,
@@ -489,23 +562,6 @@ export class LiteAgentRuntime {
     this.goals = new GoalOrchestrator();
     this.runtimeContext = new RuntimeContextProjection();
 
-    const browserCfg = snap.value.tools?.browserControl;
-    this.browserBridge = new BrowserBridgeServer({
-      homeDir: this.homeDir,
-      extensionSourceDir: options.browserExtensionSourceDir,
-      port: browserCfg?.port ?? DEFAULT_BROWSER_BRIDGE_PORT,
-      authToken: browserCfg?.authToken || undefined,
-      onStatusChange: (status) => {
-        this.broadcast({ type: 'browser/status', status });
-      },
-      persistScreenshot: (shot) => this.persistBrowserScreenshot(shot),
-    });
-    if (browserCfg?.enabled) {
-      void this.browserBridge.start().catch(() => {
-        // Non-fatal: status object surfaces bind error cleanly in Settings UI
-      });
-    }
-
     // Register core microkernel plugins & bidirectional bridges
     void this.kernel.use(checkpointPolicyPlugin, { store: this.store });
     void this.kernel.use(fsObservationPolicyPlugin, { guard: this.fsGuard });
@@ -556,7 +612,6 @@ export class LiteAgentRuntime {
     const stopWatch = this.settingsScope.startWatching();
     this.kernel.onDispose(stopWatch);
     this.kernel.onDispose(async () => {
-      await this.browserBridge.stop();
       this.fts5.close();
       await this.mcp.disconnectAll();
       this.store.flushAll();
@@ -583,6 +638,76 @@ export class LiteAgentRuntime {
       enabled: true,
     });
     this.skills.loadDirectory(path.join(this.homeDir, 'skills'), 'global');
+  }
+
+  /**
+   * Round-36 Item 2: On upgrade/startup, automatically refresh cached models that were never
+   * manually edited (`isContextManuallyEdited !== true`) and are stuck on stale legacy fallback
+   * context windows (`128K`/`131K`/`200K`/`256K`/`262K`) when newer 1M family maps know better.
+   */
+  private refreshStaleModelContextWindowsOnStartup(): void {
+    const snap = this.settingsScope.getSnapshot();
+    const list = Array.isArray(snap.value.model.configuredProviders)
+      ? snap.value.model.configuredProviders
+      : [];
+    if (list.length === 0) return;
+
+    let changed = false;
+    const upgradedProviders = list.map((entry) => {
+      let providerChanged = false;
+      const upgradedModels = entry.models.map((m) => {
+        const inferred = inferMaxModelCapabilities(m.id);
+        const curCtx = Number(m.contextWindow ?? 0);
+        const isStaleDefault = !Number.isFinite(curCtx) || curCtx <= 0 || STALE_LEGACY_CONTEXT_WINDOWS.has(curCtx);
+        const existingMax = Number(m.maxContextWindow ?? 0);
+        const computedMax =
+          Number.isFinite(existingMax) && existingMax > 0
+            ? Math.max(existingMax, curCtx)
+            : isStaleDefault
+              ? Math.max(curCtx, inferred.contextWindow)
+              : curCtx;
+
+        if (m.isContextManuallyEdited === true) {
+          if (!m.maxContextWindow && computedMax > 0) {
+            providerChanged = true;
+            changed = true;
+            return { ...m, maxContextWindow: Math.max(computedMax, inferred.contextWindow) };
+          }
+          return m;
+        }
+        if (isStaleDefault && inferred.contextWindow > curCtx) {
+          providerChanged = true;
+          changed = true;
+          return {
+            ...m,
+            contextWindow: inferred.contextWindow,
+            maxContextWindow: Math.max(computedMax, inferred.contextWindow),
+            maxOutputTokens: Math.max(m.maxOutputTokens ?? 0, inferred.maxOutputTokens),
+            isContextManuallyEdited: false,
+          };
+        }
+        if (!m.maxContextWindow && computedMax > 0) {
+          providerChanged = true;
+          changed = true;
+          return {
+            ...m,
+            maxContextWindow: computedMax,
+          };
+        }
+        return m;
+      });
+      return providerChanged ? { ...entry, models: upgradedModels } : entry;
+    });
+
+    if (changed) {
+      const updatedSnap = this.settingsScope.patch(snap.revision, {
+        model: {
+          ...snap.value.model,
+          configuredProviders: upgradedProviders,
+        },
+      });
+      this.syncConfiguredProvidersFromSettings(updatedSnap.value);
+    }
   }
 
   private syncConfiguredProvidersFromSettings(settings: LiteAgentSettings): void {
@@ -797,7 +922,7 @@ export class LiteAgentRuntime {
     const availableTerminals = this.getFastBootstrapTerminals();
     return {
       appName: 'Lite Code',
-      version: '0.4.6',
+      version: '0.5.1',
       homeDir: this.homeDir,
       sandbox: probeSandboxCapabilities(),
       availableTerminals,
@@ -814,7 +939,6 @@ export class LiteAgentRuntime {
       memories: this.memory.listAll(),
       skills: this.skills.list(),
       mcpConnected: this.mcp.listConnected(),
-      browserBridgeStatus: this.browserBridge.getStatus(),
       ftsEngine: this.fts5.engineName,
     };
   }
@@ -1050,7 +1174,7 @@ export class LiteAgentRuntime {
     if (!rc) {
       return { found: false, before: '', after: '' };
     }
-    let before = String(rc.before ?? '');
+    let before = typeof rc.before === 'string' ? rc.before : '';
     if (beforeEventId && beforeEventId !== eventId) {
       const beforeEv = await this.store.getEventByIdAsync(sessionId, beforeEventId);
       const beforeRc = beforeEv?.payload?.resultCard as Record<string, any> | undefined;
@@ -1058,11 +1182,12 @@ export class LiteAgentRuntime {
         before = beforeRc.before;
       }
     }
+    const after = typeof rc.after === 'string' ? rc.after : '';
     return {
       found: true,
       path: String(rc.path ?? ''),
       before,
-      after: String(rc.after ?? ''),
+      after,
       addedLines: typeof rc.addedLines === 'number' ? rc.addedLines : undefined,
       removedLines: typeof rc.removedLines === 'number' ? rc.removedLines : undefined,
     };
@@ -1166,11 +1291,12 @@ export class LiteAgentRuntime {
         sessionId,
         providerId,
         modelId,
-        maxTokens: 32,
-        timeoutMs: 8000,
+        maxTokens: 30,
+        temperature: 0.2,
+        timeoutMs: 10_000,
         systemPrompt: isCjk
-          ? '你是一个标题提炼助手。请根据用户需求生成一个精炼、准确的中文会话标题，严格控制在 6 到 12 个汉字以内。仅输出标题本身，不要引号、书名号、句号或任何前缀解释。'
-          : 'Generate a crisp 3-5 word session title summarizing the user intent. Output ONLY the title with no quotes or trailing punctuation.',
+          ? '你是一个标题提炼助手。请根据用户首条消息的核心意图，生成一个简短、完整、无标点截断的会话标题（中文 4 到 12 字，可保留关键英文专有名词，如“Atoll Jelly 泻湖场景”）。仅输出标题本身，不要引号、书名号、句号或任何前缀解释。'
+          : 'Generate a crisp, complete 3-5 word session title summarizing the core intent of the user prompt. Output ONLY the title with no quotes, markdown, or trailing punctuation.',
         userPrompt: userPrompt.slice(0, 600),
       });
 
@@ -1178,18 +1304,27 @@ export class LiteAgentRuntime {
       const latestMeta = this.store.getMetadata(sessionId);
       if (!latestMeta || latestMeta.userRenamed) return;
 
-      const cleaned = llmTitle
-        .split(/\r?\n/)[0]!
-        .replace(/^[「『《"'`#*\-\s]+|[」』》"'`。！？!?.:：\s]+$/g, '')
-        .trim()
-        .slice(0, 28);
+      const stripped = llmTitle
+        .replace(/<think>[\s\S]*?<\/think>/gi, ' ')
+        .replace(/^\s*(?:标题|会话标题|title)\s*[:：]\s*/i, '')
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .find((line) => line.length > 0) ?? '';
+
+      const rawClean = stripUnbalancedQuotes(
+        stripped
+          .replace(/^[「『《“"'`#*\-\s]+|[」』》”"'`。！？!?.:：\s]+$/g, '')
+          .replace(/\s+/g, ' ')
+          .trim()
+      );
+      const cleaned = truncateAtNaturalBoundary(rawClean, 28);
       if (cleaned.length < 2) return;
 
       const updated = this.store.updateMetadata(sessionId, { title: cleaned });
       this.broadcast({ type: 'sessions/changed', groups: this.getGroupedSessions() });
       this.broadcast({ type: 'session/metadata', metadata: updated });
     } catch {
-      // keep transitional heuristic title cleanly
+      // keep transitional natural-boundary heuristic title cleanly
     }
   }
 
@@ -1634,7 +1769,7 @@ export class LiteAgentRuntime {
   }
 
   /**
-   * Round-28 (OpenCode-inspired Snapshot Rollback): Recalls a message and optionally restores
+   * Snapshot Rollback: Recalls a message and optionally restores
    * workspace files back to the exact Git-tree snapshot captured right before that turn started!
    */
   async recallSessionMessageAsync(
@@ -1665,7 +1800,7 @@ export class LiteAgentRuntime {
   }
 
   /**
-   * Round-28 (OpenCode-inspired Session Fork): Branches a new independent session up through `upToEventId`.
+   * Session Fork: Branches a new independent session up through `upToEventId`.
    */
   forkSessionFromEvent(sessionId: string, upToEventId?: string) {
     const forkedMeta = this.store.forkFromEvent(sessionId, upToEventId);
@@ -1820,13 +1955,80 @@ export class LiteAgentRuntime {
     };
   }
 
+  /**
+   * Round-38 Item 3: Fast file stat & absolute path resolution for the File/Image right-click context menu.
+   * Ensures extensionless legacy attachments resolve to a Windows-recognizable `.png`/`.jpg` sibling when present.
+   */
+  statFile(params: { filePath: string; sessionId?: string | null; workspacePath?: string | null }) {
+    const raw = String(params.filePath ?? '').trim();
+    const baseDir = params.sessionId
+      ? this.resolveSessionWorkspace(params.sessionId, params.workspacePath)
+      : params.workspacePath || path.join(this.homeDir, 'workspaces');
+    const resolvedRaw = raw
+      ? path.isAbsolute(raw)
+        ? path.resolve(raw)
+        : path.resolve(baseDir, raw)
+      : '';
+    if (!resolvedRaw || !fs.existsSync(resolvedRaw)) {
+      return {
+        exists: false,
+        resolvedPath: resolvedRaw,
+        name: resolvedRaw ? path.basename(resolvedRaw) : raw,
+        ext: resolvedRaw ? path.extname(resolvedRaw).toLowerCase() : '',
+        isImage: /\.(?:png|jpe?g|webp|gif|bmp|svg|ico)$/i.test(resolvedRaw || raw),
+        isDirectory: false,
+        sizeBytes: 0,
+      };
+    }
+    const stat = fs.statSync(resolvedRaw);
+    const fixedPath = stat.isFile() ? ensureFileWithExtension(resolvedRaw) : resolvedRaw;
+    const ext = path.extname(fixedPath).toLowerCase();
+    return {
+      exists: true,
+      resolvedPath: fixedPath,
+      name: path.basename(fixedPath),
+      ext,
+      isImage: /\.(?:png|jpe?g|webp|gif|bmp|svg|ico)$/i.test(ext),
+      isDirectory: stat.isDirectory(),
+      sizeBytes: stat.size,
+    };
+  }
+
+  openFileExternal(params: { filePath: string; sessionId?: string | null; workspacePath?: string | null }): { ok: boolean; path: string } {
+    const raw = params.filePath.trim();
+    const baseDir = params.sessionId
+      ? this.resolveSessionWorkspace(params.sessionId, params.workspacePath)
+      : params.workspacePath || path.join(this.homeDir, 'workspaces');
+    const resolvedRaw = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(baseDir, raw);
+    if (!fs.existsSync(resolvedRaw)) {
+      return { ok: false, path: resolvedRaw };
+    }
+    const resolved = ensureFileWithExtension(resolvedRaw);
+    try {
+      if (process.platform === 'win32') {
+        const child = spawn('cmd.exe', ['/c', 'start', '', resolved], { detached: true, stdio: 'ignore', windowsHide: true });
+        child.unref();
+      } else if (process.platform === 'darwin') {
+        const child = spawn('open', [resolved], { detached: true, stdio: 'ignore' });
+        child.unref();
+      } else {
+        const child = spawn('xdg-open', [resolved], { detached: true, stdio: 'ignore' });
+        child.unref();
+      }
+      return { ok: true, path: resolved };
+    } catch {
+      return { ok: false, path: resolved };
+    }
+  }
+
   revealInFileExplorer(params: { filePath: string; sessionId?: string | null; workspacePath?: string | null }): { ok: boolean; path: string } {
     const raw = params.filePath.trim();
     const baseDir = params.sessionId
       ? this.resolveSessionWorkspace(params.sessionId, params.workspacePath)
       : params.workspacePath || path.join(this.homeDir, 'workspaces');
-    const resolved = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(baseDir, raw);
-    const exists = fs.existsSync(resolved);
+    const resolvedRaw = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(baseDir, raw);
+    const exists = fs.existsSync(resolvedRaw);
+    const resolved = exists ? ensureFileWithExtension(resolvedRaw) : resolvedRaw;
     const target = exists ? resolved : path.dirname(resolved);
     try {
       if (process.platform === 'win32') {
@@ -2153,6 +2355,8 @@ export class LiteAgentRuntime {
       name?: string;
       reasoningEfforts?: ReasoningEffort[];
       contextWindow?: number;
+      maxContextWindow?: number;
+      isContextManuallyEdited?: boolean;
       maxOutputTokens?: number;
       supportsVision?: boolean;
       supportsVideo?: boolean;
@@ -2192,12 +2396,16 @@ export class LiteAgentRuntime {
           m.inputModalities && m.inputModalities.length > 0
             ? m.inputModalities
             : inferredModalities;
+        const resolvedCtx = m.contextWindow ?? Math.max(tmplModel?.contextWindow ?? 0, inferred.contextWindow);
+        const resolvedMaxCtx = m.maxContextWindow ?? resolvedCtx;
         return {
           id: cleanId,
           name: m.name?.trim() || tmplModel?.name || cleanId,
           providerId: id,
           badge: '',
-          contextWindow: m.contextWindow ?? Math.max(tmplModel?.contextWindow ?? 0, inferred.contextWindow),
+          contextWindow: resolvedCtx,
+          maxContextWindow: Math.max(resolvedMaxCtx, resolvedCtx),
+          isContextManuallyEdited: Boolean(m.isContextManuallyEdited),
           maxOutputTokens: m.maxOutputTokens ?? Math.max(tmplModel?.maxOutputTokens ?? 0, inferred.maxOutputTokens),
           supportsVision: modalities.includes('image'),
           supportsVideo: modalities.includes('video'),
@@ -2263,6 +2471,8 @@ export class LiteAgentRuntime {
       name?: string;
       reasoningEfforts?: ReasoningEffort[];
       contextWindow?: number;
+      maxContextWindow?: number;
+      isContextManuallyEdited?: boolean;
       maxOutputTokens?: number;
       supportsVision?: boolean;
       supportsVideo?: boolean;
@@ -2309,12 +2519,23 @@ export class LiteAgentRuntime {
             m.inputModalities && m.inputModalities.length > 0
               ? m.inputModalities
               : inferredModalities;
+          const resolvedCtx =
+            m.contextWindow ?? prevModel?.contextWindow ?? Math.max(tmplModel?.contextWindow ?? 0, inferred.contextWindow);
+          const resolvedMaxCtx =
+            m.maxContextWindow ??
+            prevModel?.maxContextWindow ??
+            Math.max(resolvedCtx, tmplModel?.contextWindow ?? 0, inferred.contextWindow);
           return {
             id: cleanId,
             name: m.name?.trim() || prevModel?.name || tmplModel?.name || cleanId,
             providerId: existing.id,
             badge: '',
-            contextWindow: m.contextWindow ?? prevModel?.contextWindow ?? Math.max(tmplModel?.contextWindow ?? 0, inferred.contextWindow),
+            contextWindow: resolvedCtx,
+            maxContextWindow: Math.max(resolvedMaxCtx, resolvedCtx),
+            isContextManuallyEdited:
+              typeof m.isContextManuallyEdited === 'boolean'
+                ? m.isContextManuallyEdited
+                : Boolean(prevModel?.isContextManuallyEdited),
             maxOutputTokens: m.maxOutputTokens ?? prevModel?.maxOutputTokens ?? Math.max(tmplModel?.maxOutputTokens ?? 0, inferred.maxOutputTokens),
             supportsVision: modalities.includes('image'),
             supportsVideo: modalities.includes('video'),
@@ -2362,6 +2583,86 @@ export class LiteAgentRuntime {
 
     return {
       provider: updatedEntry,
+      revision: updatedSnap.revision,
+      settings: updatedSnap.value,
+      providers: this.catalog.listConfigurableProviders(),
+      credentialsStatus: this.getCredentialsStatus(),
+    };
+  }
+
+  /**
+   * Round-37 Item 3: Quick-switch a model's active context window tier from the Model Selector flyout.
+   * - Clamps strictly within the model's real hardware/upstream ceiling (`maxContextWindow`)
+   * - Persists `contextWindow` + `maxContextWindow` + `isContextManuallyEdited: true`
+   * - Synchronizes live `tokenMeter` projection & compaction trigger context window immediately
+   */
+  setModelContextWindow(params: {
+    providerId: string;
+    modelId: string;
+    contextWindow: number;
+    sessionId?: string | null;
+  }) {
+    const snap = this.settingsScope.getSnapshot();
+    const list = snap.value.model.configuredProviders ?? [];
+    const provider = list.find((p) => p.id === params.providerId);
+    if (!provider) {
+      throw new Error(`Provider "${params.providerId}" not found`);
+    }
+    const targetModel = provider.models.find((m) => m.id === params.modelId);
+    if (!targetModel) {
+      throw new Error(`Model "${params.modelId}" not found in provider "${params.providerId}"`);
+    }
+
+    const inferred = inferMaxModelCapabilities(targetModel.id);
+    const ceiling =
+      typeof targetModel.maxContextWindow === 'number' && targetModel.maxContextWindow > 0
+        ? Math.max(targetModel.maxContextWindow, targetModel.contextWindow ?? 0)
+        : Math.max(targetModel.contextWindow ?? 0, inferred.contextWindow);
+    const requested = Math.round(Number(params.contextWindow));
+    if (!Number.isFinite(requested) || requested <= 0) {
+      throw new Error('Invalid contextWindow');
+    }
+    const clamped = Math.max(16_384, Math.min(ceiling, requested));
+
+    const nextProviders = list.map((p) => {
+      if (p.id !== params.providerId) return p;
+      return {
+        ...p,
+        models: p.models.map((m) =>
+          m.id === params.modelId
+            ? {
+                ...m,
+                contextWindow: clamped,
+                maxContextWindow: ceiling,
+                isContextManuallyEdited: true,
+              }
+            : m
+        ),
+      };
+    });
+
+    const updatedSnap = this.settingsScope.patch(snap.revision, {
+      model: {
+        ...snap.value.model,
+        configuredProviders: nextProviders,
+      },
+    });
+    this.syncConfiguredProvidersFromSettings(updatedSnap.value);
+
+    // Sync active session's tokenMeter projection immediately so progress ring & compaction ratio align
+    const isActiveModel =
+      updatedSnap.value.model.activeProviderId === params.providerId &&
+      updatedSnap.value.model.activeModelId === params.modelId;
+    if (params.sessionId && isActiveModel) {
+      this.projections.updateTokenMeterContextWindow(params.sessionId, clamped);
+    }
+
+    return {
+      providerId: params.providerId,
+      modelId: params.modelId,
+      contextWindow: clamped,
+      maxContextWindow: ceiling,
+      isContextManuallyEdited: true,
       revision: updatedSnap.revision,
       settings: updatedSnap.value,
       providers: this.catalog.listConfigurableProviders(),
@@ -2525,7 +2826,9 @@ export class LiteAgentRuntime {
     toolMode: ToolsPresentationMode,
     settings: LiteAgentSettings,
     reasoningEffort?: ReasoningEffort,
-    activeModel?: { providerId?: ProviderId; modelId?: string }
+    activeModel?: { providerId?: ProviderId; modelId?: string },
+    workspacePath?: string,
+    projectRules?: string | null
   ): string {
     const terminal = this.resolveActiveTerminal(settings);
     const codeModeSdk =
@@ -2539,18 +2842,23 @@ export class LiteAgentRuntime {
       resolvedProviderId && resolvedModelId
         ? this.catalog.getModel(resolvedProviderId, resolvedModelId)
         : undefined;
+    const resolvedContextWindow =
+      resolvedProviderId && resolvedModelId
+        ? this.llm.getContextWindow(resolvedProviderId, resolvedModelId)
+        : modelCfg?.contextWindow;
     return buildLiteAgentSystemPrompt({
       settings,
       toolMode,
       terminal,
+      workspacePath,
+      contextWindow: resolvedContextWindow,
+      projectRules,
       codeModeSdk,
       multiAgentEnabled: settings.model.multiAgentEnabled,
       reasoningEffort: reasoningEffort ?? settings.model.reasoningEffort,
       activeModelId: resolvedModelId,
       activeModelName: modelCfg?.name,
       activeProviderLabel: providerCfg?.label,
-      browserControlEnabled: this.browserBridge.isEnabled(),
-      browserControlConnected: this.browserBridge.isConnected(),
     }).fullPrompt;
   }
 
@@ -2807,18 +3115,14 @@ export class LiteAgentRuntime {
         }
       }
 
-      // Round-28 (OpenCode-inspired): Auto-reconcile any crash-orphaned tool/call before continuing
+      // Auto-reconcile any crash-orphaned tool/call before continuing
       this.store.reconcileOrphanToolCalls(sessionId);
 
-      // Round-28 (OpenCode-inspired): Hierarchical AGENTS.md / CLAUDE.md / .litecode/rules.md discovery
-      // Cached by SHA-256 per session so unchanged workspace rules never break prompt KV cache!
+      // Hierarchical AGENTS.md / .lite/rules/** / .litecode/rules.md discovery
+      // Mounted into the dynamic section of the System Prompt (session-level Prompt Cache)
       const discoveredInstructions = discoverWorkspaceInstructions(workspacePath);
-      if (
-        discoveredInstructions &&
-        this.sessionInstructionHashes.get(sessionId) !== discoveredInstructions.combinedHash
-      ) {
+      if (discoveredInstructions) {
         this.sessionInstructionHashes.set(sessionId, discoveredInstructions.combinedHash);
-        contextPrefix.push(discoveredInstructions.formattedBlock);
       }
 
       // Round-28: Capture pre-turn isolated Git-tree snapshot (bounded 500ms budget so T0->T1 stays fast)
@@ -2897,15 +3201,20 @@ export class LiteAgentRuntime {
             providerId,
             modelId,
             reasoningEffort,
-            systemPrompt: this.buildSystemPrompt(toolMode, settings, reasoningEffort, {
-              providerId,
-              modelId,
-            }),
+            systemPrompt: this.buildSystemPrompt(
+              toolMode,
+              settings,
+              reasoningEffort,
+              {
+                providerId,
+                modelId,
+              },
+              workspacePath,
+              discoveredInstructions?.formattedBlock ?? null
+            ),
+            projectRules: discoveredInstructions?.formattedBlock ?? null,
             workspacePath,
             toolMode,
-            toolMask: this.browserBridge.isEnabled()
-              ? undefined
-              : { deny: [...BROWSER_TOOL_NAMES] },
             turnPermissionAxes,
             terminalId: activeTerminal.id,
             executionTerminal: {
@@ -2915,7 +3224,7 @@ export class LiteAgentRuntime {
               syntaxHint: activeTerminal.syntaxHint,
             },
             maxParallelToolCalls: settings.compaction.maxParallelToolCalls,
-            // Round-16 Item 1: 0 = unlimited productive steps (no 30-min / 120-step cutoff)
+            // 0 = unlimited productive steps
             maxStepsPerTurn: 0,
             clientSentAtMs: turnSentAtMs,
             guards,
@@ -2933,7 +3242,6 @@ export class LiteAgentRuntime {
               capturePage: this.pageCaptureHandler
                 ? (req) => this.capturePageWithPersistence(req)
                 : undefined,
-              browserControl: this.browserBridge,
             },
           },
           controller.signal
@@ -2948,7 +3256,7 @@ export class LiteAgentRuntime {
             text: '',
             updatedAt: Date.now(),
           };
-          if (ev.type === 'step_start') {
+          if (ev.type === 'step_start' || ev.type === 'stream_tombstone') {
             this.flushCoalescedDeltas(sessionId);
             this.activeStreams.set(sessionId, {
               stepNumber: ev.step,
@@ -3092,114 +3400,6 @@ export class LiteAgentRuntime {
       }
     }
     return cap;
-  }
-
-  getBrowserBridgeStatus(): BrowserBridgeStatus {
-    return this.browserBridge.getStatus();
-  }
-
-  async setBrowserControlEnabled(
-    enabled: boolean,
-    portOverride?: number
-  ): Promise<{ status: BrowserBridgeStatus; settings: LiteAgentSettings; revision: number }> {
-    const snap = this.settingsScope.getSnapshot();
-    const cur = snap.value.tools?.browserControl;
-    const token =
-      cur?.authToken && cur.authToken.trim().length >= 16
-        ? cur.authToken.trim()
-        : this.browserBridge.getAuthToken();
-    const requestedPort =
-      typeof portOverride === 'number' && Number.isFinite(portOverride) && portOverride >= 0
-        ? Math.round(portOverride)
-        : cur?.port ?? this.browserBridge.getPort();
-
-    const status = await this.browserBridge.configure({
-      enabled,
-      port: requestedPort,
-      authToken: token,
-    });
-
-    const latestSnap = this.settingsScope.getSnapshot();
-    const updatedSnap = this.settingsScope.patch(latestSnap.revision, {
-      tools: {
-        ...(latestSnap.value.tools ?? { defaultTerminal: 'auto' }),
-        browserControl: {
-          enabled: status.enabled,
-          port: status.port,
-          authToken: status.authToken,
-        },
-      },
-    });
-    return {
-      status,
-      settings: updatedSnap.value,
-      revision: updatedSnap.revision,
-    };
-  }
-
-  prepareBrowserExtension(): { extensionDir: string; status: BrowserBridgeStatus } {
-    const extensionDir = this.browserBridge.prepareExtensionDir();
-    return { extensionDir, status: this.browserBridge.getStatus() };
-  }
-
-  async regenerateBrowserBridgeToken(): Promise<{
-    status: BrowserBridgeStatus;
-    settings: LiteAgentSettings;
-    revision: number;
-  }> {
-    const newToken = crypto.randomBytes(16).toString('hex');
-    const cur = this.browserBridge.getStatus();
-    const status = await this.browserBridge.configure({
-      enabled: cur.enabled,
-      port: cur.port,
-      authToken: newToken,
-    });
-    const snap = this.settingsScope.getSnapshot();
-    const updatedSnap = this.settingsScope.patch(snap.revision, {
-      tools: {
-        ...(snap.value.tools ?? { defaultTerminal: 'auto' }),
-        browserControl: {
-          enabled: status.enabled,
-          port: status.port,
-          authToken: status.authToken,
-        },
-      },
-    });
-    return {
-      status,
-      settings: updatedSnap.value,
-      revision: updatedSnap.revision,
-    };
-  }
-
-  private async persistBrowserScreenshot(
-    shot: BrowserScreenshotResult
-  ): Promise<BrowserScreenshotResult> {
-    if (!shot.ok || !shot.imageBase64 || shot.captureMediaUrl) {
-      return shot;
-    }
-    try {
-      const mimeType = shot.mimeType || 'image/jpeg';
-      const ext = mimeType.includes('png') ? '.png' : '.jpg';
-      const filename = `browser_capture_${Date.now().toString(36)}${ext}`;
-      const buf = Buffer.from(shot.imageBase64, 'base64');
-      const stored = this.attachments.put(buf, {
-        name: filename,
-        mimeType,
-        kind: 'image',
-        width: shot.width,
-        height: shot.height,
-      });
-      const fullPath = this.attachments.getFullPath(stored.id) ?? undefined;
-      return {
-        ...shot,
-        captureAttachmentId: stored.id,
-        captureMediaUrl: `${this.httpBaseUrl}/media/${encodeURIComponent(stored.id)}`,
-        captureLocalPath: fullPath,
-      };
-    } catch {
-      return shot;
-    }
   }
 
   async dispose(): Promise<void> {

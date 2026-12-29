@@ -38,7 +38,6 @@ export class HostRpcServer {
       port?: number;
       pageCaptureHandler?: (req: PageCaptureRequest) => Promise<PageCaptureResult>;
       videoDecoder?: OffscreenVideoDecoder;
-      browserExtensionSourceDir?: string;
       onWakeWindow?: () => void;
     } = {}
   ) {
@@ -47,7 +46,6 @@ export class HostRpcServer {
       new LiteAgentRuntime({
         pageCaptureHandler: options.pageCaptureHandler,
         videoDecoder: options.videoDecoder,
-        browserExtensionSourceDir: options.browserExtensionSourceDir,
       });
     this.host = options.host ?? '127.0.0.1';
     this.port = options.port ?? this.runtime.settingsScope.getSnapshot().value.developer.rpcPort ?? 17321;
@@ -326,6 +324,13 @@ export class HostRpcServer {
         return rt.addProvider(params as any);
       case 'providers.update':
         return rt.updateProvider(params as any);
+      case 'providers.setModelContextWindow':
+        return rt.setModelContextWindow({
+          providerId: String(params.providerId ?? ''),
+          modelId: String(params.modelId ?? ''),
+          contextWindow: Number(params.contextWindow ?? 0),
+          sessionId: typeof params.sessionId === 'string' ? params.sessionId : null,
+        });
       case 'providers.remove':
         return rt.removeProvider(String(params.providerId));
       case 'settings.patch':
@@ -363,23 +368,24 @@ export class HostRpcServer {
           sessionId: params.sessionId ?? null,
           workspacePath: params.workspacePath ?? null,
         });
+      case 'file.stat':
+        return rt.statFile({
+          filePath: String(params.filePath ?? ''),
+          sessionId: params.sessionId ?? null,
+          workspacePath: params.workspacePath ?? null,
+        });
       case 'file.revealInExplorer':
         return rt.revealInFileExplorer({
           filePath: String(params.filePath ?? ''),
           sessionId: params.sessionId ?? null,
           workspacePath: params.workspacePath ?? null,
         });
-      case 'browser.getStatus':
-        return rt.getBrowserBridgeStatus();
-      case 'browser.setEnabled':
-        return rt.setBrowserControlEnabled(
-          Boolean(params.enabled),
-          typeof params.port === 'number' ? params.port : undefined
-        );
-      case 'browser.prepareExtension':
-        return rt.prepareBrowserExtension();
-      case 'browser.regenerateToken':
-        return rt.regenerateBrowserBridgeToken();
+      case 'file.openExternal':
+        return rt.openFileExternal({
+          filePath: String(params.filePath ?? ''),
+          sessionId: params.sessionId ?? null,
+          workspacePath: params.workspacePath ?? null,
+        });
       default:
         throw new Error(`Unknown RPC method: ${method}`);
     }

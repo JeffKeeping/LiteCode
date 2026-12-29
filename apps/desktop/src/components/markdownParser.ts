@@ -269,6 +269,16 @@ function matchWinPathAt(text: string, pos: number): string | null {
   return null;
 }
 
+function isLikelyLocalLinkHref(href: string): boolean {
+  if (!href || href.length > 260) return false;
+  if (/[\s<>"]/.test(href)) return false;
+  if (/^(?:javascript|data|vbscript):/i.test(href)) return false;
+  if (href.startsWith('#')) return false;
+  const clean = href.replace(/#.*$/, '').replace(/\?.*$/, '');
+  if (!clean) return false;
+  return /\.[a-zA-Z0-9]{1,10}$/.test(clean);
+}
+
 /**
  * O(n) bounded inline Markdown tokenizer — immune to catastrophic backtracking (ReDoS)
  * on unclosed delimiters, nested markers, or streaming partial links.
@@ -370,18 +380,25 @@ export function tokenizeInlineMarkdown(text: string, depth = 0): InlineToken[] {
       continue;
     }
 
-    // 5. Link: [label](href)
+    // 5. Link: [label](href) — supports https://, http://, mailto:, file://, and local/relative file paths
     if (ch === 91 /* [ */) {
       const closeBracket = findBounded(text, '](', pos + 1, MAX_DELIM_SPAN);
       if (closeBracket > pos + 1) {
-        const label = text.slice(pos + 1, closeBracket);
-        if (!label.includes('\n') && !label.includes('[')) {
+        const rawLabel = text.slice(pos + 1, closeBracket);
+        if (!rawLabel.includes('\n') && !rawLabel.includes('[')) {
           const closeParen = findBounded(text, ')', closeBracket + 2, MAX_DELIM_SPAN);
           if (closeParen > closeBracket + 2) {
-            const href = text.slice(closeBracket + 2, closeParen);
-            if (/^(?:file:\/\/\/?|https?:\/\/)[^\s)]+$/.test(href)) {
+            const href = text.slice(closeBracket + 2, closeParen).trim();
+            if (
+              /^(?:file:\/\/\/?|https?:\/\/|mailto:)[^\s)]+$/i.test(href) ||
+              isLikelyLocalLinkHref(href)
+            ) {
+              const cleanLabel =
+                rawLabel.length >= 2 && rawLabel.startsWith('`') && rawLabel.endsWith('`')
+                  ? rawLabel.slice(1, -1)
+                  : rawLabel;
               flushPlain(pos);
-              tokens.push({ type: 'link', label, href });
+              tokens.push({ type: 'link', label: cleanLabel, href });
               pos = closeParen + 1;
               plainStart = pos;
               continue;

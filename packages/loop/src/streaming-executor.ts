@@ -17,17 +17,21 @@ interface SlotRecord {
   call: QueuedToolInvocation;
   concurrencySafe: boolean;
   started: boolean;
+  tombstoned: boolean;
   promise?: Promise<ToolExecutionOutcome>;
   outcome?: ToolExecutionOutcome;
 }
 
 /**
- * StreamingToolExecutor:
- * - Dispatches concurrency-safe read-only tools into a bounded parallel pool
- *   (default maxParallelToolCalls = 10, hot-adjustable) IMMEDIATELY as complete
- *   tool_use blocks stream in — without waiting for the entire model message to end.
- * - Inserts a strict serial barrier whenever a non-concurrency-safe/mutating tool arrives.
- * - Commits tool/result outcomes and additionalContexts in EXACT original model emission order.
+ * High-concurrency StreamingToolExecutor:
+ * - Pre-validates tool JSON Schema immediately upon arrival during SSE streaming.
+ * - Dispatches concurrency-safe read-only tools (`isConcurrencySafe(input) === true`)
+ *   into a bounded parallel pool immediately without waiting for the full LLM response.
+ * - Enforces an exclusive serial barrier whenever a mutating/stateful tool arrives:
+ *   drains all in-flight parallel reads before running exclusively, eliminating write races.
+ * - Supports mid-stream tombstone rollback (`tombstoneUndispatched` / `discardAll`) so
+ *   aborted or failed streams never leak orphaned outcomes into session logs or UI.
+ * - Commits tool outcomes in exact original model emission order with zero unhandled rejections.
  */
 export class StreamingToolExecutor {
   private maxParallelToolCalls: number;
@@ -38,6 +42,7 @@ export class StreamingToolExecutor {
   private readonly slots: SlotRecord[] = [];
   private activeCount = 0;
   private serialBarrierActive = false;
+  private discarded = false;
   private readonly onOutcomeReady?: (outcome: ToolExecutionOutcome) => void;
 
   constructor(options: {
@@ -62,13 +67,52 @@ export class StreamingToolExecutor {
   }
 
   enqueue(call: QueuedToolInvocation): void {
+    if (this.discarded) return;
     const tool = this.pipeline.registry.get(call.name);
+
+    // Pre-dispatch schema validation: fail fast without entering the concurrency barrier
+    if (tool) {
+      const check = tool.validateArgs(call.input);
+      if (!check.ok) {
+        const outcome: ToolExecutionOutcome = {
+          toolCallId: call.id,
+          toolName: call.name,
+          ok: false,
+          denied: false,
+          output: { error: check.error },
+          modelBlocks: [{ type: 'text', text: check.error }],
+          presentationMeta: { error: check.error },
+          callCard: { kind: 'generic', title: call.name },
+          resultCard: {
+            kind: 'generic',
+            title: call.name,
+            status: 'error',
+            summary: check.error,
+          },
+          additionalContexts: [],
+          durationMs: 0,
+          error: check.error,
+        };
+        this.slots.push({
+          index: this.slots.length,
+          call,
+          concurrencySafe: true,
+          started: true,
+          tombstoned: false,
+          outcome,
+        });
+        this.onOutcomeReady?.(outcome);
+        return;
+      }
+    }
+
     const safe = tool ? tool.isConcurrencySafe(call.input) : false;
     this.slots.push({
       index: this.slots.length,
       call,
       concurrencySafe: safe,
       started: false,
+      tombstoned: false,
     });
     this.pump();
   }
@@ -76,28 +120,54 @@ export class StreamingToolExecutor {
   getDispatchedIds(): Set<string> {
     const ids = new Set<string>();
     for (const s of this.slots) {
-      if (s.started) ids.add(s.call.id);
+      if (s.started && !s.tombstoned) ids.add(s.call.id);
     }
     return ids;
   }
 
   getUndispatchedCalls(): QueuedToolInvocation[] {
-    return this.slots.filter((s) => !s.started).map((s) => s.call);
+    return this.slots.filter((s) => !s.started || s.tombstoned).map((s) => s.call);
+  }
+
+  /**
+   * Marks all queued-but-unstarted tool slots as tombstoned so they will never dispatch
+   * after an abort or mid-stream fallback, returning the tombstoned calls for log pairing.
+   */
+  tombstoneUndispatched(): QueuedToolInvocation[] {
+    this.discarded = true;
+    const tombstoned: QueuedToolInvocation[] = [];
+    for (const s of this.slots) {
+      if (!s.started) {
+        s.tombstoned = true;
+        tombstoned.push(s.call);
+      }
+    }
+    return tombstoned;
+  }
+
+  /**
+   * Suppresses any future scheduling and late outcome callbacks for a discarded/rolled-back stream.
+   */
+  discardAll(): void {
+    this.discarded = true;
+    for (const s of this.slots) {
+      if (!s.started) s.tombstoned = true;
+    }
   }
 
   private pump(): void {
-    if (this.serialBarrierActive) return;
+    if (this.discarded || this.serialBarrierActive) return;
 
     for (const slot of this.slots) {
-      if (slot.started) continue;
+      if (slot.started || slot.tombstoned) continue;
 
       if (!slot.concurrencySafe) {
-        // Non-concurrency-safe tool requires a strict serial barrier: wait for pool to drain first
+        // Exclusive serial barrier: wait for all in-flight parallel read-only tools to drain
         if (this.activeCount === 0) {
           this.serialBarrierActive = true;
           this.launchSlot(slot, true);
         }
-        return; // Do not start anything queued after a serial barrier
+        return;
       }
 
       if (this.activeCount >= this.maxParallelToolCalls) {
@@ -111,6 +181,7 @@ export class StreamingToolExecutor {
     slot.started = true;
     this.activeCount += 1;
     const ctx = this.baseCtxFactory(slot.call);
+    const startedAt = Date.now();
 
     slot.promise = this.pipeline
       .execute({
@@ -120,9 +191,33 @@ export class StreamingToolExecutor {
         mode: this.mode,
         mask: this.mask,
       })
+      .catch((err): ToolExecutionOutcome => {
+        const msg = err instanceof Error ? err.message : String(err);
+        return {
+          toolCallId: slot.call.id,
+          toolName: slot.call.name,
+          ok: false,
+          denied: false,
+          output: { error: msg },
+          modelBlocks: [{ type: 'text', text: `Tool execution error: ${msg}` }],
+          presentationMeta: { error: msg },
+          callCard: { kind: 'generic', title: slot.call.name },
+          resultCard: {
+            kind: 'generic',
+            title: slot.call.name,
+            status: 'error',
+            summary: msg,
+          },
+          additionalContexts: [],
+          durationMs: Math.max(0, Date.now() - startedAt),
+          error: msg,
+        };
+      })
       .then((outcome) => {
         slot.outcome = outcome;
-        this.onOutcomeReady?.(outcome);
+        if (!this.discarded) {
+          this.onOutcomeReady?.(outcome);
+        }
         return outcome;
       })
       .finally(() => {
@@ -133,19 +228,21 @@ export class StreamingToolExecutor {
   }
 
   /**
-   * Waits for all queued tool calls to finish and returns outcomes in EXACT original model order.
+   * Waits for all non-tombstoned queued tool calls to finish and returns outcomes
+   * in exact original model emission order.
    */
   async finalizeInOrder(): Promise<ToolExecutionOutcome[]> {
-    // Keep pumping until every slot has been started & resolved
-    while (this.slots.some((s) => !s.outcome)) {
+    while (this.slots.some((s) => !s.tombstoned && !s.outcome)) {
       this.pump();
-      const pending = this.slots.filter((s) => s.promise && !s.outcome).map((s) => s.promise!);
+      const pending = this.slots
+        .filter((s) => !s.tombstoned && s.promise && !s.outcome)
+        .map((s) => s.promise!);
       if (pending.length === 0) break;
       await Promise.race(pending);
     }
     return this.slots
+      .filter((s) => !s.tombstoned && Boolean(s.outcome))
       .sort((a, b) => a.index - b.index)
-      .map((s) => s.outcome!)
-      .filter(Boolean);
+      .map((s) => s.outcome!);
   }
 }

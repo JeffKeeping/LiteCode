@@ -21,7 +21,7 @@ export function isBlobRef(val: unknown): val is BlobRef {
 }
 
 /**
- * Round-28 (OpenCode-inspired Content-Addressed BlobStore):
+ * Content-Addressed BlobStore:
  * Externalizes heavy strings (>8KB) and base64 image blobs out of JSONL session logs
  * into content-addressed files under `<dataDir>/blobs/<aa>/<sha256>`.
  * Keeps JSONL logs tiny (<1MB), eliminates duplicate storage, and hydrates transparently on demand.

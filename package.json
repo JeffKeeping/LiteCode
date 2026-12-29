@@ -8,11 +8,13 @@
     "build": "pnpm -r --filter \"./packages/*\" build && pnpm --filter @lite-agent/desktop build",
     "build:packages": "pnpm -r --filter \"./packages/*\" build",
     "typecheck": "pnpm -r typecheck",
-    "test": "pnpm build:packages && node --test tests/*.test.mjs",
+    "test": "node --test tests/*.test.mjs",
+    "verify:fast": "pnpm build:packages && pnpm typecheck && node --test tests/*.test.mjs && pnpm --filter @lite-agent/desktop build",
+    "verify:release": "pnpm build && pnpm typecheck && node --test tests/*.test.mjs && pnpm --filter @lite-agent/desktop pack:win && powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-release.ps1",
     "dev:host": "pnpm --filter @lite-agent/host-rpc dev",
     "dev:ui": "pnpm --filter @lite-agent/desktop dev",
     "dev": "node scripts/dev.mjs",
-    "start": "pnpm --filter @lite-agent/desktop start:electron",
+    "start:electron": "pnpm --filter @lite-agent/desktop start:electron",
     "dist:win": "pnpm build:packages && pnpm --filter @lite-agent/desktop pack:win"
   },
   "devDependencies": {

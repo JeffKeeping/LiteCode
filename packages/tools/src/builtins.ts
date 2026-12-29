@@ -1,8 +1,42 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { executeInOsSandbox } from '@lite-agent/sandbox';
+import { executeInOsSandbox, resolveTerminalSelection } from '@lite-agent/sandbox';
+
+function globPatternToRegex(pattern: string): RegExp {
+  const normalized = pattern.replace(/\\/g, '/').replace(/^\.\//, '');
+  let re = '^';
+  let i = 0;
+  while (i < normalized.length) {
+    const ch = normalized[i]!;
+    if (ch === '*') {
+      if (normalized[i + 1] === '*') {
+        if (normalized[i + 2] === '/') {
+          re += '(?:.*/)?';
+          i += 3;
+        } else {
+          re += '.*';
+          i += 2;
+        }
+      } else {
+        re += '[^/]*';
+        i += 1;
+      }
+    } else if (ch === '?') {
+      re += '[^/]';
+      i += 1;
+    } else if (/[.+^${}()|[\]\\]/.test(ch)) {
+      re += `\\${ch}`;
+      i += 1;
+    } else {
+      re += ch;
+      i += 1;
+    }
+  }
+  re += '$';
+  return new RegExp(re, process.platform === 'win32' ? 'i' : '');
+}
 
 const execFileAsync = promisify(execFile);
 let cachedRipgrepPath: string | null | undefined = undefined;
@@ -86,20 +120,31 @@ async function searchWithRipgrep(
 }
 import { classifyFileExtension, parseAnyDocumentOrMedia } from './document-parser.js';
 import { buildTool } from './factory.js';
-import { createBrowserTools } from './browser-tools.js';
 import type { BuiltTool } from './types.js';
 
 function resolvePathInWorkspace(rawPath: string, workspacePath: string): string {
   return path.isAbsolute(rawPath) ? path.resolve(rawPath) : path.resolve(workspacePath, rawPath);
 }
 
+const MAX_DIFF_SNAPSHOT_CHARS = 2_000_000;
+
+function normalizeLineEndings(raw: string): string {
+  if (!raw) return '';
+  return raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+}
+
+/**
+ * Exact CRLF-normalized Myers O((N+M)*D) line diff counter matching DiffInspectorDrawer
+ * 1-for-1 (Single Source of Truth so timeline `+X -Y` always matches the Diff drawer).
+ */
 function computeLineDiffStats(before: string, after: string): { addedLines: number; removedLines: number } {
-  const a = before === '' ? [] : before.split(/\r?\n/);
-  const b = after === '' ? [] : after.split(/\r?\n/);
+  const normBefore = normalizeLineEndings(before);
+  const normAfter = normalizeLineEndings(after);
+  const a = normBefore === '' ? [] : normBefore.split('\n');
+  const b = normAfter === '' ? [] : normAfter.split('\n');
   if (a.length === 0) return { addedLines: b.length, removedLines: 0 };
   if (b.length === 0) return { addedLines: 0, removedLines: a.length };
 
-  // Fast trim common prefix & suffix, then LCS on small slice or multiset fallback for large files
   let start = 0;
   while (start < a.length && start < b.length && a[start] === b[start]) start++;
   let endA = a.length - 1;
@@ -111,23 +156,33 @@ function computeLineDiffStats(before: string, after: string): { addedLines: numb
   const midA = a.slice(start, endA + 1);
   const midB = b.slice(start, endB + 1);
   if (midA.length === 0 && midB.length === 0) return { addedLines: 0, removedLines: 0 };
+  if (midA.length === 0) return { addedLines: midB.length, removedLines: 0 };
+  if (midB.length === 0) return { addedLines: 0, removedLines: midA.length };
 
-  if (midA.length * midB.length <= 250_000) {
-    const m = midA.length;
-    const n = midB.length;
-    let prev = new Uint32Array(n + 1);
-    let curr = new Uint32Array(n + 1);
-    for (let i = 1; i <= m; i++) {
-      for (let j = 1; j <= n; j++) {
-        curr[j] = midA[i - 1] === midB[j - 1] ? prev[j - 1]! + 1 : Math.max(prev[j]!, curr[j - 1]!);
+  const n = midA.length;
+  const m = midB.length;
+  const maxD = Math.min(n + m, 3000);
+  const vOffset = maxD;
+  const v = new Int32Array(2 * maxD + 1);
+  for (let d = 0; d <= maxD; d++) {
+    for (let k = -d; k <= d; k += 2) {
+      const kIdx = k + vOffset;
+      let x =
+        k === -d || (k !== d && v[kIdx - 1]! < v[kIdx + 1]!)
+          ? v[kIdx + 1]!
+          : v[kIdx - 1]! + 1;
+      let y = x - k;
+      while (x < n && y < m && midA[x] === midB[y]) {
+        x++;
+        y++;
       }
-      const tmp = prev;
-      prev = curr;
-      curr = tmp;
-      curr.fill(0);
+      v[kIdx] = x;
+      if (x >= n && y >= m) {
+        const addedLines = Math.round((d + (m - n)) / 2);
+        const removedLines = Math.round((d - (m - n)) / 2);
+        return { addedLines: Math.max(0, addedLines), removedLines: Math.max(0, removedLines) };
+      }
     }
-    const lcs = prev[n]!;
-    return { addedLines: n - lcs, removedLines: m - lcs };
   }
 
   const freq = new Map<string, number>();
@@ -358,6 +413,82 @@ export function createBuiltinTools(options: CreateBuiltinToolsOptions = {}): Bui
     },
   });
 
+  const globFilesTool = buildTool({
+    name: 'glob_files',
+    description:
+      'Find workspace files matching a glob pattern (e.g. "**/*.ts", "src/**/*.tsx", "*.json"), recursively skipping node_modules and .git.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        pattern: { type: 'string', description: 'Glob pattern relative to search root (e.g. "**/*.ts")' },
+        path: { type: 'string', description: 'Optional subdirectory root (default ".")' },
+      },
+      required: ['pattern'],
+    },
+    outputSchema: { type: 'object' },
+    isReadOnly: () => true,
+    isConcurrencySafe: () => true,
+    isDestructive: () => false,
+    allowRemote: false,
+    timeoutMs: 15_000,
+    async execute(args, ctx) {
+      const root = resolvePathInWorkspace(String(args.path ?? '.'), ctx.workspacePath);
+      const pattern = String(args.pattern).trim();
+      const matcher = globPatternToRegex(pattern);
+      const hasSlash = pattern.includes('/') || pattern.includes('\\');
+      const matches: string[] = [];
+      const MAX_GLOB_MATCHES = 200;
+
+      const walk = (dir: string, depth: number) => {
+        if (depth > 10 || matches.length >= MAX_GLOB_MATCHES) return;
+        let entries: fs.Dirent[];
+        try {
+          entries = fs.readdirSync(dir, { withFileTypes: true });
+        } catch {
+          return;
+        }
+        for (const e of entries) {
+          if (matches.length >= MAX_GLOB_MATCHES) break;
+          if (e.name === 'node_modules' || e.name === '.git' || e.name === 'dist' || e.name === 'release') continue;
+          const full = path.join(dir, e.name);
+          if (e.isDirectory()) {
+            walk(full, depth + 1);
+          } else if (e.isFile()) {
+            const relFromRoot = path.relative(root, full).replace(/\\/g, '/');
+            if (matcher.test(relFromRoot) || (!hasSlash && matcher.test(e.name))) {
+              matches.push(path.relative(ctx.workspacePath, full).replace(/\\/g, '/') || e.name);
+            }
+          }
+        }
+      };
+
+      walk(root, 0);
+      matches.sort((a, b) => a.localeCompare(b));
+      return { pattern, root, matches };
+    },
+    renderForModel(_args, out: any) {
+      const files = (out.matches ?? []) as string[];
+      if (files.length === 0) {
+        return [{ type: 'text', text: `No files matched pattern "${out.pattern}".` }];
+      }
+      return [{ type: 'text', text: `Found ${files.length} files matching "${out.pattern}":\n${files.join('\n')}` }];
+    },
+    presentCall(args) {
+      return { kind: 'search', title: '匹配文件', query: String(args.pattern ?? ''), path: String(args.path ?? '.') };
+    },
+    presentResult(_args, meta: any) {
+      const files = (meta.matches ?? []) as string[];
+      return {
+        kind: 'search',
+        title: `匹配 "${meta.pattern}"`,
+        status: 'ok',
+        path: String(meta.root ?? ''),
+        summary: `${files.length} 个文件`,
+        matches: files.slice(0, 40).map((f) => ({ path: f, preview: f })),
+      };
+    },
+  });
+
   const searchFilesTool = buildTool({
     name: 'search_files',
     description: 'Search text across workspace files (recursively skips node_modules and .git).',
@@ -379,7 +510,7 @@ export function createBuiltinTools(options: CreateBuiltinToolsOptions = {}): Bui
       const root = resolvePathInWorkspace(String(args.path ?? '.'), ctx.workspacePath);
       const query = String(args.query);
 
-      // Round-28 (OpenCode-inspired): Prefer native `ripgrep` (<30ms across large repos) with zero-friction JS fallback
+      // Prefer native `ripgrep` (<30ms across large repos) with zero-friction JS fallback
       const rgBin = await resolveRipgrepBinary();
       if (rgBin) {
         const rgMatches = await searchWithRipgrep(rgBin, query, root, ctx.workspacePath, 60);
@@ -509,13 +640,15 @@ export function createBuiltinTools(options: CreateBuiltinToolsOptions = {}): Bui
       });
       ctx.kernel.emit('file/changed', { sessionId: ctx.sessionId, path: fullPath });
 
-      const diffStats = computeLineDiffStats(before, after);
+      const normBefore = normalizeLineEndings(before);
+      const normAfter = normalizeLineEndings(after);
+      const diffStats = computeLineDiffStats(normBefore, normAfter);
       return {
         path: fullPath,
         created: !existedBefore,
         bytesWritten: Buffer.byteLength(after, 'utf8'),
-        before: before.slice(0, 120_000),
-        after: after.slice(0, 120_000),
+        before: normBefore.length <= MAX_DIFF_SNAPSHOT_CHARS ? normBefore : normBefore.slice(0, MAX_DIFF_SNAPSHOT_CHARS),
+        after: normAfter.length <= MAX_DIFF_SNAPSHOT_CHARS ? normAfter : normAfter.slice(0, MAX_DIFF_SNAPSHOT_CHARS),
         addedLines: diffStats.addedLines,
         removedLines: diffStats.removedLines,
       };
@@ -574,10 +707,21 @@ export function createBuiltinTools(options: CreateBuiltinToolsOptions = {}): Bui
       const before = fs.readFileSync(fullPath, 'utf8');
       const target = String(args.target);
       const replacement = String(args.replacement);
-      if (!before.includes(target)) {
-        throw new Error(`Target snippet not found in "${fullPath}"`);
+      let after: string;
+      if (before.includes(target)) {
+        after = before.replace(target, replacement);
+      } else {
+        // CRLF-tolerant match on Windows: normalize line endings while preserving original EOL style
+        const normBefore = normalizeLineEndings(before);
+        const normTarget = normalizeLineEndings(target);
+        if (!normBefore.includes(normTarget)) {
+          throw new Error(`Target snippet not found in "${fullPath}"`);
+        }
+        const usesCrlf = /\r\n/.test(before);
+        const normReplacement = normalizeLineEndings(replacement);
+        const normAfter = normBefore.replace(normTarget, normReplacement);
+        after = usesCrlf ? normAfter.replace(/\n/g, '\r\n') : normAfter;
       }
-      const after = before.replace(target, replacement);
       const tmp = `${fullPath}.${process.pid}.tmp`;
       fs.writeFileSync(tmp, after, 'utf8');
       fs.renameSync(tmp, fullPath);
@@ -597,11 +741,13 @@ export function createBuiltinTools(options: CreateBuiltinToolsOptions = {}): Bui
       });
       ctx.kernel.emit('file/changed', { sessionId: ctx.sessionId, path: fullPath });
 
-      const diffStats = computeLineDiffStats(target, replacement);
+      const normBefore = normalizeLineEndings(before);
+      const normAfter = normalizeLineEndings(after);
+      const diffStats = computeLineDiffStats(normBefore, normAfter);
       return {
         path: fullPath,
-        before: before.slice(0, 120_000),
-        after: after.slice(0, 120_000),
+        before: normBefore.length <= MAX_DIFF_SNAPSHOT_CHARS ? normBefore : normBefore.slice(0, MAX_DIFF_SNAPSHOT_CHARS),
+        after: normAfter.length <= MAX_DIFF_SNAPSHOT_CHARS ? normAfter : normAfter.slice(0, MAX_DIFF_SNAPSHOT_CHARS),
         addedLines: diffStats.addedLines,
         removedLines: diffStats.removedLines,
       };
@@ -629,11 +775,16 @@ export function createBuiltinTools(options: CreateBuiltinToolsOptions = {}): Bui
 
   const runShellTool = buildTool({
     name: 'run_shell',
-    description: 'Execute a shell command inside the OS-level sandbox.',
+    description:
+      'Execute a shell command inside the OS-level sandbox. Set `background: true` for long-running dev servers or watchers.',
     inputSchema: {
       type: 'object',
       properties: {
         command: { type: 'string', description: 'Shell command to execute' },
+        background: {
+          type: 'boolean',
+          description: 'When true, starts the process in the background and returns its PID and log file path immediately',
+        },
         sandbox_permissions: {
           type: 'string',
           enum: ['read-only', 'workspace-write', 'danger-full-access'],
@@ -650,8 +801,81 @@ export function createBuiltinTools(options: CreateBuiltinToolsOptions = {}): Bui
     allowRemote: false,
     timeoutMs: 60_000,
     async execute(args, ctx) {
+      const command = String(args.command);
+      if (args.background === true) {
+        fs.mkdirSync(ctx.sessionTempDir, { recursive: true });
+        const selectedTerminal = resolveTerminalSelection(ctx.terminalId);
+        const logPath = path.join(ctx.sessionTempDir, `bg_${Date.now().toString(36)}.log`);
+        const outFd = fs.openSync(logPath, 'a');
+        let bin = selectedTerminal.executable;
+        let spawnArgs: string[];
+        if (process.platform === 'win32') {
+          if (selectedTerminal.kind === 'cmd') {
+            spawnArgs = ['/d', '/s', '/c', command];
+          } else if (selectedTerminal.kind === 'git-bash') {
+            spawnArgs = ['-lc', command];
+          } else {
+            const safeCwd = ctx.workspacePath.replace(/'/g, "''");
+            spawnArgs = [
+              '-NoProfile',
+              '-NonInteractive',
+              '-Command',
+              `[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Set-Location -LiteralPath '${safeCwd}'; ${command}`,
+            ];
+          }
+        } else {
+          spawnArgs = ['-c', command];
+        }
+        const child = spawn(bin, spawnArgs, {
+          cwd: ctx.workspacePath,
+          env: ctx.env,
+          windowsHide: true,
+          detached: true,
+          stdio: ['ignore', outFd, outFd],
+        });
+        fs.closeSync(outFd);
+        child.unref();
+
+        // Automatically terminate background child process tree when runtime disposes
+        if (child.pid) {
+          const pid = child.pid;
+          ctx.kernel.onDispose(() => {
+            try {
+              if (process.platform === 'win32') {
+                spawn('taskkill', ['/PID', String(pid), '/T', '/F'], {
+                  stdio: 'ignore',
+                  windowsHide: true,
+                  detached: true,
+                }).unref();
+              } else {
+                process.kill(-pid, 'SIGTERM');
+              }
+            } catch {
+              // already exited
+            }
+          });
+        }
+
+        await new Promise((r) => setTimeout(r, 350));
+        const preview = fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf8').slice(0, 2000) : '';
+        return {
+          command,
+          background: true,
+          pid: child.pid ?? 0,
+          logPath,
+          exitCode: 0,
+          stdout: `Background process started (pid=${child.pid ?? 'unknown'}, log=${logPath}).${preview ? `\n${preview}` : ''}`,
+          stderr: '',
+          timedOut: false,
+          mechanism: 'background',
+          terminalId: selectedTerminal.id,
+          terminalLabel: selectedTerminal.label,
+          cwdLabel: path.basename(ctx.workspacePath) || ctx.workspacePath,
+        };
+      }
+
       const res = await executeInOsSandbox({
-        command: String(args.command),
+        command,
         cwd: ctx.workspacePath,
         workspacePath: ctx.workspacePath,
         sessionTempDir: ctx.sessionTempDir,
@@ -662,7 +886,7 @@ export function createBuiltinTools(options: CreateBuiltinToolsOptions = {}): Bui
         signal: ctx.signal,
       });
       return {
-        command: String(args.command),
+        command,
         exitCode: res.exitCode,
         stdout: res.stdout,
         stderr: res.stderr,
@@ -1100,6 +1324,7 @@ export function createBuiltinTools(options: CreateBuiltinToolsOptions = {}): Bui
   return [
     readFileTool,
     listDirTool,
+    globFilesTool,
     searchFilesTool,
     writeFileTool,
     editFileTool,
@@ -1108,6 +1333,5 @@ export function createBuiltinTools(options: CreateBuiltinToolsOptions = {}): Bui
     previewPageCaptureTool,
     todoWriteTool,
     exitPlanModeTool,
-    ...createBrowserTools(),
   ];
 }

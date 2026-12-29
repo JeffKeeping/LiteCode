@@ -482,6 +482,19 @@ export async function executeInOsSandbox(
   const maxOutputBytes = options.maxOutputBytes ?? 512 * 1024;
   const selectedTerminal = options.terminal ?? resolveTerminalSelection(options.terminalId);
 
+  if (options.signal?.aborted) {
+    return {
+      exitCode: 130,
+      stdout: '',
+      stderr: '[sandbox-aborted] Command aborted before launch.',
+      timedOut: false,
+      mechanism: caps.mechanism,
+      truncated: false,
+      terminalId: selectedTerminal.id,
+      terminalLabel: selectedTerminal.label,
+    };
+  }
+
   // Enforce clean env with session-scoped temp paths (credentials already stripped by caller)
   const sandboxEnv: Record<string, string> = {
     ...options.env,
@@ -514,7 +527,7 @@ export async function executeInOsSandbox(
       bin = selectedTerminal.executable;
       args = ['-lc', options.command];
     } else {
-      const psPrefix = `$ErrorActionPreference='Continue'; Set-Location -LiteralPath '${escapePs(options.cwd)}'; `;
+      const psPrefix = `[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $OutputEncoding=[System.Text.Encoding]::UTF8; $ErrorActionPreference='Continue'; Set-Location -LiteralPath '${escapePs(options.cwd)}'; `;
       bin = selectedTerminal.executable;
       args = ['-NoProfile', '-NonInteractive', '-Command', `${psPrefix}${options.command}`];
     }
@@ -578,11 +591,12 @@ export async function executeInOsSandbox(
       if (child.pid) {
         if (process.platform === 'win32') {
           try {
-            execFileSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+            const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
               stdio: 'ignore',
               windowsHide: true,
-              timeout: 3000,
+              detached: true,
             });
+            killer.unref();
           } catch {
             // process may have already exited
           }

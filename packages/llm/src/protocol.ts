@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 
-export const LITE_CODE_APP_VERSION = '0.4.6';
+export const LITE_CODE_APP_VERSION = '0.5.1';
 
 /**
  * Round-30 P0: Explicit client User-Agent header so requests to OpenCode Go and other

@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   AlertCircle,
   ArrowUp,
@@ -29,11 +30,22 @@ import { useActivePopover, usePresence } from './Presence';
 import { BrandShieldFullIcon, BrandShieldReviewIcon } from './BrandIcons';
 import type { LightboxMediaItem } from './MediaLightbox';
 import type { DiffLineComment } from './DiffInspectorDrawer';
+import {
+  computeClampedPopoverPosition,
+  resolveCanvasBoundaryLeft,
+  type ClampedPopoverPosition,
+} from '../utils/popoverPosition';
 
 export interface ComposerDraftOverride {
   seq: number;
   text: string;
   attachments?: AttachmentMeta[];
+}
+
+export interface ComposerInjectedContext {
+  seq: number;
+  attachments?: AttachmentMeta[];
+  fallbackRefText?: string;
 }
 
 interface PromptComposerProps {
@@ -45,6 +57,8 @@ interface PromptComposerProps {
   todos?: TodoItem[];
   draftOverride?: ComposerDraftOverride | null;
   onConsumeDraftOverride?: () => void;
+  injectedContext?: ComposerInjectedContext | null;
+  onConsumeInjectedContext?: () => void;
   providers: ProviderRouteConfig[];
   activeProviderId: ProviderId | null;
   activeModelId: string | null;
@@ -65,6 +79,7 @@ interface PromptComposerProps {
   onSelectPermissionPreset: (preset: 'strict' | 'review' | 'full') => void;
   onSelectModel: (providerId: ProviderId, modelId: string, nextEffort: ReasoningEffort) => void;
   onSelectEffort: (effort: ReasoningEffort) => void;
+  onSelectContextWindow: (providerId: ProviderId, modelId: string, contextWindow: number) => void;
   onScanProvider: (providerId: ProviderId) => Promise<void>;
   onOpenModelSettings: () => void;
 }
@@ -116,8 +131,8 @@ function createInlineDocTokenNode(att: AttachmentMeta): HTMLSpanElement {
   const span = document.createElement('span');
   span.className = 'inline-doc-token';
   span.contentEditable = 'false';
+  span.draggable = true;
   span.setAttribute('data-doc-id', att.id);
-  span.setAttribute('title', att.localPath || att.name);
 
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
   svg.setAttribute('class', 'inline-doc-token-icon');
@@ -136,8 +151,17 @@ function createInlineDocTokenNode(att: AttachmentMeta): HTMLSpanElement {
   nameSpan.className = 'inline-doc-token-name';
   nameSpan.textContent = att.name;
 
+  const removeBtn = document.createElement('button');
+  removeBtn.type = 'button';
+  removeBtn.className = 'inline-doc-token-remove';
+  removeBtn.tabIndex = -1;
+  removeBtn.setAttribute('data-doc-remove', att.id);
+  removeBtn.setAttribute('aria-label', `Remove ${att.name}`);
+  removeBtn.textContent = '×';
+
   span.appendChild(svg);
   span.appendChild(nameSpan);
+  span.appendChild(removeBtn);
   return span;
 }
 
@@ -158,6 +182,8 @@ export const PromptComposer: React.FC<PromptComposerProps> = React.memo(({
   todos,
   draftOverride,
   onConsumeDraftOverride,
+  injectedContext,
+  onConsumeInjectedContext,
   providers,
   activeProviderId,
   activeModelId,
@@ -178,6 +204,7 @@ export const PromptComposer: React.FC<PromptComposerProps> = React.memo(({
   onSelectPermissionPreset,
   onSelectModel,
   onSelectEffort,
+  onSelectContextWindow,
   onScanProvider,
   onOpenModelSettings,
 }) => {
@@ -190,10 +217,18 @@ export const PromptComposer: React.FC<PromptComposerProps> = React.memo(({
   const permPresence = usePresence(permMenuOpen, 130);
   const [dragActive, setDragActive] = useState(false);
   const permRef = useRef<HTMLDivElement>(null);
+  const permPopoverRef = useRef<HTMLDivElement>(null);
+  const [permPopoverPos, setPermPopoverPos] = useState<ClampedPopoverPosition | null>(null);
   const editorRef = useRef<HTMLDivElement>(null);
+  const editorWrapRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const docMapRef = useRef<Map<string, AttachmentMeta>>(new Map());
   const savedRangeRef = useRef<Range | null>(null);
+  const draggingDocIdRef = useRef<string | null>(null);
+  const pendingDropRangeRef = useRef<Range | null>(null);
+  const [dropCaretPos, setDropCaretPos] = useState<{ left: number; top: number; height: number } | null>(null);
+  const draggingMediaIdRef = useRef<string | null>(null);
+  const [mediaDropTarget, setMediaDropTarget] = useState<{ id: string; side: 'before' | 'after' } | null>(null);
 
   const saveSelectionRange = useCallback(() => {
     const editor = editorRef.current;
@@ -233,6 +268,225 @@ export const PromptComposer: React.FC<PromptComposerProps> = React.memo(({
     }
     setHasEditorContent(hasText || hasDocs);
   }, []);
+
+  const removeDocTokenNode = useCallback(
+    (tokenEl: HTMLElement) => {
+      const nextSib = tokenEl.nextSibling;
+      if (nextSib && nextSib.nodeType === Node.TEXT_NODE) {
+        const txt = nextSib.textContent ?? '';
+        if (txt === '\u00A0' || txt === ' ') {
+          nextSib.parentNode?.removeChild(nextSib);
+        } else if (txt.startsWith('\u00A0')) {
+          nextSib.textContent = txt.slice(1);
+        }
+      }
+      tokenEl.remove();
+      syncEditorState();
+      editorRef.current?.focus();
+      saveSelectionRange();
+    },
+    [saveSelectionRange, syncEditorState]
+  );
+
+  const clearDocDragUi = useCallback(() => {
+    const editor = editorRef.current;
+    if (editor) {
+      editor.querySelectorAll('.inline-doc-token.dragging').forEach((el) => {
+        el.classList.remove('dragging');
+      });
+    }
+    draggingDocIdRef.current = null;
+    pendingDropRangeRef.current = null;
+    setDropCaretPos(null);
+  }, []);
+
+  const resolveEditorDropPosition = useCallback(
+    (clientX: number, clientY: number): { range: Range; caret: { left: number; top: number; height: number } } | null => {
+      const editor = editorRef.current;
+      const wrap = editorWrapRef.current;
+      if (!editor || !wrap) return null;
+      const wrapRect = wrap.getBoundingClientRect();
+
+      // 1) Check direct hit / horizontal proximity to any inline file chip first for crisp chip-to-chip reorder
+      const chips = Array.from(editor.querySelectorAll<HTMLElement>('.inline-doc-token[data-doc-id]'));
+      for (const chip of chips) {
+        const rect = chip.getBoundingClientRect();
+        if (clientY >= rect.top - 6 && clientY <= rect.bottom + 6 && clientX >= rect.left - 8 && clientX <= rect.right + 8) {
+          const range = document.createRange();
+          const placeBefore = clientX < rect.left + rect.width / 2;
+          if (placeBefore) {
+            range.setStartBefore(chip);
+          } else {
+            const nextSib = chip.nextSibling;
+            if (
+              nextSib &&
+              nextSib.nodeType === Node.TEXT_NODE &&
+              (nextSib.textContent === '\u00A0' || nextSib.textContent === ' ')
+            ) {
+              range.setStartAfter(nextSib);
+            } else {
+              range.setStartAfter(chip);
+            }
+          }
+          range.collapse(true);
+          return {
+            range,
+            caret: {
+              left: (placeBefore ? rect.left - 2 : rect.right + 2) - wrapRect.left,
+              top: rect.top - wrapRect.top,
+              height: Math.max(18, rect.height),
+            },
+          };
+        }
+      }
+
+      // 2) Fallback to exact text caret inside contentEditable using caretRangeFromPoint
+      let range: Range | null = null;
+      const docAny = document as Document & {
+        caretRangeFromPoint?: (x: number, y: number) => Range | null;
+      };
+      if (typeof docAny.caretRangeFromPoint === 'function') {
+        const hit = docAny.caretRangeFromPoint(clientX, clientY);
+        if (hit && editor.contains(hit.startContainer)) {
+          const insideChip = (
+            hit.startContainer.nodeType === Node.ELEMENT_NODE
+              ? (hit.startContainer as HTMLElement)
+              : hit.startContainer.parentElement
+          )?.closest<HTMLElement>('.inline-doc-token');
+          if (insideChip) {
+            const rect = insideChip.getBoundingClientRect();
+            const placeBefore = clientX < rect.left + rect.width / 2;
+            const snapped = document.createRange();
+            if (placeBefore) snapped.setStartBefore(insideChip);
+            else snapped.setStartAfter(insideChip);
+            snapped.collapse(true);
+            return {
+              range: snapped,
+              caret: {
+                left: (placeBefore ? rect.left - 2 : rect.right + 2) - wrapRect.left,
+                top: rect.top - wrapRect.top,
+                height: Math.max(18, rect.height),
+              },
+            };
+          }
+          range = hit;
+        }
+      }
+
+      if (!range) {
+        range = document.createRange();
+        range.selectNodeContents(editor);
+        range.collapse(false);
+      }
+
+      const rects = range.getClientRects();
+      const firstRect = rects.length > 0 ? rects[0]! : null;
+      if (firstRect && firstRect.height > 0) {
+        return {
+          range,
+          caret: {
+            left: firstRect.left - wrapRect.left,
+            top: firstRect.top - wrapRect.top,
+            height: Math.max(18, firstRect.height),
+          },
+        };
+      }
+      const editorRect = editor.getBoundingClientRect();
+      return {
+        range,
+        caret: {
+          left: Math.max(4, Math.min(editorRect.width - 6, clientX - wrapRect.left)),
+          top: Math.max(2, Math.min(editorRect.height - 20, clientY - wrapRect.top - 9)),
+          height: 20,
+        },
+      };
+    },
+    []
+  );
+
+  const handleEditorDragStart = (e: React.DragEvent<HTMLDivElement>) => {
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('[data-doc-remove]')) {
+      e.preventDefault();
+      return;
+    }
+    const tokenEl = target?.closest<HTMLElement>('.inline-doc-token[data-doc-id]');
+    if (!tokenEl) return;
+    const docId = tokenEl.getAttribute('data-doc-id');
+    if (!docId) return;
+    draggingDocIdRef.current = docId;
+    e.dataTransfer.effectAllowed = 'move';
+    e.dataTransfer.setData('application/x-litecode-doc-id', docId);
+    e.dataTransfer.setData('text/plain', docMapRef.current.get(docId)?.name ?? '');
+    requestAnimationFrame(() => tokenEl.classList.add('dragging'));
+  };
+
+  const handleEditorDragOver = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!draggingDocIdRef.current) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.dataTransfer.dropEffect = 'move';
+    const resolved = resolveEditorDropPosition(e.clientX, e.clientY);
+    if (resolved) {
+      pendingDropRangeRef.current = resolved.range;
+      setDropCaretPos(resolved.caret);
+    }
+  };
+
+  const handleEditorDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    const draggedId =
+      draggingDocIdRef.current || e.dataTransfer.getData('application/x-litecode-doc-id');
+    if (!draggedId) return;
+    e.preventDefault();
+    e.stopPropagation();
+
+    const editor = editorRef.current;
+    const tokenEl = editor?.querySelector<HTMLElement>(
+      `.inline-doc-token[data-doc-id="${CSS.escape(draggedId)}"]`
+    );
+    const resolved = resolveEditorDropPosition(e.clientX, e.clientY);
+    const dropRange = resolved?.range ?? pendingDropRangeRef.current;
+
+    if (editor && tokenEl && dropRange && editor.contains(dropRange.startContainer)) {
+      // Place temporary anchor comment before removing token so DOM offsets stay 100% stable
+      const anchor = document.createComment('litecode-doc-drop');
+      const r = dropRange.cloneRange();
+      r.collapse(true);
+      r.insertNode(anchor);
+
+      // Detach trailing spacer tied to the moved chip
+      const oldNext = tokenEl.nextSibling;
+      if (oldNext && oldNext.nodeType === Node.TEXT_NODE) {
+        const txt = oldNext.textContent ?? '';
+        if (txt === '\u00A0' || txt === ' ') {
+          oldNext.parentNode?.removeChild(oldNext);
+        } else if (txt.startsWith('\u00A0')) {
+          oldNext.textContent = txt.slice(1);
+        }
+      }
+
+      if (anchor.parentNode) {
+        const spacer = document.createTextNode('\u00A0');
+        anchor.parentNode.insertBefore(tokenEl, anchor);
+        anchor.parentNode.insertBefore(spacer, anchor);
+        anchor.parentNode.removeChild(anchor);
+
+        const sel = window.getSelection();
+        if (sel) {
+          const caretAfter = document.createRange();
+          caretAfter.setStartAfter(spacer);
+          caretAfter.collapse(true);
+          sel.removeAllRanges();
+          sel.addRange(caretAfter);
+          savedRangeRef.current = caretAfter.cloneRange();
+        }
+      }
+      editor.focus();
+      syncEditorState();
+    }
+
+    clearDocDragUi();
+  };
 
   const insertDocTokensAtCursor = useCallback(
     (docs: AttachmentMeta[]) => {
@@ -351,10 +605,78 @@ export const PromptComposer: React.FC<PromptComposerProps> = React.memo(({
     });
   }, [draftOverride, onConsumeDraftOverride, syncEditorState]);
 
+  // Round-38 Item 3: Append file/image from right-click "+ 添加到对话" without clearing existing draft
+  useEffect(() => {
+    if (!injectedContext) return;
+    if (injectedContext.attachments && injectedContext.attachments.length > 0) {
+      routeImportedAttachments(injectedContext.attachments);
+    } else if (injectedContext.fallbackRefText) {
+      const editor = editorRef.current;
+      if (editor) {
+        editor.focus();
+        const curText = (editor.textContent ?? '').replace(/\u00A0/g, ' ');
+        const prefix = curText.length > 0 && !/\s$/.test(curText) ? ' ' : '';
+        editor.appendChild(document.createTextNode(`${prefix}${injectedContext.fallbackRefText} `));
+        syncEditorState();
+      }
+    }
+    onConsumeInjectedContext?.();
+    requestAnimationFrame(() => {
+      editorRef.current?.focus();
+    });
+  }, [injectedContext, onConsumeInjectedContext, routeImportedAttachments, syncEditorState]);
+
+  const updatePermPopoverPosition = useCallback(() => {
+    const anchor = permRef.current;
+    if (!anchor || typeof window === 'undefined') return;
+    const rect = anchor.getBoundingClientRect();
+    const measuredW = permPopoverRef.current?.offsetWidth || 300;
+    const measuredH = permPopoverRef.current?.offsetHeight || 190;
+    setPermPopoverPos(
+      computeClampedPopoverPosition({
+        anchorRect: rect,
+        popoverWidth: measuredW,
+        popoverHeight: measuredH,
+        viewportWidth: window.innerWidth,
+        viewportHeight: window.innerHeight,
+        boundaryLeft: resolveCanvasBoundaryLeft(anchor),
+        align: 'start',
+        gap: 8,
+        padding: 12,
+      })
+    );
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!permPresence.present) return;
+    updatePermPopoverPosition();
+    const rafId = requestAnimationFrame(updatePermPopoverPosition);
+    const onReposition = () => updatePermPopoverPosition();
+    window.addEventListener('resize', onReposition);
+    window.addEventListener('scroll', onReposition, true);
+    const canvas = permRef.current?.closest('.canvas-area') as HTMLElement | null;
+    const ro =
+      typeof ResizeObserver !== 'undefined' && canvas
+        ? new ResizeObserver(onReposition)
+        : null;
+    if (ro && canvas) ro.observe(canvas);
+    return () => {
+      cancelAnimationFrame(rafId);
+      window.removeEventListener('resize', onReposition);
+      window.removeEventListener('scroll', onReposition, true);
+      ro?.disconnect();
+    };
+  }, [permPresence.present, permMenuOpen, updatePermPopoverPosition]);
+
   useEffect(() => {
     if (!permMenuOpen) return;
     const onDocClick = (e: MouseEvent) => {
-      if (permRef.current && !permRef.current.contains(e.target as Node)) {
+      const target = e.target as Node;
+      if (
+        permRef.current &&
+        !permRef.current.contains(target) &&
+        (!permPopoverRef.current || !permPopoverRef.current.contains(target))
+      ) {
         setPermMenuOpen(false);
       }
     };
@@ -683,6 +1005,7 @@ export const PromptComposer: React.FC<PromptComposerProps> = React.memo(({
       <div
         className={`omni-input-card ${dragActive ? 'drag-active' : ''}`}
         onDragOver={(e) => {
+          if (draggingDocIdRef.current || draggingMediaIdRef.current) return;
           if (e.dataTransfer?.types?.includes('Files')) {
             e.preventDefault();
             setDragActive(true);
@@ -690,6 +1013,7 @@ export const PromptComposer: React.FC<PromptComposerProps> = React.memo(({
         }}
         onDragLeave={() => setDragActive(false)}
         onDrop={(e) => {
+          if (draggingDocIdRef.current || draggingMediaIdRef.current) return;
           e.preventDefault();
           setDragActive(false);
           if (e.dataTransfer?.files?.length) {
@@ -720,14 +1044,52 @@ export const PromptComposer: React.FC<PromptComposerProps> = React.memo(({
               const src = att.previewDataUrl || att.mediaUrl || '';
               return (
                 <div
-                  className={`media-thumb-tile ${removingAttIds[att.id] ? 'removing' : ''}`}
+                  className={`media-thumb-tile ${removingAttIds[att.id] ? 'removing' : ''} ${
+                    mediaDropTarget?.id === att.id ? `drop-${mediaDropTarget.side}` : ''
+                  }`}
                   key={att.id}
                   role="listitem"
+                  draggable
+                  onDragStart={(e) => {
+                    draggingMediaIdRef.current = att.id;
+                    e.dataTransfer.effectAllowed = 'move';
+                    e.dataTransfer.setData('application/x-litecode-media-id', att.id);
+                  }}
+                  onDragOver={(e) => {
+                    if (!draggingMediaIdRef.current || draggingMediaIdRef.current === att.id) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const side = e.clientX < rect.left + rect.width / 2 ? 'before' : 'after';
+                    setMediaDropTarget({ id: att.id, side });
+                  }}
+                  onDrop={(e) => {
+                    const fromId = draggingMediaIdRef.current;
+                    if (!fromId || fromId === att.id) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const side = mediaDropTarget?.id === att.id ? mediaDropTarget.side : 'before';
+                    setMediaAttachments((prev) => {
+                      const fromIdx = prev.findIndex((a) => a.id === fromId);
+                      if (fromIdx === -1) return prev;
+                      const next = prev.slice();
+                      const [moved] = next.splice(fromIdx, 1);
+                      const toIdx = next.findIndex((a) => a.id === att.id);
+                      if (toIdx === -1) return prev;
+                      next.splice(side === 'after' ? toIdx + 1 : toIdx, 0, moved!);
+                      return next;
+                    });
+                    draggingMediaIdRef.current = null;
+                    setMediaDropTarget(null);
+                  }}
+                  onDragEnd={() => {
+                    draggingMediaIdRef.current = null;
+                    setMediaDropTarget(null);
+                  }}
                 >
                   <button
                     type="button"
                     className="media-thumb-preview-btn"
-                    title={att.name}
                     aria-label={att.name}
                     onClick={() => {
                       if (!src) return;
@@ -786,7 +1148,7 @@ export const PromptComposer: React.FC<PromptComposerProps> = React.memo(({
           </div>
         )}
 
-        {/* Round-28 (OpenCode-inspired): Pending Diff Inline Line Review Comment Chips */}
+        {/* Pending Diff Inline Line Review Comment Chips */}
         {reviewComments && reviewComments.length > 0 && (
           <div className="composer-review-tray" role="list" aria-label="Code review comments">
             {reviewComments.map((rc) => (
@@ -808,27 +1170,53 @@ export const PromptComposer: React.FC<PromptComposerProps> = React.memo(({
           </div>
         )}
 
-        {/* Round-10 Morph 1: Rich inline editor supporting Electric Purple atomic doc tokens at cursor */}
-        <div
-          ref={editorRef}
-          className={`omni-rich-editor ${centered ? 'centered' : ''}`}
-          contentEditable
-          suppressContentEditableWarning
-          role="textbox"
-          aria-multiline="true"
-          aria-label={t('composerPlaceholder')}
-          data-placeholder={running ? t('composerRunningPlaceholder') : t('composerPlaceholder')}
-          onInput={() => {
-            if (guardError) onDismissGuardError();
-            syncEditorState();
-            saveSelectionRange();
-          }}
-          onKeyUp={saveSelectionRange}
-          onMouseUp={saveSelectionRange}
-          onFocus={saveSelectionRange}
-          onKeyDown={handleEditorKeyDown}
-          onPaste={handleEditorPaste}
-        />
+        {/* Rich inline editor supporting draggable tech-blue atomic file tokens */}
+        <div className="omni-rich-editor-wrap" ref={editorWrapRef}>
+          <div
+            ref={editorRef}
+            className={`omni-rich-editor ${centered ? 'centered' : ''}`}
+            contentEditable
+            suppressContentEditableWarning
+            role="textbox"
+            aria-multiline="true"
+            aria-label={t('composerPlaceholder')}
+            data-placeholder={running ? t('composerRunningPlaceholder') : t('composerPlaceholder')}
+            onMouseDown={(e) => {
+              const removeBtn = (e.target as HTMLElement | null)?.closest<HTMLElement>('[data-doc-remove]');
+              if (removeBtn) {
+                e.preventDefault();
+                e.stopPropagation();
+                const tokenEl = removeBtn.closest<HTMLElement>('.inline-doc-token');
+                if (tokenEl) removeDocTokenNode(tokenEl);
+              }
+            }}
+            onInput={() => {
+              if (guardError) onDismissGuardError();
+              syncEditorState();
+              saveSelectionRange();
+            }}
+            onKeyUp={saveSelectionRange}
+            onMouseUp={saveSelectionRange}
+            onFocus={saveSelectionRange}
+            onKeyDown={handleEditorKeyDown}
+            onPaste={handleEditorPaste}
+            onDragStart={handleEditorDragStart}
+            onDragOver={handleEditorDragOver}
+            onDrop={handleEditorDrop}
+            onDragEnd={clearDocDragUi}
+          />
+          {dropCaretPos && (
+            <div
+              className="editor-drop-caret"
+              aria-hidden="true"
+              style={{
+                left: dropCaretPos.left,
+                top: dropCaretPos.top,
+                height: dropCaretPos.height,
+              }}
+            />
+          )}
+        </div>
 
         {/* Round-10 Item 3: Bottom-left `+` File Import Trigger replaces legacy `无文件夹 v` */}
         <div className="omni-footer-row">
@@ -884,67 +1272,81 @@ export const PromptComposer: React.FC<PromptComposerProps> = React.memo(({
               </button>
               </CrispTooltip>
 
-              {permPresence.present && (
-                <div
-                  className="perm-menu-popover"
-                  data-state={permPresence.state}
-                  onAnimationEnd={permPresence.onAnimationEnd}
-                  role="menu"
-                >
-                  {(
-                    [
-                      {
-                        preset: 'strict' as const,
-                        title: t('permissionStrict'),
-                        desc: t('permissionStrictDesc'),
-                        icon: <ShieldAlert size={15} strokeWidth={1.65} />,
-                      },
-                      {
-                        preset: 'review' as const,
-                        title: t('permissionReview'),
-                        desc: t('permissionReviewDesc'),
-                        icon: <BrandShieldReviewIcon size={15} strokeWidth={1.65} />,
-                      },
-                      {
-                        preset: 'full' as const,
-                        title: t('permissionFull'),
-                        desc: t('permissionFullDesc'),
-                        icon: <BrandShieldFullIcon size={15} strokeWidth={1.65} />,
-                      },
-                    ]
-                  ).map((opt) => {
-                    const selected =
-                      permissionPreset === opt.preset ||
-                      (opt.preset === 'review' && permissionPreset === 'custom');
-                    return (
-                      <button
-                        key={opt.preset}
-                        type="button"
-                        role="menuitemradio"
-                        aria-checked={selected}
-                        className={`perm-menu-option ${selected ? 'selected' : ''}`}
-                        onClick={() => {
-                          onSelectPermissionPreset(opt.preset);
-                          setPermMenuOpen(false);
-                        }}
-                      >
-                        <span className="perm-menu-left">
-                          <span className="perm-menu-icon">{opt.icon}</span>
-                          <span className="perm-menu-copy">
-                            <span className="perm-menu-title">{opt.title}</span>
-                            <span className="perm-menu-desc">{opt.desc}</span>
+              {permPresence.present &&
+                typeof document !== 'undefined' &&
+                createPortal(
+                  <div
+                    ref={permPopoverRef}
+                    className="perm-menu-popover composer-popover-portal"
+                    data-state={permPresence.state}
+                    onAnimationEnd={permPresence.onAnimationEnd}
+                    style={{
+                      position: 'fixed',
+                      left: permPopoverPos?.left ?? 12,
+                      ...(permPopoverPos?.placement === 'bottom'
+                        ? { top: permPopoverPos.top, bottom: 'auto' }
+                        : { bottom: permPopoverPos?.bottom ?? 72, top: 'auto' }),
+                      right: 'auto',
+                      zIndex: 1200,
+                      visibility: permPopoverPos ? 'visible' : 'hidden',
+                    }}
+                    role="menu"
+                  >
+                    {(
+                      [
+                        {
+                          preset: 'strict' as const,
+                          title: t('permissionStrict'),
+                          desc: t('permissionStrictDesc'),
+                          icon: <ShieldAlert size={15} strokeWidth={1.65} />,
+                        },
+                        {
+                          preset: 'review' as const,
+                          title: t('permissionReview'),
+                          desc: t('permissionReviewDesc'),
+                          icon: <BrandShieldReviewIcon size={15} strokeWidth={1.65} />,
+                        },
+                        {
+                          preset: 'full' as const,
+                          title: t('permissionFull'),
+                          desc: t('permissionFullDesc'),
+                          icon: <BrandShieldFullIcon size={15} strokeWidth={1.65} />,
+                        },
+                      ]
+                    ).map((opt) => {
+                      const selected =
+                        permissionPreset === opt.preset ||
+                        (opt.preset === 'review' && permissionPreset === 'custom');
+                      return (
+                        <button
+                          key={opt.preset}
+                          type="button"
+                          role="menuitemradio"
+                          aria-checked={selected}
+                          className={`perm-menu-option ${selected ? 'selected' : ''}`}
+                          onClick={() => {
+                            onSelectPermissionPreset(opt.preset);
+                            setPermMenuOpen(false);
+                          }}
+                        >
+                          <span className="perm-menu-left">
+                            <span className="perm-menu-icon">{opt.icon}</span>
+                            <span className="perm-menu-copy">
+                              <span className="perm-menu-title">{opt.title}</span>
+                              <span className="perm-menu-desc">{opt.desc}</span>
+                            </span>
                           </span>
-                        </span>
-                        {selected && (
-                          <span className="perm-menu-check">
-                            <Check size={14} strokeWidth={2} />
-                          </span>
-                        )}
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
+                          {selected && (
+                            <span className="perm-menu-check">
+                              <Check size={14} strokeWidth={2} />
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>,
+                  document.body
+                )}
             </div>
 
             {permissionNotice && (
@@ -971,6 +1373,7 @@ export const PromptComposer: React.FC<PromptComposerProps> = React.memo(({
               reasoningEffort={reasoningEffort}
               onSelectModel={onSelectModel}
               onSelectEffort={onSelectEffort}
+              onSelectContextWindow={onSelectContextWindow}
               onScanProvider={onScanProvider}
               onOpenModelSettings={onOpenModelSettings}
             />

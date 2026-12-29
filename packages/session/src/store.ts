@@ -1109,7 +1109,7 @@ export class JsonlSessionStore {
   }
 
   /**
-   * Round-28 (OpenCode-inspired Session Fork):
+   * Session Fork:
    * Creates a branched session copying all persisted events up through `upToEventId` (inclusive),
    * enabling non-destructive exploration from any historical turn without altering the original thread.
    */
@@ -1156,7 +1156,7 @@ export class JsonlSessionStore {
   }
 
   /**
-   * Round-28 (OpenCode-inspired Orphan Tool Call Reconciliation):
+   * Orphan Tool Call Reconciliation:
    * Repairs sessions interrupted by crashes/hard restarts where a persisted `tool/call` lacks
    * a paired `tool/result`, preventing upstream API tool_call_id pairing errors on resume.
    */

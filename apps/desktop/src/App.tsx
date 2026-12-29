@@ -1,12 +1,11 @@
 import React, { lazy, startTransition, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ArrowDown, Check, Copy, GitBranch, Loader2, Pencil, Play, RotateCcw, Undo2 } from 'lucide-react';
+import { Check, Copy, GitBranch, Loader2, Pencil, Play, RotateCcw, Undo2 } from 'lucide-react';
 import { LiteAgentRpcClient } from './rpc-client';
 import { I18nProvider, useI18n, useRotatingHeroHeadline } from './i18n';
 import type {
   AppUpdateState,
   AttachmentMeta,
   BootstrapPayload,
-  BrowserBridgeStatus,
   DetectedTerminal,
   FilePreviewData,
   InboxQueueState,
@@ -36,16 +35,27 @@ import {
   isMediaAttachment,
   PromptComposer,
   type ComposerDraftOverride,
+  type ComposerInjectedContext,
 } from './components/PromptComposer';
 import type { LightboxMediaItem } from './components/MediaLightbox';
+import {
+  FileContextMenu,
+  type FileContextMenuState,
+  type FileContextTarget,
+} from './components/FileContextMenu';
+import { FilePreviewModal } from './components/FilePreviewModal';
 import { ApprovalCard } from './components/ToolCards';
-import { ExecutionTimeline, type TimelineStepItem } from './components/ExecutionTimeline';
+import {
+  ExecutionTimeline,
+  type ImagePreviewTarget,
+  type TimelineStepItem,
+} from './components/ExecutionTimeline';
 import {
   ChangedFilesSummaryCard,
   type ChangedFileEntry,
 } from './components/ChangedFilesSummaryCard';
 import { VirtualizedFeed, type VirtualizedFeedHandle } from './components/VirtualizedFeed';
-import { cancelSmoothScroll, smoothScrollTo } from './utils/smoothScroll';
+import { cancelSmoothScroll } from './utils/smoothScroll';
 import {
   liveStreamStore,
   useSessionLiveStream,
@@ -435,7 +445,8 @@ const UserMessageRow: React.FC<{
   onCopied?: () => void;
   onOpenFilePreview: (filePath: string) => void;
   onOpenMediaLightbox: (item: LightboxMediaItem) => void;
-}> = React.memo(({ eventId, text, attachments, hasSnapshot, findHighlighted, disabled, freshLaunch, onEdit, onRecall, onFork, onCopied, onOpenFilePreview, onOpenMediaLightbox }) => {
+  onFileContextMenu?: (e: React.MouseEvent, target: FileContextTarget) => void;
+}> = React.memo(({ eventId, text, attachments, hasSnapshot, findHighlighted, disabled, freshLaunch, onEdit, onRecall, onFork, onCopied, onOpenFilePreview, onOpenMediaLightbox, onFileContextMenu }) => {
   const { t, locale } = useI18n();
   const isEn = locale === 'en-US';
   const [copied, setCopied] = useState(false);
@@ -468,13 +479,19 @@ const UserMessageRow: React.FC<{
       const matched = byName.get(part);
       if (matched) {
         usedIds.add(matched.id);
+        const targetPath = matched.localPath || matched.name;
         return (
           <button
             key={`${matched.id}_${idx}`}
             type="button"
             className="inline-doc-token clickable"
-            title={matched.localPath || matched.name}
-            onClick={() => onOpenFilePreview(matched.localPath || matched.name)}
+            onClick={() => onOpenFilePreview(targetPath)}
+            onContextMenu={(e) => {
+              if (!onFileContextMenu) return;
+              e.preventDefault();
+              e.stopPropagation();
+              onFileContextMenu(e, { filePath: targetPath, displayName: matched.name, isImage: false });
+            }}
           >
             <span className="inline-doc-token-icon">{renderDocMicroIcon(matched.name)}</span>
             <span className="inline-doc-token-name">{matched.name}</span>
@@ -488,7 +505,7 @@ const UserMessageRow: React.FC<{
       renderedNodes: nodes,
       unreferencedDocs: docAtts.filter((d) => !usedIds.has(d.id)),
     };
-  }, [docAtts, onOpenFilePreview, text]);
+  }, [docAtts, onFileContextMenu, onOpenFilePreview, text]);
 
   const handleCopy = () => {
     const copyVal = text || docAtts.map((d) => d.localPath || d.name).join('\n');
@@ -558,18 +575,26 @@ const UserMessageRow: React.FC<{
           <div className="msg-user-bubble">
             {unreferencedDocs.length > 0 && (
               <div className="user-msg-doc-chips">
-                {unreferencedDocs.map((doc) => (
-                  <button
-                    key={doc.id}
-                    type="button"
-                    className="inline-doc-token clickable"
-                    title={doc.localPath || doc.name}
-                    onClick={() => onOpenFilePreview(doc.localPath || doc.name)}
-                  >
-                    <span className="inline-doc-token-icon">{renderDocMicroIcon(doc.name)}</span>
-                    <span className="inline-doc-token-name">{doc.name}</span>
-                  </button>
-                ))}
+                {unreferencedDocs.map((doc) => {
+                  const targetPath = doc.localPath || doc.name;
+                  return (
+                    <button
+                      key={doc.id}
+                      type="button"
+                      className="inline-doc-token clickable"
+                      onClick={() => onOpenFilePreview(targetPath)}
+                      onContextMenu={(e) => {
+                        if (!onFileContextMenu) return;
+                        e.preventDefault();
+                        e.stopPropagation();
+                        onFileContextMenu(e, { filePath: targetPath, displayName: doc.name, isImage: false });
+                      }}
+                    >
+                      <span className="inline-doc-token-icon">{renderDocMicroIcon(doc.name)}</span>
+                      <span className="inline-doc-token-name">{doc.name}</span>
+                    </button>
+                  );
+                })}
               </div>
             )}
             {renderedNodes}
@@ -642,13 +667,18 @@ const AssistantMessageRow: React.FC<{
   errorRawDetail?: string;
   findHighlighted?: boolean;
   onOpenFilePreview: (filePath: string) => void;
-}> = React.memo(({ text, interrupted, streaming, errorRawDetail, findHighlighted, onOpenFilePreview }) => {
+  onFileContextMenu?: (e: React.MouseEvent, target: FileContextTarget) => void;
+}> = React.memo(({ text, interrupted, streaming, errorRawDetail, findHighlighted, onOpenFilePreview, onFileContextMenu }) => {
   const { t } = useI18n();
   return (
     <div className={`msg-row ${findHighlighted ? 'find-match-pulse' : ''}`}>
       <div className={`msg-assistant ${streaming ? 'streaming' : ''}`}>
         <ErrorBoundary compact>
-          <MarkdownRenderer text={text} onOpenFilePreview={onOpenFilePreview} />
+          <MarkdownRenderer
+            text={text}
+            onOpenFilePreview={onOpenFilePreview}
+            onFileContextMenu={onFileContextMenu}
+          />
         </ErrorBoundary>
         {errorRawDetail && (
           <details className="error-raw-details">
@@ -962,8 +992,10 @@ const LiveTurnTail: React.FC<{
   showThinking: boolean;
   freshLaunchTurnId: string | null;
   onOpenFilePreview: (filePath: string) => void;
+  onOpenImagePreview: (target: ImagePreviewTarget) => void;
   onOpenDiffDrawer: (target: DiffDrawerTarget) => void;
   onOpenMediaLightbox: (item: LightboxMediaItem) => void;
+  onFileContextMenu?: (e: React.MouseEvent, target: FileContextTarget) => void;
   onContentGrow: () => void;
 }> = React.memo(
   ({
@@ -972,10 +1004,13 @@ const LiveTurnTail: React.FC<{
     showThinking,
     freshLaunchTurnId,
     onOpenFilePreview,
+    onOpenImagePreview,
     onOpenDiffDrawer,
     onOpenMediaLightbox,
+    onFileContextMenu,
     onContentGrow,
   }) => {
+    const { t } = useI18n();
     const live = useSessionLiveStream(sessionId);
     const hasLiveFinalText = live.text.trim().length > 0;
     const isAwaitingFirstToken =
@@ -985,6 +1020,32 @@ const LiveTurnTail: React.FC<{
       persisted.pendingTimeline.length === 0 &&
       (!live.streamingEdits || Object.keys(live.streamingEdits).length === 0);
     const [waitingSlowFirstToken, setWaitingSlowFirstToken] = useState(false);
+    const [retryRemainSec, setRetryRemainSec] = useState<number | null>(null);
+
+    useEffect(() => {
+      const rw = live.retryWait;
+      if (!live.running || !rw) {
+        setRetryRemainSec(null);
+        return;
+      }
+      const updateRemain = () => {
+        const rem = Math.max(1, Math.ceil((rw.retryAtMs - Date.now()) / 1000));
+        setRetryRemainSec(rem);
+      };
+      updateRemain();
+      const iv = setInterval(updateRemain, 500);
+      return () => clearInterval(iv);
+    }, [live.running, live.retryWait]);
+
+    const retryNotice = useMemo(() => {
+      const rw = live.retryWait;
+      if (!live.running || !rw || retryRemainSec === null) return null;
+      const tmpl = rw.reason === 'rate_limit' ? t('rateLimitRetryingHint') : t('transientRetryingHint');
+      return tmpl
+        .replace('{sec}', String(retryRemainSec))
+        .replace('{attempt}', String(rw.attempt))
+        .replace('{max}', String(rw.maxAttempts));
+    }, [live.retryWait, live.running, retryRemainSec, t]);
 
     // Round-31 P1: After 15s waiting for first token, surface explicit "正在等待模型首包响应..." status
     useEffect(() => {
@@ -1115,10 +1176,13 @@ const LiveTurnTail: React.FC<{
               items={tailTimeline}
               turnRunning={live.running && !hasLiveFinalText}
               waitingFirstToken={waitingSlowFirstToken}
+              retryNotice={retryNotice}
               freshReply={isFreshReply}
               onOpenFilePreview={onOpenFilePreview}
+              onOpenImagePreview={onOpenImagePreview}
               onOpenDiffDrawer={onOpenDiffDrawer}
               onOpenMediaLightbox={onOpenMediaLightbox}
+              onFileContextMenu={onFileContextMenu}
             />
           </div>
         )}
@@ -1127,6 +1191,7 @@ const LiveTurnTail: React.FC<{
             text={live.text}
             streaming
             onOpenFilePreview={onOpenFilePreview}
+            onFileContextMenu={onFileContextMenu}
           />
         )}
         {showChangedFiles && (
@@ -1134,6 +1199,7 @@ const LiveTurnTail: React.FC<{
             <ChangedFilesSummaryCard
               files={persisted.turnChangedFiles}
               onOpenDiffDrawer={onOpenDiffDrawer}
+              onFileContextMenu={onFileContextMenu}
             />
           </div>
         )}
@@ -1148,8 +1214,6 @@ interface ShellProps {
   providers: ProviderRouteConfig[];
   providerTemplates: ProviderRouteConfig[];
   availableTerminals: DetectedTerminal[];
-  browserBridgeStatus: BrowserBridgeStatus | null;
-  onSyncBrowserBridgeStatus: (status: BrowserBridgeStatus) => void;
   sessionGroups: WorkspaceSessionGroup[];
   clientRef: React.RefObject<LiteAgentRpcClient | null>;
   onPatchSettings: (patch: Partial<LiteAgentSettings>) => void;
@@ -1164,6 +1228,8 @@ interface ShellProps {
   activeSessionId: string | null;
   loadingSessionId: string | null;
   draftWorkspacePath: string | null;
+  selectedWorkspacePath: string | null;
+  onSelectWorkspace: (workspacePath: string | null) => void;
   activeMeta: SessionMetadata | null;
   activeBuffer: SessionClientBuffer;
   loadingOlderHistory: boolean;
@@ -1197,8 +1263,6 @@ const LiteAgentShell: React.FC<ShellProps> = ({
   providers,
   providerTemplates,
   availableTerminals,
-  browserBridgeStatus,
-  onSyncBrowserBridgeStatus,
   sessionGroups,
   clientRef,
   onPatchSettings,
@@ -1208,6 +1272,8 @@ const LiteAgentShell: React.FC<ShellProps> = ({
   activeSessionId,
   loadingSessionId,
   draftWorkspacePath,
+  selectedWorkspacePath,
+  onSelectWorkspace,
   activeMeta,
   activeBuffer,
   loadingOlderHistory,
@@ -1244,7 +1310,6 @@ const LiteAgentShell: React.FC<ShellProps> = ({
   } | null>(null);
   const pendingJumpTurnIdRef = useRef<string | null>(null);
   const [jumpingTurnId, setJumpingTurnId] = useState<string | null>(null);
-  const [showJumpToBottom, setShowJumpToBottom] = useState(false);
 
   // Round-28: Diff inline review comments & floating Ctrl+F in-session find bar
   const [reviewComments, setReviewComments] = useState<DiffLineComment[]>([]);
@@ -1276,7 +1341,15 @@ const LiteAgentShell: React.FC<ShellProps> = ({
   const [previewLoading, setPreviewLoading] = useState(false);
   const [diffTarget, setDiffTarget] = useState<DiffDrawerTarget | null>(null);
   const [lightboxMedia, setLightboxMedia] = useState<LightboxMediaItem | null>(null);
+  const [modalPreviewFile, setModalPreviewFile] = useState<FilePreviewData | null>(null);
+  const [modalPreviewLoading, setModalPreviewLoading] = useState(false);
+  const [fileContextMenu, setFileContextMenu] = useState<FileContextMenuState | null>(null);
   const [draftOverride, setDraftOverride] = useState<ComposerDraftOverride | null>(null);
+  const [injectedContext, setInjectedContext] = useState<ComposerInjectedContext | null>(null);
+  const diffRequestSeqRef = useRef(0);
+  const previewRequestSeqRef = useRef(0);
+  const modalRequestSeqRef = useRef(0);
+  const ctxStatSeqRef = useRef(0);
   const [recalling, setRecalling] = useState(false);
   const [permissionNotice, setPermissionNotice] = useState<string | null>(null);
   const [heroLeaving, setHeroLeaving] = useState(false);
@@ -1327,9 +1400,6 @@ const LiteAgentShell: React.FC<ShellProps> = ({
       isPinnedToBottomRef.current = next.mode === 'pinned';
       isProgrammaticScrollingRef.current = next.mode === 'programmatic';
       upwardLockUntilRef.current = next.upwardLockUntil;
-      if (prev.showJumpButton !== next.showJumpButton) {
-        setShowJumpToBottom(next.showJumpButton);
-      }
       for (const eff of effects) {
         if (eff === 'cancel-smooth-scroll') {
           const el = scrollContainerRef.current;
@@ -1390,50 +1460,149 @@ const LiteAgentShell: React.FC<ShellProps> = ({
     [dispatchScrollLock, releaseProgrammaticScrollLock]
   );
 
+  // Round-38 Item 1 (P0): Race-safe Diff Drawer hydration with guaranteed full-source fallback (zero white screen!)
   const handleOpenDiffDrawer = useCallback(
     (target: DiffDrawerTarget) => {
+      const reqId = ++diffRequestSeqRef.current;
+      previewRequestSeqRef.current += 1;
       setPreviewFile(null);
       setPreviewLoading(false);
-      setDiffTarget(target);
-      if (
-        target.deferredDiffEventId &&
-        (target.needsHydration || (!target.before && !target.after)) &&
-        activeSessionId &&
-        clientRef.current
-      ) {
+
+      const hasInlineDiff = Boolean(target.before || target.after);
+      const shouldHydrate = Boolean(target.needsHydration || !hasInlineDiff);
+
+      if (!shouldHydrate) {
+        setDiffTarget({ ...target, loading: false, error: undefined });
+        return;
+      }
+
+      setDiffTarget({ ...target, loading: true, fallbackContent: undefined, error: undefined });
+
+      const client = clientRef.current;
+      if (!client) {
+        setDiffTarget({
+          ...target,
+          loading: false,
+          error: t('previewFileUnavailable'),
+        });
+        return;
+      }
+
+      const fallbackToFullSource = async () => {
+        try {
+          const preview = (await client.call('file.preview', {
+            filePath: target.filePath,
+            sessionId: activeSessionId,
+            workspacePath: activeMeta?.workspacePath ?? draftWorkspacePath ?? null,
+          })) as FilePreviewData;
+          if (diffRequestSeqRef.current !== reqId) return;
+          if (preview?.exists && typeof preview.content === 'string' && preview.content.length > 0) {
+            setDiffTarget((prev) =>
+              prev && diffRequestSeqRef.current === reqId
+                ? {
+                    ...prev,
+                    loading: false,
+                    needsHydration: false,
+                    fallbackContent: preview.content,
+                    error: undefined,
+                  }
+                : prev
+            );
+            return;
+          }
+          setDiffTarget((prev) =>
+            prev && diffRequestSeqRef.current === reqId
+              ? {
+                  ...prev,
+                  loading: false,
+                  needsHydration: false,
+                  error: preview?.error || t('previewFileUnavailable'),
+                }
+              : prev
+          );
+        } catch (err) {
+          if (diffRequestSeqRef.current !== reqId) return;
+          setDiffTarget((prev) =>
+            prev && diffRequestSeqRef.current === reqId
+              ? {
+                  ...prev,
+                  loading: false,
+                  needsHydration: false,
+                  error: err instanceof Error ? err.message : t('previewFileUnavailable'),
+                }
+              : prev
+          );
+        }
+      };
+
+      if (target.deferredDiffEventId && activeSessionId) {
         const eventId = target.deferredDiffEventId;
         const beforeEventId = target.beforeDiffEventId;
-        void clientRef.current
+        void client
           .call('session.getToolDiff', {
             sessionId: activeSessionId,
             eventId,
             beforeEventId: beforeEventId && beforeEventId !== eventId ? beforeEventId : undefined,
           })
           .then((res) => {
-            if (!res?.found) return;
-            setDiffTarget((prev) =>
-              prev && prev.deferredDiffEventId === eventId
-                ? {
-                    ...prev,
-                    before: String(res.before ?? ''),
-                    after: String(res.after ?? ''),
-                    addedLines: res.addedLines ?? prev.addedLines,
-                    removedLines: res.removedLines ?? prev.removedLines,
-                    needsHydration: false,
-                  }
-                : prev
-            );
+            if (diffRequestSeqRef.current !== reqId) return;
+            const beforeStr = typeof res?.before === 'string' ? res.before : '';
+            const afterStr = typeof res?.after === 'string' ? res.after : '';
+            if (res?.found && (beforeStr.length > 0 || afterStr.length > 0)) {
+              setDiffTarget((prev) =>
+                prev && diffRequestSeqRef.current === reqId
+                  ? {
+                      ...prev,
+                      before: beforeStr,
+                      after: afterStr,
+                      addedLines: res.addedLines ?? prev.addedLines,
+                      removedLines: res.removedLines ?? prev.removedLines,
+                      needsHydration: false,
+                      loading: false,
+                      fallbackContent: undefined,
+                      error: undefined,
+                    }
+                  : prev
+              );
+              return;
+            }
+            void fallbackToFullSource();
           })
-          .catch(() => {});
+          .catch(() => {
+            if (diffRequestSeqRef.current !== reqId) return;
+            void fallbackToFullSource();
+          });
+      } else {
+        void fallbackToFullSource();
       }
     },
-    [activeSessionId, clientRef]
+    [activeMeta?.workspacePath, activeSessionId, clientRef, draftWorkspacePath, t]
   );
+
+  const handleOpenImagePreview = useCallback((target: ImagePreviewTarget) => {
+    diffRequestSeqRef.current += 1;
+    previewRequestSeqRef.current += 1;
+    setDiffTarget(null);
+    setPreviewLoading(false);
+    setPreviewFile({
+      exists: true,
+      path: target.path,
+      name: target.name,
+      kind: 'image',
+      sizeBytes: 0,
+      mimeType: target.mimeType || 'image/jpeg',
+      dataUrl: target.dataUrl,
+      width: target.width,
+      height: target.height,
+    });
+  }, []);
 
   const handleOpenFilePreview = useCallback(
     async (filePath: string) => {
       const client = clientRef.current;
       if (!client) return;
+      const reqId = ++previewRequestSeqRef.current;
+      diffRequestSeqRef.current += 1;
       setDiffTarget(null);
       setPreviewLoading(true);
       try {
@@ -1442,8 +1611,10 @@ const LiteAgentShell: React.FC<ShellProps> = ({
           sessionId: activeSessionId,
           workspacePath: activeMeta?.workspacePath ?? draftWorkspacePath ?? null,
         })) as FilePreviewData;
+        if (previewRequestSeqRef.current !== reqId) return;
         setPreviewFile(res);
       } catch (err) {
+        if (previewRequestSeqRef.current !== reqId) return;
         setPreviewFile({
           exists: false,
           path: filePath,
@@ -1453,7 +1624,34 @@ const LiteAgentShell: React.FC<ShellProps> = ({
           error: err instanceof Error ? err.message : String(err),
         });
       } finally {
-        setPreviewLoading(false);
+        if (previewRequestSeqRef.current === reqId) {
+          setPreviewLoading(false);
+        }
+      }
+    },
+    [activeMeta?.workspacePath, activeSessionId, clientRef, draftWorkspacePath]
+  );
+
+  const resolveFileStat = useCallback(
+    async (filePath: string) => {
+      const client = clientRef.current;
+      if (!client) return null;
+      try {
+        return (await client.call('file.stat', {
+          filePath,
+          sessionId: activeSessionId,
+          workspacePath: activeMeta?.workspacePath ?? draftWorkspacePath ?? null,
+        })) as {
+          exists: boolean;
+          resolvedPath: string;
+          name: string;
+          ext: string;
+          isImage: boolean;
+          isDirectory: boolean;
+          sizeBytes: number;
+        };
+      } catch {
+        return null;
       }
     },
     [activeMeta?.workspacePath, activeSessionId, clientRef, draftWorkspacePath]
@@ -1461,17 +1659,253 @@ const LiteAgentShell: React.FC<ShellProps> = ({
 
   const handleRevealInExplorer = useCallback(
     (filePath: string) => {
-      if (window.liteAgentElectron?.showItemInFolder) {
-        void window.liteAgentElectron.showItemInFolder(filePath);
+      const invokeReveal = (resolved: string) => {
+        if (window.liteAgentElectron?.showItemInFolder) {
+          void window.liteAgentElectron.showItemInFolder(resolved);
+          return;
+        }
+        void clientRef.current?.call('file.revealInExplorer', {
+          filePath: resolved,
+          sessionId: activeSessionId,
+          workspacePath: activeMeta?.workspacePath ?? draftWorkspacePath ?? null,
+        });
+      };
+      if (/^[a-zA-Z]:[\\/]/.test(filePath) || filePath.startsWith('/')) {
+        invokeReveal(filePath);
         return;
       }
-      void clientRef.current?.call('file.revealInExplorer', {
-        filePath,
-        sessionId: activeSessionId,
-        workspacePath: activeMeta?.workspacePath ?? null,
+      void resolveFileStat(filePath).then((st) => {
+        invokeReveal(st?.resolvedPath || filePath);
       });
     },
-    [activeMeta?.workspacePath, activeSessionId, clientRef, draftWorkspacePath]
+    [activeMeta?.workspacePath, activeSessionId, clientRef, draftWorkspacePath, resolveFileStat]
+  );
+
+  const handleOpenWithDefaultApp = useCallback(
+    (filePath: string) => {
+      const invokeOpen = (resolved: string) => {
+        if (window.liteAgentElectron?.openPath) {
+          void window.liteAgentElectron.openPath(resolved);
+          return;
+        }
+        void clientRef.current?.call('file.openExternal', {
+          filePath: resolved,
+          sessionId: activeSessionId,
+          workspacePath: activeMeta?.workspacePath ?? draftWorkspacePath ?? null,
+        });
+      };
+      if (/^[a-zA-Z]:[\\/]/.test(filePath) || filePath.startsWith('/')) {
+        invokeOpen(filePath);
+        return;
+      }
+      void resolveFileStat(filePath).then((st) => {
+        invokeOpen(st?.resolvedPath || filePath);
+      });
+    },
+    [activeMeta?.workspacePath, activeSessionId, clientRef, draftWorkspacePath, resolveFileStat]
+  );
+
+  // Round-38 Item 3: Right-click File / Image Context Menu + 7 Desktop Actions
+  const handleFileContextMenu = useCallback(
+    (e: React.MouseEvent, target: FileContextTarget) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const seq = ++ctxStatSeqRef.current;
+      setFileContextMenu({
+        x: e.clientX,
+        y: e.clientY,
+        target: { ...target, statLoaded: false },
+      });
+      void resolveFileStat(target.filePath).then((st) => {
+        if (ctxStatSeqRef.current !== seq || !st) return;
+        setFileContextMenu((prev) =>
+          prev
+            ? {
+                ...prev,
+                target: {
+                  ...prev.target,
+                  resolvedPath: st.resolvedPath || prev.target.filePath,
+                  existsOnDisk: st.exists,
+                  isImage: prev.target.isImage ?? st.isImage,
+                  statLoaded: true,
+                },
+              }
+            : null
+        );
+      });
+    },
+    [resolveFileStat]
+  );
+
+  const handleCtxOpenInSidebar = useCallback(
+    (target: FileContextTarget) => {
+      if (target.diffTarget) {
+        handleOpenDiffDrawer(target.diffTarget);
+        return;
+      }
+      if (target.isImage && (target.dataUrl || target.mediaUrl)) {
+        handleOpenImagePreview({
+          name: target.displayName,
+          path: target.resolvedPath || target.filePath,
+          dataUrl: target.dataUrl || target.mediaUrl || '',
+          mimeType: target.mimeType,
+          width: target.width,
+          height: target.height,
+        });
+        return;
+      }
+      void handleOpenFilePreview(target.resolvedPath || target.filePath);
+    },
+    [handleOpenDiffDrawer, handleOpenFilePreview, handleOpenImagePreview]
+  );
+
+  const handleCtxOpenInModal = useCallback(
+    (target: FileContextTarget) => {
+      const targetPath = target.resolvedPath || target.filePath;
+      if (target.isImage && (target.dataUrl || target.mediaUrl)) {
+        setLightboxMedia({
+          id: `ctx_${Date.now().toString(36)}`,
+          name: target.displayName,
+          kind: 'image',
+          src: target.dataUrl || target.mediaUrl || '',
+          mimeType: target.mimeType || 'image/png',
+          localPath: targetPath,
+          dataUrl: target.dataUrl,
+          mediaUrl: target.mediaUrl,
+        });
+        return;
+      }
+      const client = clientRef.current;
+      if (!client) return;
+      const reqId = ++modalRequestSeqRef.current;
+      setModalPreviewLoading(true);
+      setModalPreviewFile(null);
+      void client
+        .call('file.preview', {
+          filePath: targetPath,
+          sessionId: activeSessionId,
+          workspacePath: activeMeta?.workspacePath ?? draftWorkspacePath ?? null,
+        })
+        .then((res: FilePreviewData) => {
+          if (modalRequestSeqRef.current !== reqId) return;
+          setModalPreviewLoading(false);
+          if (res?.exists && res.kind === 'image' && res.dataUrl) {
+            setLightboxMedia({
+              id: `ctx_img_${Date.now().toString(36)}`,
+              name: res.name || target.displayName,
+              kind: 'image',
+              src: res.dataUrl,
+              mimeType: res.mimeType || 'image/png',
+              localPath: res.path,
+              dataUrl: res.dataUrl,
+            });
+            return;
+          }
+          if (!res?.exists && (target.diffTarget?.after || target.diffTarget?.before)) {
+            setModalPreviewFile({
+              exists: true,
+              path: targetPath,
+              name: target.displayName,
+              kind: 'code',
+              sizeBytes: (target.diffTarget.after || target.diffTarget.before).length,
+              content: target.diffTarget.after || target.diffTarget.before,
+            });
+            return;
+          }
+          setModalPreviewFile(res);
+        })
+        .catch((err) => {
+          if (modalRequestSeqRef.current !== reqId) return;
+          setModalPreviewLoading(false);
+          setModalPreviewFile({
+            exists: false,
+            path: targetPath,
+            name: target.displayName,
+            kind: 'unsupported',
+            sizeBytes: 0,
+            error: err instanceof Error ? err.message : t('previewFileUnavailable'),
+          });
+        });
+    },
+    [activeMeta?.workspacePath, activeSessionId, clientRef, draftWorkspacePath, t]
+  );
+
+  const handleCtxCopyFilePath = useCallback(
+    (target: FileContextTarget) => {
+      const doCopy = (pathText: string) => {
+        void navigator.clipboard?.writeText(pathText).then(() => {
+          pushToast('success', t('toastPathCopied'));
+        });
+      };
+      if (target.resolvedPath) {
+        doCopy(target.resolvedPath);
+        return;
+      }
+      void resolveFileStat(target.filePath).then((st) => {
+        doCopy(st?.resolvedPath || target.filePath);
+      });
+    },
+    [pushToast, resolveFileStat, t]
+  );
+
+  const handleCtxSaveAs = useCallback(
+    async (target: FileContextTarget) => {
+      const st = target.resolvedPath ? null : await resolveFileStat(target.filePath);
+      const absPath = target.resolvedPath || st?.resolvedPath || target.filePath;
+      const existsOnDisk = target.statLoaded ? Boolean(target.existsOnDisk) : Boolean(st?.exists);
+      const fallbackContent = target.diffTarget?.after || target.diffTarget?.before;
+
+      if (window.liteAgentElectron?.saveAttachmentCopy) {
+        const res = await window.liteAgentElectron.saveAttachmentCopy({
+          sourcePath: existsOnDisk ? absPath : undefined,
+          dataUrl: target.dataUrl,
+          mediaUrl: target.mediaUrl,
+          content: !existsOnDisk ? fallbackContent : undefined,
+          defaultName: target.displayName || absPath.split(/[\\/]/).pop() || 'file',
+        });
+        if (res?.saved) {
+          pushToast('success', t('toastSavedFile'));
+        }
+        return;
+      }
+
+      const href = target.dataUrl || target.mediaUrl;
+      if (href) {
+        const a = document.createElement('a');
+        a.href = href;
+        a.download = target.displayName || 'file';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        pushToast('success', t('toastSavedFile'));
+      }
+    },
+    [pushToast, resolveFileStat, t]
+  );
+
+  const handleCtxAddToChat = useCallback(
+    async (target: FileContextTarget) => {
+      const st = target.resolvedPath ? null : await resolveFileStat(target.filePath);
+      const absPath = target.resolvedPath || st?.resolvedPath || target.filePath;
+      const existsOnDisk = target.statLoaded ? Boolean(target.existsOnDisk) : Boolean(st?.exists);
+      if (existsOnDisk && clientRef.current) {
+        try {
+          const metas = (await clientRef.current.call('attachment.importLocal', {
+            filePaths: [absPath],
+          })) as AttachmentMeta[];
+          if (Array.isArray(metas) && metas.length > 0) {
+            setInjectedContext({ seq: Date.now(), attachments: metas });
+            pushToast('success', t('toastAddedToChat'));
+            return;
+          }
+        } catch {
+          // fall through to path reference text
+        }
+      }
+      setInjectedContext({ seq: Date.now(), fallbackRefText: absPath });
+      pushToast('success', t('toastAddedToChat'));
+    },
+    [clientRef, pushToast, resolveFileStat, t]
   );
 
   const handleRecallMessage = useCallback(
@@ -1781,24 +2215,14 @@ const LiteAgentShell: React.FC<ShellProps> = ({
     }
   };
 
-  const jumpToBottom = () => {
-    const el = scrollContainerRef.current;
-    if (!el) return;
-    beginProgrammaticScrollLock(680, false);
-    smoothScrollTo(el, el.scrollHeight, {
-      onEnd: (interrupted) => {
-        releaseProgrammaticScrollLock(!interrupted);
-      },
-    });
-  };
-
-  // Round-33 P1 (Ephemeral Draft Session): Materialize a persisted session ONLY when sending first message
+  // Ephemeral Draft Session: Materialize a persisted session ONLY when sending first message
   const ensureActiveSession = useCallback(async (): Promise<string> => {
     if (activeSessionId) return activeSessionId;
     const client = clientRef.current;
     if (!client) throw new Error('Host RPC unavailable');
+    const resolvedWs = draftWorkspacePath ?? selectedWorkspacePath ?? activeMeta?.workspacePath ?? null;
     const created = (await client.call('session.create', {
-      workspacePath: draftWorkspacePath ?? activeMeta?.workspacePath ?? null,
+      workspacePath: resolvedWs,
       reuseBlank: false,
     })) as SessionMetadata;
     const detail = await client.call('session.get', { sessionId: created.id });
@@ -1810,14 +2234,20 @@ const LiteAgentShell: React.FC<ShellProps> = ({
       Boolean(detail.running)
     );
     return created.id;
-  }, [activeSessionId, activeMeta, clientRef, draftWorkspacePath, onSetSessionDirect]);
+  }, [activeSessionId, activeMeta, clientRef, draftWorkspacePath, onSetSessionDirect, selectedWorkspacePath]);
 
   const handleNewTask = useCallback(
     (targetWorkspacePath?: string | null) => {
+      // Top "+ 新建任务" passes `undefined` -> inherit currently selected folder or active session folder;
+      // explicit string or explicit `null` overrides and updates active folder selection.
+      const inheritedWs = selectedWorkspacePath ?? activeMeta?.workspacePath ?? null;
       const normalizedWs =
-        typeof targetWorkspacePath === 'string' && targetWorkspacePath.trim()
-          ? targetWorkspacePath.trim()
-          : null;
+        targetWorkspacePath === undefined
+          ? inheritedWs
+          : typeof targetWorkspacePath === 'string' && targetWorkspacePath.trim()
+            ? targetWorkspacePath.trim()
+            : null;
+      onSelectWorkspace(normalizedWs);
       // Idempotent guard: clicking "+ 新建任务" while already in the same empty draft is a clean no-op
       if (!activeSessionId && !loadingSessionId && (draftWorkspacePath ?? null) === normalizedWs) {
         setGuardError(null);
@@ -1831,25 +2261,38 @@ const LiteAgentShell: React.FC<ShellProps> = ({
       setPreviewFile(null);
       onEnterDraft(normalizedWs);
     },
-    [activeSessionId, draftWorkspacePath, loadingSessionId, onEnterDraft]
+    [
+      activeMeta?.workspacePath,
+      activeSessionId,
+      draftWorkspacePath,
+      loadingSessionId,
+      onEnterDraft,
+      onSelectWorkspace,
+      selectedWorkspacePath,
+    ]
   );
 
   const handleMountWorkspace = useCallback(
     async (workspacePath: string) => {
       const client = clientRef.current;
       if (!client) return;
-      await client.call('workspace.mount', { workspacePath });
+      const res = await client.call('workspace.mount', { workspacePath });
+      const mountedPath = typeof res?.workspacePath === 'string' ? res.workspacePath : workspacePath;
+      onSelectWorkspace(mountedPath);
     },
-    [clientRef]
+    [clientRef, onSelectWorkspace]
   );
 
   const handleCreateWorkspaceFolder = useCallback(
     async (name: string) => {
       const client = clientRef.current;
       if (!client) return;
-      await client.call('workspace.createFolder', { name });
+      const res = await client.call('workspace.createFolder', { name });
+      if (typeof res?.workspacePath === 'string' && res.workspacePath.trim()) {
+        onSelectWorkspace(res.workspacePath);
+      }
     },
-    [clientRef]
+    [clientRef, onSelectWorkspace]
   );
 
   const handleUnmountWorkspace = useCallback(
@@ -1857,8 +2300,14 @@ const LiteAgentShell: React.FC<ShellProps> = ({
       const client = clientRef.current;
       if (!client) return;
       await client.call('workspace.unmount', { workspacePath });
+      if (
+        selectedWorkspacePath &&
+        selectedWorkspacePath.toLowerCase() === workspacePath.toLowerCase()
+      ) {
+        onSelectWorkspace(null);
+      }
     },
-    [clientRef]
+    [clientRef, onSelectWorkspace, selectedWorkspacePath]
   );
 
   const handleRequestDeleteSession = useCallback(
@@ -2128,7 +2577,6 @@ const LiteAgentShell: React.FC<ShellProps> = ({
   const handleJumpToTurn = useCallback(
     (turn: TurnOutlineItem) => {
       beginProgrammaticScrollLock(680);
-      setShowJumpToBottom(true);
 
       const alreadyLoaded = segments.some((s) => s.kind === 'user' && s.id === turn.id);
       if (alreadyLoaded) {
@@ -2178,7 +2626,7 @@ const LiteAgentShell: React.FC<ShellProps> = ({
     [handleRecallMessage]
   );
 
-  // Round-28 (OpenCode-inspired In-Session Find, Ctrl+F): Match segments across user/assistant/timeline
+  // In-Session Find (Ctrl+F): Match segments across user/assistant/timeline
   const findMatchingSegIds = useMemo(() => {
     const q = findQuery.trim().toLowerCase();
     if (!findOpen || !q) return [] as string[];
@@ -2274,6 +2722,7 @@ const LiteAgentShell: React.FC<ShellProps> = ({
             onCopied={handleCopiedToast}
             onOpenFilePreview={handleOpenFilePreview}
             onOpenMediaLightbox={handleOpenMediaLightbox}
+            onFileContextMenu={handleFileContextMenu}
           />
         );
       }
@@ -2285,8 +2734,10 @@ const LiteAgentShell: React.FC<ShellProps> = ({
               turnRunning={Boolean(seg.isActiveTurnTail)}
               freshReply={Boolean(freshLaunchTurnId && seg.turnId === freshLaunchTurnId)}
               onOpenFilePreview={handleOpenFilePreview}
+              onOpenImagePreview={handleOpenImagePreview}
               onOpenDiffDrawer={handleOpenDiffDrawer}
               onOpenMediaLightbox={handleOpenMediaLightbox}
+              onFileContextMenu={handleFileContextMenu}
             />
           </div>
         );
@@ -2297,6 +2748,7 @@ const LiteAgentShell: React.FC<ShellProps> = ({
             <ChangedFilesSummaryCard
               files={seg.files}
               onOpenDiffDrawer={handleOpenDiffDrawer}
+              onFileContextMenu={handleFileContextMenu}
             />
           </div>
         );
@@ -2326,6 +2778,7 @@ const LiteAgentShell: React.FC<ShellProps> = ({
           errorRawDetail={seg.errorRawDetail}
           findHighlighted={isFindHit}
           onOpenFilePreview={handleOpenFilePreview}
+          onFileContextMenu={handleFileContextMenu}
         />
       );
     },
@@ -2334,9 +2787,11 @@ const LiteAgentShell: React.FC<ShellProps> = ({
       freshLaunchTurnId,
       handleCopiedToast,
       handleEditUserMessage,
+      handleFileContextMenu,
       handleForkSession,
       handleOpenDiffDrawer,
       handleOpenFilePreview,
+      handleOpenImagePreview,
       handleOpenMediaLightbox,
       handleRecallUserMessage,
       recalling,
@@ -2370,6 +2825,7 @@ const LiteAgentShell: React.FC<ShellProps> = ({
   }, []);
   const handleDismissGuardError = useCallback(() => setGuardError(null), []);
   const handleConsumeDraftOverride = useCallback(() => setDraftOverride(null), []);
+  const handleConsumeInjectedContext = useCallback(() => setInjectedContext(null), []);
   const handleSubmitPrompt = useCallback(
     (txt: string, atts: AttachmentMeta[], mode: 'auto' | 'followup' | 'steer') => {
       void handleSendMessage(txt, atts, mode);
@@ -2423,6 +2879,26 @@ const LiteAgentShell: React.FC<ShellProps> = ({
       });
     },
     [onPatchSettings, settings.model]
+  );
+  const handleSelectContextWindowCb = useCallback(
+    (providerId: ProviderId, modelId: string, contextWindow: number) => {
+      const client = clientRef.current;
+      if (!client) return;
+      void client
+        .call('providers.setModelContextWindow', {
+          providerId,
+          modelId,
+          contextWindow,
+          sessionId: activeSessionId ?? null,
+        })
+        .then((res) => {
+          if (res) onSyncProviders(res);
+        })
+        .catch(() => {
+          // ignore transient RPC disconnect
+        });
+    },
+    [activeSessionId, clientRef, onSyncProviders]
   );
   const handleScanProviderCb = useCallback(
     async (providerId: ProviderId) => {
@@ -2479,6 +2955,8 @@ const LiteAgentShell: React.FC<ShellProps> = ({
       todos={activeBuffer.projection?.values.todos ?? []}
       draftOverride={draftOverride}
       onConsumeDraftOverride={handleConsumeDraftOverride}
+      injectedContext={injectedContext}
+      onConsumeInjectedContext={handleConsumeInjectedContext}
       providers={providers}
       activeProviderId={settings.model.activeProviderId}
       activeModelId={settings.model.activeModelId}
@@ -2499,6 +2977,7 @@ const LiteAgentShell: React.FC<ShellProps> = ({
       onSelectPermissionPreset={handleSelectPermPresetCb}
       onSelectModel={handleSelectModelCb}
       onSelectEffort={handleSelectEffortCb}
+      onSelectContextWindow={handleSelectContextWindowCb}
       onScanProvider={handleScanProviderCb}
       onOpenModelSettings={openModelSettings}
     />
@@ -2511,7 +2990,9 @@ const LiteAgentShell: React.FC<ShellProps> = ({
         onToggleCollapse={handleToggleCollapseSidebar}
         sessionGroups={sessionGroups}
         activeSessionId={loadingSessionId ?? activeSessionId}
+        selectedWorkspacePath={selectedWorkspacePath}
         exitingSessionIds={exitingSessionIds}
+        onSelectWorkspace={onSelectWorkspace}
         onNewTask={handleNewTaskCb}
         onSelectSession={handleSelectSessionCb}
         onRenameSession={handleRenameSessionCb}
@@ -2607,8 +3088,10 @@ const LiteAgentShell: React.FC<ShellProps> = ({
                         showThinking={settings.appearance.showThinkingProcess}
                         freshLaunchTurnId={freshLaunchTurnId}
                         onOpenFilePreview={handleOpenFilePreview}
+                        onOpenImagePreview={handleOpenImagePreview}
                         onOpenDiffDrawer={handleOpenDiffDrawer}
                         onOpenMediaLightbox={handleOpenMediaLightbox}
+                        onFileContextMenu={handleFileContextMenu}
                         onContentGrow={scheduleScrollToBottom}
                       />
                     </ErrorBoundary>
@@ -2641,27 +3124,16 @@ const LiteAgentShell: React.FC<ShellProps> = ({
                   onJumpToTurn={handleJumpToTurn}
                 />
 
-                {/* Item 3: Floating Jump-to-Bottom Pill when user scrolled up */}
-                {showJumpToBottom && (
-                  <button
-                    type="button"
-                    className="jump-to-bottom-pill"
-                    onClick={jumpToBottom}
-                  >
-                    <ArrowDown size={13} strokeWidth={1.8} />
-                    <span>{t('jumpToBottom')}</span>
-                  </button>
-                )}
-
                 {composerElement}
               </>
             )}
           </section>
 
-          {/* Round-26 P0: Lazy-mounted drawers/modals keep initial cold-start JS lean */}
+          {/* Round-26 P0 + Round-38 P0: Keyed Diff Drawer eliminates same-file switch white screen */}
           {diffTarget && (
             <Suspense fallback={null}>
               <LazyDiffInspectorDrawer
+                key={`${diffTarget.filePath}::${diffTarget.stepId ?? diffTarget.deferredDiffEventId ?? 'diff'}`}
                 target={diffTarget}
                 onClose={() => setDiffTarget(null)}
                 onRevealInExplorer={handleRevealInExplorer}
@@ -2683,6 +3155,46 @@ const LiteAgentShell: React.FC<ShellProps> = ({
           )}
         </div>
       </main>
+
+      <FileContextMenu
+        menu={fileContextMenu}
+        onClose={() => setFileContextMenu(null)}
+        onOpenInSidebar={handleCtxOpenInSidebar}
+        onOpenInModal={handleCtxOpenInModal}
+        onShowInFolder={(tgt) => handleRevealInExplorer(tgt.resolvedPath || tgt.filePath)}
+        onOpenWithDefaultApp={(tgt) => handleOpenWithDefaultApp(tgt.resolvedPath || tgt.filePath)}
+        onCopyFilePath={handleCtxCopyFilePath}
+        onSaveAs={(tgt) => void handleCtxSaveAs(tgt)}
+        onAddToChat={(tgt) => void handleCtxAddToChat(tgt)}
+      />
+
+      <FilePreviewModal
+        file={modalPreviewFile}
+        loading={modalPreviewLoading}
+        onClose={() => {
+          modalRequestSeqRef.current += 1;
+          setModalPreviewLoading(false);
+          setModalPreviewFile(null);
+        }}
+        onOpenInSidebar={(f) => {
+          setDiffTarget(null);
+          setPreviewLoading(false);
+          setPreviewFile(f);
+        }}
+        onSaveAs={(f) => {
+          void handleCtxSaveAs({
+            filePath: f.path,
+            displayName: f.name,
+            resolvedPath: f.path,
+            existsOnDisk: f.exists,
+            statLoaded: true,
+            dataUrl: f.dataUrl,
+            diffTarget: f.content
+              ? { filePath: f.path, displayName: f.name, before: '', after: f.content }
+              : undefined,
+          });
+        }}
+      />
 
       {settingsOpen && (
         <Suspense fallback={null}>
@@ -2714,24 +3226,6 @@ const LiteAgentShell: React.FC<ShellProps> = ({
             }}
             onFetchUsageAnalytics={async (): Promise<UsageAnalyticsSummary> => {
               return clientRef.current!.call('analytics.getSummary');
-            }}
-            browserBridgeStatus={browserBridgeStatus}
-            onToggleBrowserControl={async (enabled: boolean) => {
-              const res = await clientRef.current!.call('browser.setEnabled', { enabled });
-              if (res?.status) onSyncBrowserBridgeStatus(res.status);
-            }}
-            onOpenBrowserExtension={async () => {
-              const res = await clientRef.current!.call('browser.prepareExtension');
-              if (res?.status) onSyncBrowserBridgeStatus(res.status);
-              const dir = String(res?.extensionDir ?? '');
-              if (!dir) return;
-              const opened = await window.liteAgentElectron?.openPath?.(dir);
-              if (opened) {
-                pushToast('info', t('browserPluginDirOpenedToast'));
-              } else {
-                void navigator.clipboard?.writeText(dir);
-                pushToast('info', t('browserPluginDirCopiedToast').replace('{dir}', dir));
-              }
             }}
             onNotify={pushToast}
           />
@@ -2768,7 +3262,6 @@ export const App: React.FC = () => {
   const [providers, setProviders] = useState<ProviderRouteConfig[]>([]);
   const [providerTemplates, setProviderTemplates] = useState<ProviderRouteConfig[]>([]);
   const [availableTerminals, setAvailableTerminals] = useState<DetectedTerminal[]>([]);
-  const [browserBridgeStatus, setBrowserBridgeStatus] = useState<BrowserBridgeStatus | null>(null);
   const [sessionGroups, setSessionGroups] = useState<WorkspaceSessionGroup[]>([]);
 
   // Round-13 Item 2(2): Bounded 12-Session In-Memory Projection Cache + Tail Pagination
@@ -2776,6 +3269,7 @@ export const App: React.FC = () => {
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [loadingSessionId, setLoadingSessionId] = useState<string | null>(null);
   const [draftWorkspacePath, setDraftWorkspacePath] = useState<string | null>(null);
+  const [selectedWorkspacePath, setSelectedWorkspacePath] = useState<string | null>(null);
   const [loadingOlderHistory, setLoadingOlderHistory] = useState(false);
   const loadingOlderRef = useRef(false);
   const [updateState, setUpdateState] = useState<AppUpdateState | null>(null);
@@ -3023,6 +3517,7 @@ export const App: React.FC = () => {
         ].slice(0, MAX_CACHED_SESSIONS);
         setLoadingSessionId(null);
         setDraftWorkspacePath(null);
+        setSelectedWorkspacePath(cachedMeta.workspacePath ?? null);
         startTransition(() => {
           setActiveMeta(cachedMeta);
           setActiveSessionId(sessionId);
@@ -3081,6 +3576,7 @@ export const App: React.FC = () => {
           setActiveMeta(detail.metadata);
           setActiveSessionId(sessionId);
           setDraftWorkspacePath(null);
+          setSelectedWorkspacePath(detail.metadata?.workspacePath ?? null);
           setLoadingSessionId(null);
         });
         fetchFullTurnOutlineIfNeeded(sessionId, detail);
@@ -3101,9 +3597,6 @@ export const App: React.FC = () => {
     setProviders(boot.providers ?? []);
     setProviderTemplates(boot.providerTemplates ?? []);
     setAvailableTerminals(boot.availableTerminals ?? []);
-    if (boot.browserBridgeStatus) {
-      setBrowserBridgeStatus(boot.browserBridgeStatus);
-    }
     setSessionGroups(boot.sessionGroups);
   }, []);
 
@@ -3137,8 +3630,6 @@ export const App: React.FC = () => {
         setSettingsRevision(msg.revision);
         if (Array.isArray(msg.providers)) setProviders(msg.providers);
         if (msg.credentialsStatus) setCredentialsStatus(msg.credentialsStatus);
-      } else if (msg.type === 'browser/status' && msg.status) {
-        setBrowserBridgeStatus(msg.status);
       } else if (msg.type === 'session/event-updated' && msg.sessionId && msg.event?.id) {
         const sid = String(msg.sessionId);
         setBuffersBySession((prev) => {
@@ -3299,7 +3790,15 @@ export const App: React.FC = () => {
           });
         } else if (ev.type === 'throughput' && typeof ev.tokensPerSec === 'number') {
           liveStreamStore.setThroughput(sid, ev.tokensPerSec);
-        } else if (ev.type === 'step_start') {
+        } else if (ev.type === 'retry_wait' && typeof ev.delayMs === 'number') {
+          liveStreamStore.setRetryWait(sid, {
+            attempt: Number(ev.attempt ?? 1),
+            maxAttempts: Number(ev.maxAttempts ?? 4),
+            delayMs: Number(ev.delayMs),
+            retryAtMs: Date.now() + Number(ev.delayMs),
+            reason: String(ev.reason ?? 'rate_limit'),
+          });
+        } else if (ev.type === 'step_start' || ev.type === 'stream_tombstone') {
           liveStreamStore.onStepStart(sid);
         }
       } else if (msg.type === 'session/status' && msg.sessionId) {
@@ -3480,8 +3979,6 @@ export const App: React.FC = () => {
         providers={providers}
         providerTemplates={providerTemplates}
         availableTerminals={availableTerminals}
-        browserBridgeStatus={browserBridgeStatus}
-        onSyncBrowserBridgeStatus={setBrowserBridgeStatus}
         sessionGroups={sessionGroups}
         clientRef={clientRef}
         onPatchSettings={handlePatchSettings}
@@ -3496,6 +3993,13 @@ export const App: React.FC = () => {
         activeSessionId={activeSessionId}
         loadingSessionId={loadingSessionId}
         draftWorkspacePath={draftWorkspacePath}
+        selectedWorkspacePath={selectedWorkspacePath}
+        onSelectWorkspace={(wsPath) => {
+          setSelectedWorkspacePath(wsPath);
+          if (!activeSessionIdRef.current) {
+            setDraftWorkspacePath(wsPath);
+          }
+        }}
         activeMeta={activeMeta}
         activeBuffer={activeBuffer}
         loadingOlderHistory={loadingOlderHistory}
@@ -3513,7 +4017,9 @@ export const App: React.FC = () => {
           setLoadingSessionId(null);
           setActiveSessionId(null);
           setActiveMeta(null);
-          setDraftWorkspacePath(wsPath ?? null);
+          const nextWs = wsPath ?? null;
+          setDraftWorkspacePath(nextWs);
+          setSelectedWorkspacePath(nextWs);
         }}
         onResetSessionState={() => {
           loadSeqRef.current += 1;
@@ -3531,6 +4037,7 @@ export const App: React.FC = () => {
           metaCacheRef.current.set(meta.id, meta);
           setLoadingSessionId(null);
           setDraftWorkspacePath(null);
+          setSelectedWorkspacePath(meta.workspacePath ?? null);
           setActiveSessionId(meta.id);
           setActiveMeta(meta);
           hydrateSessionBuffer(meta.id, evs, proj, live, isRunning, tailMeta);

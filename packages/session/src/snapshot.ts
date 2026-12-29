@@ -13,7 +13,7 @@ export interface SnapshotDiffFile {
 }
 
 /**
- * Round-28 (OpenCode-inspired Hidden Git-Tree Snapshot Store):
+ * Isolated Git-Tree Snapshot Store:
  * Captures lightweight content-addressed filesystem snapshots under `<dataDir>/snapshots/<wsHash>`
  * using an isolated `GIT_DIR` + `GIT_WORK_TREE` bare repo — NEVER touching or polluting the user's
  * own `.git` directory or staging area! Enables atomic turn-level `/undo` file rollback & exact diffs.

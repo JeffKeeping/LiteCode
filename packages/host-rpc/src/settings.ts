@@ -51,11 +51,8 @@ export interface LiteAgentSettings extends Record<string, unknown> {
   };
   tools: {
     defaultTerminal: string;
-    browserControl?: {
-      enabled: boolean;
-      port: number;
-      authToken: string;
-    };
+    /** Legacy ignored field kept optional for backward compatibility with older settings.yaml files */
+    [key: string]: unknown;
   };
   compaction: {
     pruneThreshold: number;
@@ -116,11 +113,6 @@ export function createDefaultSettings(): LiteAgentSettings {
     },
     tools: {
       defaultTerminal: 'auto',
-      browserControl: {
-        enabled: false,
-        port: 17329,
-        authToken: '',
-      },
     },
     compaction: {
       pruneThreshold: 0.72,

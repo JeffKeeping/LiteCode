@@ -88,6 +88,30 @@ export class ProjectionRegistry {
     };
   }
 
+  /**
+   * Round-37 Item 3: Immediately synchronizes live tokenMeter denominator & utilization
+   * when the user switches a model's active context window tier from the composer flyout.
+   */
+  updateTokenMeterContextWindow(sessionId: string, contextWindow: number): boolean {
+    if (!sessionId || !Number.isFinite(contextWindow) || contextWindow <= 0) return false;
+    const bucket = this.ensureSession(sessionId);
+    const prev = bucket.tokenMeter as TokenMeterState | undefined;
+    if (!prev) return false;
+    const nextCtx = Math.round(contextWindow);
+    const nextUtil = nextCtx > 0 ? Math.min(1, prev.inputTokens / nextCtx) : 0;
+    if (prev.contextWindow === nextCtx && prev.utilization === nextUtil) return false;
+    bucket.tokenMeter = {
+      ...prev,
+      contextWindow: nextCtx,
+      utilization: nextUtil,
+    };
+    const snap = this.getSnapshot(sessionId);
+    for (const fn of this.listeners) {
+      fn(snap, ['tokenMeter']);
+    }
+    return true;
+  }
+
   subscribe(fn: (snapshot: ProjectionSnapshot, changedKeys: string[]) => void): () => void {
     this.listeners.add(fn);
     return () => {

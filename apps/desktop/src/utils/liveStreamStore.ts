@@ -1,6 +1,14 @@
 import { useCallback, useSyncExternalStore } from 'react';
 import type { LiveSessionStream, StreamingEditState } from '../types';
 
+export interface RetryWaitState {
+  attempt: number;
+  maxAttempts: number;
+  delayMs: number;
+  retryAtMs: number;
+  reason: string;
+}
+
 export interface LiveSessionState {
   running: boolean;
   startedAt: number | null;
@@ -9,6 +17,7 @@ export interface LiveSessionState {
   thinking: string;
   text: string;
   streamingEdits?: Record<string, StreamingEditState>;
+  retryWait?: RetryWaitState | null;
 }
 
 export interface LiveTimerSnapshot {
@@ -26,6 +35,7 @@ export const EMPTY_LIVE_STATE: LiveSessionState = Object.freeze({
   thinking: '',
   text: '',
   streamingEdits: undefined,
+  retryWait: null,
 });
 
 export const EMPTY_TIMER_SNAPSHOT: LiveTimerSnapshot = Object.freeze({
@@ -167,7 +177,8 @@ class LiveStreamStore {
       runningChanged ||
       prev.thinking !== next.thinking ||
       prev.text !== next.text ||
-      prev.streamingEdits !== next.streamingEdits;
+      prev.streamingEdits !== next.streamingEdits ||
+      prev.retryWait !== next.retryWait;
 
     if (timerChanged) {
       this.timerSnapshots.set(sessionId, {
@@ -243,6 +254,7 @@ class LiveStreamStore {
         running: true,
         thinking: delta.thinking ? cur.thinking + delta.thinking : cur.thinking,
         text: delta.text ? cur.text + delta.text : cur.text,
+        retryWait: null,
       }));
     }
   }
@@ -321,6 +333,7 @@ class LiveStreamStore {
             running: true,
             thinking: tChunk ? cur.thinking + tChunk : cur.thinking,
             text: xChunk ? cur.text + xChunk : cur.text,
+            retryWait: null,
           }));
         }
       }
@@ -368,8 +381,17 @@ class LiveStreamStore {
         thinking: isRunning ? cur.thinking : '',
         text: isRunning ? cur.text : '',
         streamingEdits: isRunning ? cur.streamingEdits : undefined,
+        retryWait: isRunning ? cur.retryWait : null,
       };
     });
+  }
+
+  setRetryWait(sessionId: string, retryWait: RetryWaitState | null): void {
+    this.updateState(sessionId, (cur) => ({
+      ...cur,
+      running: true,
+      retryWait,
+    }));
   }
 
   setThroughput(sessionId: string, tokensPerSec: number): void {
@@ -409,6 +431,7 @@ class LiveStreamStore {
       thinking: '',
       text: '',
       streamingEdits: undefined,
+      retryWait: null,
     }));
   }
 
@@ -448,6 +471,7 @@ class LiveStreamStore {
         thinking: '',
         text: '',
         streamingEdits: undefined,
+        retryWait: null,
       }));
     } else if (evType === 'tool/result' && typeof payload?.toolCallId === 'string') {
       this.clearStreamingEdit(sessionId, payload.toolCallId);

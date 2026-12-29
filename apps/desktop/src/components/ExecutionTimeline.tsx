@@ -16,6 +16,7 @@ import {
 import { useI18n, type Locale } from '../i18n';
 import type { ToolCallCardView, ToolResultCardView } from '../types';
 import type { DiffDrawerTarget } from './DiffInspectorDrawer';
+import type { FileContextTarget } from './FileContextMenu';
 import type { LightboxMediaItem } from './MediaLightbox';
 import { ErrorBoundary } from './ErrorBoundary';
 
@@ -216,16 +217,13 @@ function classifyMasterBucket(item: TimelineStepItem): MasterSummaryBucket {
   if (item.toolName === 'run_shell' || item.toolName === 'run_code' || kind === 'terminal') {
     return 'command';
   }
-  if (
-    isImageReadStep(item) ||
-    item.toolName === 'preview_page_capture' ||
-    item.toolName === 'browser_screenshot'
-  ) {
+  if (isImageReadStep(item) || item.toolName === 'preview_page_capture') {
     return 'image';
   }
   if (
     item.toolName === 'read_file' ||
     item.toolName === 'list_dir' ||
+    item.toolName === 'glob_files' ||
     item.toolName === 'search_files' ||
     item.toolName === 'web_fetch' ||
     kind === 'read' ||
@@ -382,12 +380,23 @@ const SmoothAccordion: React.FC<{
  * Round-10 Item 1: Clean Verb-First Typed Action Row
  * Uniform inline layout: `[Semantic Verb] + [File-Type / Action Micro-Icon] + [Target] + [Metadata / >]`
  */
+export interface ImagePreviewTarget {
+  name: string;
+  path: string;
+  dataUrl: string;
+  mimeType?: string;
+  width?: number;
+  height?: number;
+}
+
 const TimelineRowInner: React.FC<{
   item: TimelineStepItem;
   onOpenFilePreview?: (filePath: string) => void;
+  onOpenImagePreview?: (target: ImagePreviewTarget) => void;
   onOpenDiffDrawer?: (target: DiffDrawerTarget) => void;
   onOpenMediaLightbox?: (item: LightboxMediaItem) => void;
-}> = React.memo(({ item, onOpenFilePreview, onOpenDiffDrawer, onOpenMediaLightbox }) => {
+  onFileContextMenu?: (e: React.MouseEvent, target: FileContextTarget) => void;
+}> = React.memo(({ item, onOpenFilePreview, onOpenImagePreview, onOpenDiffDrawer, onFileContextMenu }) => {
   const { locale, t } = useI18n();
   const [expanded, setExpanded] = useState(false);
   const [cmdCopied, setCmdCopied] = useState(false);
@@ -450,9 +459,10 @@ const TimelineRowInner: React.FC<{
     item.toolName === 'run_shell' || item.toolName === 'run_code' || cardKind === 'terminal';
   const isImageAnalyze = isImageReadStep(item);
   const isVisualInspect = item.toolName === 'preview_page_capture';
+  const isImageDrawerStep = isImageAnalyze || isVisualInspect;
   const isFileRead = item.toolName === 'read_file' && !isImageAnalyze;
   const isListDir = item.toolName === 'list_dir';
-  const isSearch = item.toolName === 'search_files' || cardKind === 'search';
+  const isSearch = item.toolName === 'search_files' || item.toolName === 'glob_files' || cardKind === 'search';
   const isWeb = item.toolName === 'web_fetch' || cardKind === 'web';
 
   let verb = t('verbCallTool');
@@ -471,19 +481,18 @@ const TimelineRowInner: React.FC<{
     verb = t('verbAnalyzeImage');
     microIcon = renderFileTypeMicroIcon(rawFilePath, 'image');
     targetText = rawFilePath ? baseFileName(rawFilePath) : item.toolName;
-    const w = item.resultCard?.meta?.width;
-    const h = item.resultCard?.meta?.height;
-    if (typeof w === 'number' && typeof h === 'number') {
-      inlineMeta = `${w}×${h}`;
-    }
+    showChevron = false;
   } else if (isVisualInspect) {
     verb = t('verbAnalyzeImage');
     microIcon = <BrandImageFileIcon size={13.5} strokeWidth={1.65} />;
     const targetUrl =
       typeof item.args?.target === 'string'
         ? baseFileName(item.args.target)
-        : safeText(item.callCard?.url || item.callCard?.title || 'page');
+        : typeof item.resultCard?.url === 'string' && item.resultCard.url
+          ? baseFileName(item.resultCard.url.replace(/[?#].*$/, ''))
+          : safeText(item.callCard?.url || item.callCard?.title || 'page');
     targetText = targetUrl;
+    showChevron = false;
   } else if (isFileRead) {
     verb = t('verbAnalyzeFile');
     microIcon = renderFileTypeMicroIcon(rawFilePath);
@@ -642,42 +651,112 @@ const TimelineRowInner: React.FC<{
     typeof item.resultCard?.meta?.captureMimeType === 'string'
       ? item.resultCard.meta.captureMimeType
       : 'image/jpeg';
-  const captureAttachmentId =
-    typeof item.resultCard?.meta?.captureAttachmentId === 'string'
-      ? item.resultCard.meta.captureAttachmentId
-      : item.id;
+  const captureWidth =
+    typeof item.resultCard?.meta?.width === 'number' ? item.resultCard.meta.width : undefined;
+  const captureHeight =
+    typeof item.resultCard?.meta?.height === 'number' ? item.resultCard.meta.height : undefined;
 
-  const isFilePreviewClickable = Boolean(rawFilePath && onOpenFilePreview && (isFileRead || isImageAnalyze));
+  const triggerImageDrawer = () => {
+    if (item.pending) return;
+    if (isVisualInspect && captureMediaUrl && onOpenImagePreview) {
+      onOpenImagePreview({
+        name: targetText,
+        path: captureLocalPath || rawFilePath || targetText,
+        dataUrl: captureMediaUrl,
+        mimeType: captureMimeType,
+        width: captureWidth,
+        height: captureHeight,
+      });
+      return;
+    }
+    const localTarget = captureLocalPath || rawFilePath;
+    if (localTarget && onOpenFilePreview) {
+      onOpenFilePreview(localTarget);
+    }
+  };
 
-  const triggerDiffDrawer = () => {
-    if (!onOpenDiffDrawer || item.pending) return;
+  const canOpenImageDrawer =
+    isImageDrawerStep &&
+    !item.pending &&
+    Boolean(
+      (isVisualInspect && captureMediaUrl && onOpenImagePreview) ||
+        ((captureLocalPath || rawFilePath) && onOpenFilePreview)
+    );
+  const isFilePreviewClickable = Boolean(rawFilePath && onOpenFilePreview && isFileRead);
+  const isDrawerOnlyStep = isEditOrCreate || isImageDrawerStep;
+
+  const buildDiffTarget = (): DiffDrawerTarget => {
     const deferredEventId =
       typeof item.resultCard?.meta?.deferredDiffEventId === 'string'
         ? item.resultCard.meta.deferredDiffEventId
         : undefined;
-    onOpenDiffDrawer({
+    return {
       filePath: rawFilePath ?? targetText,
       displayName: targetText,
+      stepId: item.id,
       before: beforeText,
       after: afterText,
       addedLines,
       removedLines,
       deferredDiffEventId: deferredEventId,
-    });
+      needsHydration: Boolean(deferredEventId) || (!beforeText && !afterText),
+    };
+  };
+
+  const triggerDiffDrawer = () => {
+    if (!onOpenDiffDrawer || item.pending) return;
+    onOpenDiffDrawer(buildDiffTarget());
+  };
+
+  const handleRowContextMenu = (e: React.MouseEvent) => {
+    if (!onFileContextMenu) return;
+    if (isEditOrCreate) {
+      e.preventDefault();
+      e.stopPropagation();
+      onFileContextMenu(e, {
+        filePath: rawFilePath ?? targetText,
+        displayName: targetText,
+        isImage: false,
+        diffTarget: buildDiffTarget(),
+      });
+    } else if (isImageDrawerStep) {
+      e.preventDefault();
+      e.stopPropagation();
+      onFileContextMenu(e, {
+        filePath: captureLocalPath || rawFilePath || targetText,
+        displayName: targetText,
+        isImage: true,
+        mimeType: captureMimeType,
+        dataUrl: captureMediaUrl || undefined,
+        mediaUrl: captureMediaUrl || undefined,
+        width: captureWidth,
+        height: captureHeight,
+      });
+    } else if (isFilePreviewClickable && rawFilePath) {
+      e.preventDefault();
+      e.stopPropagation();
+      onFileContextMenu(e, {
+        filePath: rawFilePath,
+        displayName: targetText,
+        isImage: false,
+      });
+    }
   };
 
   return (
     <div className="timeline-node">
       <div
-        className={`timeline-row-trigger verb-first-row ${isEditOrCreate ? 'diff-trigger-row' : ''}`}
+        className={`timeline-row-trigger verb-first-row ${isEditOrCreate ? 'diff-trigger-row' : ''} ${isImageDrawerStep ? 'image-preview-trigger-row' : ''}`}
         role="button"
         tabIndex={0}
-        aria-expanded={isEditOrCreate ? undefined : expanded}
-        title={isEditOrCreate ? t('openDiffDrawerTooltip') : (rawFilePath ?? undefined)}
+        aria-expanded={isDrawerOnlyStep ? undefined : expanded}
+        onContextMenu={handleRowContextMenu}
         onClick={(e) => {
           e.stopPropagation();
           if (isEditOrCreate) {
             triggerDiffDrawer();
+          } else if (isImageDrawerStep) {
+            triggerImageDrawer();
           } else {
             setExpanded((v) => !v);
           }
@@ -687,6 +766,8 @@ const TimelineRowInner: React.FC<{
             e.preventDefault();
             if (isEditOrCreate) {
               triggerDiffDrawer();
+            } else if (isImageDrawerStep) {
+              triggerImageDrawer();
             } else {
               setExpanded((v) => !v);
             }
@@ -698,14 +779,30 @@ const TimelineRowInner: React.FC<{
         {microIcon && <span className="timeline-micro-icon">{microIcon}</span>}
 
         {isEditOrCreate ? (
-          <span className="inline-file-link timeline-target-link" title={rawFilePath ?? targetText}>
+          <span
+            className="inline-file-link timeline-target-link"
+            onContextMenu={handleRowContextMenu}
+          >
             {targetText}
           </span>
+        ) : isImageDrawerStep ? (
+          <button
+            type="button"
+            className="inline-file-link timeline-target-link"
+            disabled={!canOpenImageDrawer}
+            onContextMenu={handleRowContextMenu}
+            onClick={(e) => {
+              e.stopPropagation();
+              triggerImageDrawer();
+            }}
+          >
+            {targetText}
+          </button>
         ) : isFilePreviewClickable ? (
           <button
             type="button"
             className="inline-file-link timeline-target-link"
-            title={rawFilePath ?? targetText}
+            onContextMenu={handleRowContextMenu}
             onClick={(e) => {
               e.stopPropagation();
               onOpenFilePreview?.(rawFilePath!);
@@ -749,7 +846,7 @@ const TimelineRowInner: React.FC<{
         </span>
       </div>
 
-      {!isEditOrCreate && (
+      {!isDrawerOnlyStep && (
         <SmoothAccordion open={expanded}>
           <div className="timeline-detail">
             {!item.resultCard ? (
@@ -778,9 +875,7 @@ const TimelineRowInner: React.FC<{
               <div className="timeline-code">
                 {item.args &&
                   Object.keys(item.args).length > 0 &&
-                  !isFileRead &&
-                  !isImageAnalyze &&
-                  !isVisualInspect && (
+                  !isFileRead && (
                     <div style={{ color: 'var(--text-muted)', marginBottom: 6 }}>
                       {safeText(item.args)}
                     </div>
@@ -788,36 +883,6 @@ const TimelineRowInner: React.FC<{
                 <PaginatedLogBlock
                   text={safeText(item.resultCard.content || item.resultCard.summary || t('toolDone'))}
                 />
-                {/* Round-15 Item 2: Embedded clickable screenshot thumbnail for preview_page_capture */}
-                {isVisualInspect && captureMediaUrl && (
-                  <div className="capture-preview-wrap">
-                    <button
-                      type="button"
-                      className="capture-preview-thumb-btn"
-                      title={t('captureZoomHint')}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onOpenMediaLightbox?.({
-                          id: captureAttachmentId,
-                          name: `${targetText} (${item.resultCard?.meta?.width ?? 1280}x${item.resultCard?.meta?.height ?? 800})`,
-                          kind: 'image',
-                          src: captureMediaUrl,
-                          mimeType: captureMimeType,
-                          localPath: captureLocalPath,
-                          mediaUrl: captureMediaUrl,
-                        });
-                      }}
-                    >
-                      <img
-                        src={captureMediaUrl}
-                        alt={targetText}
-                        loading="lazy"
-                        className="capture-preview-thumb-img"
-                      />
-                      <span className="capture-preview-zoom-pill">{t('captureZoomHint')}</span>
-                    </button>
-                  </div>
-                )}
               </div>
             )}
           </div>
@@ -838,11 +903,14 @@ export const ExecutionTimeline: React.FC<{
   durationMs?: number | null;
   turnRunning?: boolean;
   waitingFirstToken?: boolean;
+  retryNotice?: string | null;
   freshReply?: boolean;
   onOpenFilePreview?: (filePath: string) => void;
+  onOpenImagePreview?: (target: ImagePreviewTarget) => void;
   onOpenDiffDrawer?: (target: DiffDrawerTarget) => void;
   onOpenMediaLightbox?: (item: LightboxMediaItem) => void;
-}> = React.memo(({ items, durationMs, turnRunning, waitingFirstToken, freshReply, onOpenFilePreview, onOpenDiffDrawer, onOpenMediaLightbox }) => {
+  onFileContextMenu?: (e: React.MouseEvent, target: FileContextTarget) => void;
+}> = React.memo(({ items, durationMs, turnRunning, waitingFirstToken, retryNotice, freshReply, onOpenFilePreview, onOpenImagePreview, onOpenDiffDrawer, onOpenMediaLightbox, onFileContextMenu }) => {
   const { locale, t } = useI18n();
 
   const nonEmpty = useMemo(
@@ -946,11 +1014,13 @@ export const ExecutionTimeline: React.FC<{
     nonEmpty.length > 0 &&
     nonEmpty.every((it) => it.kind === 'thinking' && !safeText(it.text).trim());
   const masterHeadline =
-    summary.isLive && waitingFirstToken && onlyConnectingPlaceholder
-      ? t('waitingFirstTokenHint')
-      : summary.isLive
-        ? `${t('masterRunningPrefix')}${joinedVerbs}`
-        : `${t('masterDonePrefix')}${joinedVerbs}`;
+    summary.isLive && retryNotice
+      ? retryNotice
+      : summary.isLive && waitingFirstToken && onlyConnectingPlaceholder
+        ? t('waitingFirstTokenHint')
+        : summary.isLive
+          ? `${t('masterRunningPrefix')}${joinedVerbs}`
+          : `${t('masterDonePrefix')}${joinedVerbs}`;
 
   return (
     <div
@@ -1002,8 +1072,10 @@ export const ExecutionTimeline: React.FC<{
                   <TimelineRowInner
                     item={item}
                     onOpenFilePreview={onOpenFilePreview}
+                    onOpenImagePreview={onOpenImagePreview}
                     onOpenDiffDrawer={onOpenDiffDrawer}
                     onOpenMediaLightbox={onOpenMediaLightbox}
+                    onFileContextMenu={onFileContextMenu}
                   />
                 </ErrorBoundary>
               ))}
